@@ -146,6 +146,21 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
     var micEnabled = false; private set
     var cameraEnabled = false; private set
     val cameraFrontFacing: Boolean get() = cameraUplink?.frontFacing ?: true
+    /**
+     * WebRTC opens the device microphone as soon as a SEND_RECV audio m-line is negotiated,
+     * even with no track attached. Keeping the send encoding inactive while the mic toggle is
+     * off stops the send stream, so the audio device module releases AudioRecord and other
+     * apps (voice messages, calls) keep the microphone.
+     */
+    private fun setAudioSendActive(tx: RtpTransceiver?, active: Boolean) {
+        val sender = tx?.sender ?: return
+        try {
+            val params = sender.parameters
+            var changed = false
+            for (encoding in params.encodings) if (encoding.active != active) { encoding.active = active; changed = true }
+            if (changed && !sender.setParameters(params)) diagnostics.event("AUDIO_SEND_ACTIVE_FAILED active=$active")
+        } catch (e: Exception) { diagnostics.event("AUDIO_SEND_ACTIVE_ERROR ${e.javaClass.simpleName}") }
+    }
     private fun updateCommunicationAudio(enable: Boolean) {
         try {
             val am = appContext.getSystemService(Context.AUDIO_SERVICE) as? android.media.AudioManager ?: return
@@ -206,10 +221,14 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
                 return false
             }
             try { pendingAudioTransceiver?.sender?.setTrack(trk, false) } catch (_: Exception) {}
+            setAudioSendActive(tx, true)
+            setAudioSendActive(pendingAudioTransceiver, true)
             localAudioSource = src; localAudioTrack = trk; micEnabled = true
             AvForegroundService.sync(appContext, micEnabled, cameraEnabled)
             diagnostics.event("UPLINK_MIC on")
         } else {
+            setAudioSendActive(audioTransceiver, false)
+            setAudioSendActive(pendingAudioTransceiver, false)
             try { audioTransceiver?.sender?.setTrack(null, false) } catch (_: Exception) {}
             try { pendingAudioTransceiver?.sender?.setTrack(null, false) } catch (_: Exception) {}
             try { localAudioTrack?.setEnabled(false); localAudioTrack?.dispose() } catch (_: Exception) {}
@@ -570,6 +589,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         vtx.setCodecPreferences(codecs.sortedBy {if(it.name.equals("H264",true))0 else 1})
         audioTransceiver = peer!!.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO,
             RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_RECV))
+        setAudioSendActive(audioTransceiver, micEnabled)
         channel = peer!!.createDataChannel("rdpplus-input-v1", DataChannel.Init()).also { dc ->
             dc.registerObserver(object : DataChannel.Observer {
                 override fun onBufferedAmountChange(previousAmount: Long) {}
@@ -908,6 +928,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         val audio = pc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO, RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_RECV))
         pendingVideoTransceiver = video
         pendingAudioTransceiver = audio
+        setAudioSendActive(audio, micEnabled)
         if (cameraEnabled) cameraUplink?.track?.let { try { video.sender.setTrack(it, false) } catch (_: Exception) {} }
         if (micEnabled) localAudioTrack?.let { try { audio.sender.setTrack(it, false) } catch (_: Exception) {} }
         pc.createOffer(sdpObserver({ if(pendingMedia === pc)restartFailed("offer") }) { sdp ->
