@@ -1,0 +1,53 @@
+if(NOT WIN32)
+  message(FATAL_ERROR "The host currently requires Windows")
+endif()
+set(WEBRTC_ROOT "" CACHE PATH "Extracted libwebrtc 144.7559.12.0 directory")
+if(NOT EXISTS "${WEBRTC_ROOT}/include/api/peer_connection_interface.h")
+  message(FATAL_ERROR "Set WEBRTC_ROOT to the verified dependency directory")
+endif()
+add_executable(rdpplus-host host.cpp)
+set(host_targets rdpplus-host)
+if(BUILD_TESTING)
+  # Dedicated integration fixture; excluded from installers and portable ZIPs.
+  add_executable(rdpplus-media-test-host host.cpp)
+  target_compile_definitions(rdpplus-media-test-host PRIVATE RDPPLUS_MEDIA_TEST_HOST)
+  list(APPEND host_targets rdpplus-media-test-host)
+  # NVENC -> RDPT -> UDP -> receiver on this machine; skips itself without an NVIDIA GPU.
+  add_executable(rdpt_host_tests ../../tests/rdpt_host_tests.cpp)
+  target_include_directories(rdpt_host_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  list(APPEND host_targets rdpt_host_tests)
+  # NVENC host -> RDPT -> the Windows viewer's RdptViewer + Media Foundation decoder, direct and relay-only.
+  add_executable(rdpt_viewer_tests ../../tests/rdpt_viewer_tests.cpp)
+  target_include_directories(rdpt_viewer_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../windows-rust/viewer-core")
+  list(APPEND host_targets rdpt_viewer_tests)
+  add_executable(virtual_av_tests ../../tests/virtual_av_tests.cpp)
+  target_include_directories(virtual_av_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  list(APPEND host_targets virtual_av_tests)
+endif()
+foreach(host_target IN LISTS host_targets)
+target_include_directories(${host_target} PRIVATE
+  "${WEBRTC_ROOT}/include" "${WEBRTC_ROOT}/include/third_party/abseil-cpp"
+  "${WEBRTC_ROOT}/include/third_party/libyuv/include")
+target_compile_definitions(${host_target} PRIVATE WEBRTC_WIN NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+target_compile_options(${host_target} PRIVATE /bigobj /utf-8 /Zc:__cplusplus)
+target_link_libraries(${host_target} PRIVATE rdpplus_core "${WEBRTC_ROOT}/release/webrtc.lib"
+  winhttp bcrypt crypt32 secur32 ws2_32 iphlpapi winmm dmoguids wmcodecdspuuid
+  msdmo strmiids ole32 oleaut32 uuid d3d11 dxgi dxguid gdi32 user32 advapi32 shcore
+  dwmapi avrt mfplat mfuuid mmdevapi setupapi propsys version)
+endforeach()
+# SYSTEM helper for UAC prompts and the lock screen; deliberately free of WebRTC.
+add_executable(rdpplus-service service.cpp)
+target_compile_definitions(rdpplus-service PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_options(rdpplus-service PRIVATE /utf-8)
+target_link_libraries(rdpplus-service PRIVATE advapi32)
+if(BUILD_TESTING)
+  add_executable(managed_launch_tests ../../tests/windows_managed_launch.cpp)
+  add_test(NAME managed_launch COMMAND managed_launch_tests)
+  add_test(NAME webrtc_loopback COMMAND rdpplus-host --self-test)
+  set_tests_properties(webrtc_loopback PROPERTIES TIMEOUT 40)
+  add_test(NAME rdpt_host COMMAND rdpt_host_tests ${CMAKE_SOURCE_DIR}/output/rdpt-host.txt)
+  set_tests_properties(rdpt_host PROPERTIES TIMEOUT 60)
+  add_test(NAME rdpt_viewer COMMAND rdpt_viewer_tests ${CMAKE_SOURCE_DIR}/output/rdpt-viewer.txt)
+  set_tests_properties(rdpt_viewer PROPERTIES TIMEOUT 90)
+  add_test(NAME virtual_av_tests COMMAND virtual_av_tests)
+endif()

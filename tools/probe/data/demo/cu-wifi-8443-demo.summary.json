@@ -1,0 +1,23 @@
+{
+  "run_id": "demo01",
+  "tag": "cu-wifi-8443",
+  "host": "203.0.113.10",
+  "port": 443,
+  "mode": "echo",
+  "proto": "udp",
+  "sent": 1200,
+  "recv": 1196,
+  "loss_pct": 0.33,
+  "rtt_p50_ms": 29.02,
+  "rtt_p95_ms": 33.19,
+  "rtt_p99_ms": 42.48,
+  "rtt_min_ms": 21.24,
+  "rtt_max_ms": 48.11,
+  "rtt_mean_ms": 29.21,
+  "jitter_ms": 5.8,
+  "burst_loss_count": 12,
+  "burst_loss_max": 2,
+  "burst_hist": {},
+  "duration_s": 24.0,
+  "pps": 49.8
+}

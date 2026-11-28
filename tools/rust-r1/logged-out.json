@@ -1,0 +1,24 @@
+{
+  "status": {
+    "username": "",
+    "sharing": false,
+    "device": "",
+    "configured": true,
+    "saved": [],
+    "failure": "",
+    "version": "0.3.18",
+    "logDir": "fixture-only",
+    "canShare": false,
+    "phase": null,
+    "info": null,
+    "controller": null
+  },
+  "prefs": {
+    "quality": "smooth",
+    "network": "auto",
+    "recent": null
+  },
+  "devices": null,
+  "devices_error": null,
+  "holder_revoke": null
+}

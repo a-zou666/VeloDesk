@@ -1,0 +1,18 @@
+RDPPlus 0.4.0-alpha native Windows frontend
+
+Slint 1.18.1 — Copyright © SixtyFPS GmbH <info@slint.dev>
+Used under Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0.
+License text: licenses/LicenseRef-Slint-Royalty-free-2.0.md
+Attribution: the top-level 关于 button exposes Slint's AboutSlint widget.
+A text-only NOTICE does not satisfy Slint section 2 by itself.
+Website: https://slint.dev
+
+wgpu — MIT OR Apache-2.0 (gfx-rs developers)
+Rust windows crate — MIT OR Apache-2.0 (Microsoft)
+serde / serde_json — MIT OR Apache-2.0
+png — MIT OR Apache-2.0
+pollster — MIT OR Apache-2.0
+
+The distributed Rust-NOTICE.txt includes dependency notices and license texts.
+WebRTC-NOTICE.txt covers the statically linked libwebrtc distribution;
+Signal-NOTICE.txt and NVENC-NOTICE.txt accompany the unchanged host and signal.

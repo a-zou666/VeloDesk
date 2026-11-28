@@ -1,0 +1,10 @@
+{
+  "run_id": "cu-wifi-up",
+  "tag": "cu-wifi-up",
+  "host": "203.0.113.10",
+  "port": 443,
+  "mode": "up",
+  "proto": "udp",
+  "throughput_mbps": 11.8,
+  "duration_s": 15.0
+}

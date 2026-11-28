@@ -1,0 +1,23 @@
+{
+  "run_id": "demo04",
+  "tag": "cu-wifi-443-tcp",
+  "host": "203.0.113.10",
+  "port": 443,
+  "mode": "echo",
+  "proto": "tcp",
+  "sent": 1200,
+  "recv": 1200,
+  "loss_pct": 0.0,
+  "rtt_p50_ms": 26.93,
+  "rtt_p95_ms": 30.92,
+  "rtt_p99_ms": 39.33,
+  "rtt_min_ms": 17.95,
+  "rtt_max_ms": 45.97,
+  "rtt_mean_ms": 27.1,
+  "jitter_ms": 3.2,
+  "burst_loss_count": 12,
+  "burst_loss_max": 1,
+  "burst_hist": {},
+  "duration_s": 24.0,
+  "pps": 50.0
+}

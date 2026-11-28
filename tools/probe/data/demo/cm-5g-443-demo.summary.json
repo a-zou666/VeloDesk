@@ -1,0 +1,23 @@
+{
+  "run_id": "demo03",
+  "tag": "cm-5g-443",
+  "host": "203.0.113.10",
+  "port": 443,
+  "mode": "echo",
+  "proto": "udp",
+  "sent": 1200,
+  "recv": 1182,
+  "loss_pct": 1.5,
+  "rtt_p50_ms": 45.92,
+  "rtt_p95_ms": 53.01,
+  "rtt_p99_ms": 67.9,
+  "rtt_min_ms": 34.16,
+  "rtt_max_ms": 78.7,
+  "rtt_mean_ms": 46.36,
+  "jitter_ms": 22.7,
+  "burst_loss_count": 12,
+  "burst_loss_max": 8,
+  "burst_hist": {},
+  "duration_s": 24.5,
+  "pps": 48.2
+}

@@ -1,0 +1,211 @@
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <map>
+#include <vector>
+#include "rdpplus/rdpt/rs.hpp"
+#include "rdpplus/rdpt/wire.hpp"
+
+namespace rdpplus::rdpt {
+// Loss accounting that tolerates reordering: a sequence number is judged lost only once the
+// highest received number is 16 past it, so a late packet is never counted as a loss.
+class LossWindow {
+ public:
+  static constexpr int64_t reorder = 16;
+  LossWindow() { slots_.fill(-1); }
+  void add(uint32_t raw) {
+    const int64_t seq = unwrap(raw);
+    if (seq <= final_) return;
+    slots_[size_t(seq % slots)] = seq;
+    if (seq > hi_) hi_ = seq;
+    while (final_ < hi_ - reorder) {
+      ++final_;
+      if (slots_[size_t(final_ % slots)] == final_) { ++received_; previous_lost_ = false; }
+      else { ++lost_; if (!previous_lost_) ++runs_; previous_lost_ = true; }
+    }
+  }
+  struct Counts { uint32_t received, lost, runs; };
+  Counts take() { Counts c{received_, lost_, runs_}; received_ = lost_ = runs_ = 0; return c; }
+ private:
+  static constexpr size_t slots = 4096;
+  int64_t unwrap(uint32_t raw) {
+    if (hi_ < 0) { final_ = int64_t(raw) - 1; return raw; }
+    return hi_ + int32_t(raw - uint32_t(hi_));
+  }
+  std::array<int64_t, slots> slots_{};
+  int64_t hi_ = -1, final_ = -1;
+  uint32_t received_ = 0, lost_ = 0, runs_ = 0;
+  bool previous_lost_ = false;
+};
+
+struct Frame {
+  uint32_t id = 0;
+  bool key = false;
+  std::vector<uint8_t> data;
+  int64_t capture_ms = 0;  // sender clock
+  bool recovery = false;
+};
+
+// RDPT receiver. Rebuilds frames from any k shards per block and hands them out strictly in
+// order. A frame that cannot be completed within 250 ms of its first shard (or that never shows
+// up while later ones do) is given up; FEEDBACK then asks for Reference Frame Invalidation
+// relative to the last delivered frame (falling back to IDR if no reference is available).
+// FEEDBACK every 10 ms carries loss counts and per-block NACKs.
+class Receiver {
+ public:
+  static constexpr int64_t give_up_us = 250000;
+  static constexpr int64_t rfi_timeout_us = 500000;
+  explicit Receiver(uint32_t session, bool rfi_enabled = false) : session_(session), rfi_enabled_(rfi_enabled) {}
+  void set_rfi_enabled(bool enabled) { rfi_enabled_ = enabled; }
+  void set_rtt_ms(double rtt_ms) { if (rtt_ms > 0) rtt_ms_ = rtt_ms; }
+  void require_key() { need_key_ = true; need_recovery_ = false; recovery_requested_at_ = 0; }
+
+  std::vector<Frame> on_packet(int64_t now_us, const uint8_t* p, size_t n, bool count_loss = true) {
+    std::vector<Frame> out;
+    auto h = decode_shard(p, n);
+    if (!h || h->session != session_) return out;
+    if (count_loss) loss_.add(h->seq);
+    if (!started_) { started_ = true; next_ = h->frame; }
+    if (!delivered_any_ && h->frame < next_) next_ = h->frame;
+    if (h->frame < next_) return out;
+    auto it = frames_.find(h->frame);
+    if (it == frames_.end()) {
+      auto lay = layout(h->size);
+      if (!lay || lay->ks.size() != h->blocks || lay->shard_len != h->len) return out;
+      Pending pf;
+      pf.size = h->size; pf.layout = *lay; pf.key = h->key(); pf.recovery = h->recovery();
+      pf.capture_ms = h->capture_ms; pf.first_us = now_us;
+      pf.blocks.resize(lay->ks.size());
+      it = frames_.emplace(h->frame, std::move(pf)).first;
+    }
+    auto& pf = it->second;
+    pf.last_us = now_us;
+    if (h->k != pf.layout.ks[h->block] || pf.done) { deliver(now_us, out); return out; }
+    auto& b = pf.blocks[h->block];
+    if (b.shards.empty()) b.shards.resize(max_shards);
+    if (!b.done && b.shards[h->index].empty()) {
+      b.shards[h->index].assign(p + shard_header_size, p + shard_header_size + h->len);
+      if (++b.count >= h->k) complete_block(pf, h->block);
+    }
+    if (!pf.done && std::all_of(pf.blocks.begin(), pf.blocks.end(), [](const Block& x) { return x.done; })) assemble(pf);
+    deliver(now_us, out);
+    return out;
+  }
+  // Frames freed by giving up on a stalled one.
+  std::vector<Frame> poll(int64_t now_us) { std::vector<Frame> out; deliver(now_us, out); return out; }
+
+  Feedback feedback(int64_t now_us) {
+    Feedback f;
+    f.session = session_; f.seq = feedback_seq_++;
+    const auto c = loss_.take();
+    f.received = c.received; f.lost = c.lost; f.runs = c.runs;
+    f.key_request = need_key_;
+    f.ref_invalid = rfi_enabled_ && need_recovery_ && !need_key_ && delivered_any_;
+    f.has_ack = rfi_enabled_ && delivered_any_ && !need_key_;
+    f.ack_frame = last_delivered_;
+    const uint32_t hi = frames_.empty() ? next_ : frames_.rbegin()->first;
+    for (auto& [id, pf] : frames_) {
+      if (pf.done || f.nacks.size() >= max_nacks) continue;
+      // Settled: nothing new for 2 ms and either a later frame has started or 5 ms of silence.
+      if (now_us - pf.last_us < 2000 || (id >= hi && now_us - pf.last_us < 5000)) continue;
+      for (size_t b = 0; b < pf.blocks.size() && f.nacks.size() < max_nacks; ++b)
+        if (!pf.blocks[b].done) f.nacks.push_back({id, uint8_t(b), uint8_t(std::min(pf.blocks[b].count, 254))});
+    }
+    for (uint32_t id = next_; id < hi && f.nacks.size() < max_nacks; ++id)
+      if (!frames_.count(id)) f.nacks.push_back({id, whole_frame, 0});
+    return f;
+  }
+  bool key_needed() const { return need_key_; }
+  bool recovery_needed() const { return need_recovery_; }
+  uint64_t recovered_shards() const { return recovered_; }
+  uint64_t dropped_frames() const { return dropped_; }
+
+ private:
+  struct Block {
+    std::vector<std::vector<uint8_t>> shards;
+    int count = 0;
+    bool done = false;
+    std::vector<std::vector<uint8_t>> data;
+  };
+  struct Pending {
+    uint32_t size = 0;
+    Layout layout;
+    bool key = false, recovery = false, done = false;
+    int64_t capture_ms = 0, first_us = 0, last_us = 0;
+    std::vector<Block> blocks;
+    std::vector<uint8_t> data;
+  };
+  void complete_block(Pending& pf, size_t block) {
+    auto& b = pf.blocks[block];
+    const int k = pf.layout.ks[block];
+    std::vector<const uint8_t*> ptrs(max_shards, nullptr);
+    for (int i = 0; i < max_shards; ++i) if (!b.shards[size_t(i)].empty()) ptrs[size_t(i)] = b.shards[size_t(i)].data();
+    int had = 0;
+    for (int i = 0; i < k; ++i) had += ptrs[size_t(i)] != nullptr;
+    if (!recover(k, pf.layout.shard_len, ptrs, b.data)) return;
+    recovered_ += uint64_t(k - had);
+    b.done = true;
+    b.shards.clear();
+    b.shards.shrink_to_fit();
+  }
+  void assemble(Pending& pf) {
+    pf.data.reserve(pf.layout.shards() * pf.layout.shard_len);
+    for (auto& b : pf.blocks) for (auto& s : b.data) pf.data.insert(pf.data.end(), s.begin(), s.end());
+    pf.data.resize(pf.size);
+    pf.blocks.clear();
+    pf.done = true;
+  }
+  void drop(uint32_t id) { frames_.erase(id); next_ = id + 1; }
+  int64_t effective_give_up_us() const {
+    if (rfi_enabled_ && delivered_any_) return std::clamp<int64_t>(int64_t(rtt_ms_ * 1800.0), 80000, 180000);
+    return give_up_us;
+  }
+  void request_repair(int64_t now_us) {
+    if (rfi_enabled_ && delivered_any_) {
+      need_recovery_ = true;
+      if (recovery_requested_at_ == 0) recovery_requested_at_ = now_us;
+    } else {
+      need_key_ = true;
+    }
+  }
+  void deliver(int64_t now_us, std::vector<Frame>& out) {
+    const int64_t limit_us = effective_give_up_us();
+    if (need_recovery_ && !need_key_ && recovery_requested_at_ > 0 && now_us - recovery_requested_at_ > rfi_timeout_us) {
+      need_key_ = true;
+    }
+    while (true) {
+      auto it = frames_.find(next_);
+      if (it != frames_.end() && it->second.done) {
+        auto& pf = it->second;
+        if (need_key_ && !pf.key) { ++dropped_; drop(next_); continue; }
+        if (need_recovery_ && !pf.key && !pf.recovery) { ++dropped_; drop(next_); continue; }
+        if (pf.key || pf.recovery) {
+          need_key_ = false;
+          need_recovery_ = false;
+          recovery_requested_at_ = 0;
+        }
+        out.push_back({next_, pf.key, std::move(pf.data), pf.capture_ms, pf.recovery});
+        delivered_any_ = true;
+        last_delivered_ = next_;
+        drop(next_);
+        continue;
+      }
+      if (it == frames_.end()) {
+        auto later = frames_.upper_bound(next_);
+        if (later != frames_.end() && now_us - later->second.first_us > limit_us) { request_repair(now_us); ++dropped_; ++next_; continue; }
+        return;
+      }
+      if (now_us - it->second.first_us > limit_us) { request_repair(now_us); ++dropped_; drop(next_); continue; }
+      return;
+    }
+  }
+  uint32_t session_, next_ = 0, feedback_seq_ = 0, last_delivered_ = 0;
+  bool started_ = false, delivered_any_ = false, need_key_ = true, need_recovery_ = false, rfi_enabled_ = false;
+  double rtt_ms_ = 60.0;
+  int64_t recovery_requested_at_ = 0;
+  std::map<uint32_t, Pending> frames_;
+  LossWindow loss_;
+  uint64_t recovered_ = 0, dropped_ = 0;
+};
+}  // namespace rdpplus::rdpt

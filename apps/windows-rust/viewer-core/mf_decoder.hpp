@@ -1,0 +1,121 @@
+#pragma once
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mftransform.h>
+#include <mferror.h>
+#include <wmcodecdsp.h>
+#include <codecapi.h>
+#include <d3d11_1.h>
+#include <d3d10.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
+#include <map>
+#include <functional>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <iostream>
+#include <mutex>
+#include <sstream>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+#include "api/video_codecs/video_decoder.h"
+#include "api/video_codecs/video_decoder_factory.h"
+#include "api/video_codecs/builtin_video_decoder_factory.h"
+#include "api/video/i420_buffer.h"
+#include "modules/video_coding/include/video_error_codes.h"
+#include "libyuv.h"
+namespace viewer_mf {
+using Microsoft::WRL::ComPtr;
+inline void check(HRESULT h,const char* operation){if(FAILED(h)){std::ostringstream s;s<<operation<<" HRESULT=0x"<<std::hex<<uint32_t(h);throw std::runtime_error(s.str());}}
+using Clock=std::chrono::steady_clock;
+inline double ms(Clock::time_point t){return std::chrono::duration<double,std::milli>(Clock::now()-t).count();}
+struct Metrics {std::vector<double> decode_ms,readback_ms,convert_ms;unsigned frames=0;bool d3d11=false;UINT bind=0,misc=0,array=0;HRESULT direct_shared=E_PENDING;};
+inline std::mutex metrics_mutex;
+inline Metrics metrics;
+struct MetricsWindow{std::mutex mutex;Metrics samples;};
+inline void record(std::vector<double>& values,double value,unsigned count){if(values.size()<1024)values.push_back(value);else values[(count-1)%1024]=value;}
+
+// Viewer-only synchronous Microsoft H264 MFT with a D3D11 device manager.
+// Software output is an error: the probe must prove DXVA output, not infer it.
+class Decoder final:public webrtc::VideoDecoder {
+ public:
+  explicit Decoder(std::shared_ptr<MetricsWindow> window=nullptr):window_(std::move(window)){}
+  ~Decoder() override{Release();}
+  bool Configure(const Settings&) override {Release();configured_=true;return true;}
+  int32_t RegisterDecodeCompleteCallback(webrtc::DecodedImageCallback* c) override {callback_=c;return WEBRTC_VIDEO_CODEC_OK;}
+  DecoderInfo GetDecoderInfo()const override{return {"Media Foundation H264 / D3D11",hardware_};}
+  int32_t Decode(const webrtc::EncodedImage& image,int64_t)override {
+    try {
+      if(!configured_||!callback_)return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
+      if(!transform_)open();
+      ComPtr<IMFMediaBuffer> buffer;check(MFCreateMemoryBuffer(DWORD(image.size()),&buffer),"MFCreateMemoryBuffer");
+      BYTE* data=nullptr;check(buffer->Lock(&data,nullptr,nullptr),"input Lock");memcpy(data,image.data(),image.size());check(buffer->Unlock(),"input Unlock");check(buffer->SetCurrentLength(DWORD(image.size())),"input length");
+      ComPtr<IMFSample> sample;check(MFCreateSample(&sample),"MFCreateSample");check(sample->AddBuffer(buffer.Get()),"AddBuffer");
+      // RTP timestamp maps exactly to this sample's output; no FIFO guessing.
+      const LONGLONG time=LONGLONG(image.RtpTimestamp())*10000000/90000;
+      check(sample->SetSampleTime(time),"SetSampleTime");check(sample->SetSampleDuration(10000000/60),"SetSampleDuration");
+      if(pending_.size()>=64)throw std::runtime_error("H264 decoder output stalled (64 pending samples)");
+      pending_[time]={image.RtpTimestamp(),Clock::now()};
+      check(transform_->ProcessInput(0,sample.Get(),0),"ProcessInput");
+      output();return WEBRTC_VIDEO_CODEC_OK;
+    }catch(const std::exception& e){last_error=e.what();std::cerr<<"MF_DECODER_ERROR "<<last_error<<'\n';return WEBRTC_VIDEO_CODEC_ERROR;}
+  }
+  int32_t Release()override {transform_.Reset();manager_.Reset();staging_.Reset();completion_.Reset();context_.Reset();device_.Reset();pending_.clear();hardware_=false;configured_=false;if(com_){CoUninitialize();com_=false;}return WEBRTC_VIDEO_CODEC_OK;}
+  std::string last_error;
+ private:
+  void open(){
+    HRESULT hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);if(hr==S_OK||hr==S_FALSE)com_=true;else if(hr!=RPC_E_CHANGED_MODE)check(hr,"CoInitializeEx");
+    ComPtr<IDXGIFactory1> factory;check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"DXGI factory");
+    ComPtr<IDXGIAdapter1> adapter;
+    for(UINT i=0;;i++){ComPtr<IDXGIAdapter1> a;hr=factory->EnumAdapters1(i,&a);if(hr==DXGI_ERROR_NOT_FOUND)throw std::runtime_error("Hardware DXGI adapter not found");check(hr,"EnumAdapters1");DXGI_ADAPTER_DESC1 d{};check(a->GetDesc1(&d),"GetDesc1");if(!(d.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)){adapter=a;break;}}
+    check(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,D3D11_CREATE_DEVICE_VIDEO_SUPPORT|D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&device_,nullptr,&context_),"D3D11CreateDevice");
+    D3D11_QUERY_DESC completion_desc{D3D11_QUERY_EVENT,0};check(device_->CreateQuery(&completion_desc,&completion_),"completion query");
+    ComPtr<ID3D10Multithread> multi;check(device_.As(&multi),"ID3D10Multithread");multi->SetMultithreadProtected(TRUE);
+    UINT reset=0;check(MFCreateDXGIDeviceManager(&reset,&manager_),"MFCreateDXGIDeviceManager");check(manager_->ResetDevice(device_.Get(),reset),"ResetDevice");
+    check(CoCreateInstance(CLSID_CMSH264DecoderMFT,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&transform_)),"CMSH264DecoderMFT");
+    ComPtr<IMFAttributes> attributes;check(transform_->GetAttributes(&attributes),"GetAttributes");UINT aware=0;check(attributes->GetUINT32(MF_SA_D3D11_AWARE,&aware),"D3D11 aware");if(!aware)throw std::runtime_error("H264 MFT not D3D11 aware");
+    check(attributes->SetUINT32(MF_LOW_LATENCY,TRUE),"MF_LOW_LATENCY");
+    check(transform_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,reinterpret_cast<ULONG_PTR>(manager_.Get())),"SET_D3D_MANAGER");
+    ComPtr<IMFMediaType> input;check(MFCreateMediaType(&input),"input media type");check(input->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Video),"input major");check(input->SetGUID(MF_MT_SUBTYPE,MFVideoFormat_H264),"input H264");check(input->SetUINT32(MF_MT_INTERLACE_MODE,MFVideoInterlace_Progressive),"input progressive");
+    check(transform_->SetInputType(0,input.Get(),0),"SetInputType H264");
+    check(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0),"BEGIN_STREAMING");check(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0),"START_OF_STREAM");
+  }
+  void select_output(){
+    for(DWORD i=0;;++i){ComPtr<IMFMediaType> type;HRESULT hr=transform_->GetOutputAvailableType(0,i,&type);if(hr==MF_E_NO_MORE_TYPES)throw std::runtime_error("No NV12 output type");check(hr,"GetOutputAvailableType");GUID subtype{};check(type->GetGUID(MF_MT_SUBTYPE,&subtype),"output subtype");if(subtype!=MFVideoFormat_NV12)continue;
+      check(transform_->SetOutputType(0,type.Get(),0),"SetOutputType NV12");check(MFGetAttributeSize(type.Get(),MF_MT_FRAME_SIZE,&width_,&height_),"output size");MFVideoArea aperture{};UINT32 aperture_size=0;HRESULT aperture_result=type->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE,reinterpret_cast<UINT8*>(&aperture),sizeof(aperture),&aperture_size);crop_x_=crop_y_=0;if(aperture_result!=MF_E_ATTRIBUTENOTFOUND){check(aperture_result,"display aperture");if(aperture_size!=sizeof(aperture)||aperture.OffsetX.fract||aperture.OffsetY.fract||aperture.OffsetX.value<0||aperture.OffsetY.value<0||aperture.OffsetX.value%2||aperture.OffsetY.value%2||aperture.Area.cx<=0||aperture.Area.cy<=0||UINT(aperture.OffsetX.value+aperture.Area.cx)>width_||UINT(aperture.OffsetY.value+aperture.Area.cy)>height_)throw std::runtime_error("Invalid NV12 display aperture");crop_x_=aperture.OffsetX.value;crop_y_=aperture.OffsetY.value;width_=aperture.Area.cx;height_=aperture.Area.cy;}std::cout<<"MF_VISIBLE_SIZE "<<width_<<"x"<<height_<<"\n";return;}
+  }
+  void output(){
+    for(;;){
+      MFT_OUTPUT_DATA_BUFFER out{};DWORD status=0;HRESULT hr=transform_->ProcessOutput(0,1,&out,&status);ComPtr<IMFCollection> events;events.Attach(out.pEvents);
+      if(hr==MF_E_TRANSFORM_STREAM_CHANGE||hr==MF_E_TRANSFORM_TYPE_NOT_SET){select_output();continue;}
+      if(hr==MF_E_TRANSFORM_NEED_MORE_INPUT)return;
+      check(hr,"ProcessOutput");ComPtr<IMFSample> sample;sample.Attach(out.pSample);if(!sample)throw std::runtime_error("MFT returned no sample");
+      LONGLONG time=0;check(sample->GetSampleTime(&time),"output timestamp");auto pending=pending_.find(time);if(pending==pending_.end())throw std::runtime_error("Unmatched decoded timestamp");const auto rtp=pending->second.first;const auto decode_started=pending->second.second;pending_.erase(pending);
+      ComPtr<IMFMediaBuffer> buffer;check(sample->GetBufferByIndex(0,&buffer),"output buffer");ComPtr<IMFDXGIBuffer> dxgi;check(buffer.As(&dxgi),"hardware IMFDXGIBuffer required");ComPtr<ID3D11Texture2D> texture;check(dxgi->GetResource(IID_PPV_ARGS(&texture)),"D3D11 output texture");UINT subresource=0;check(dxgi->GetSubresourceIndex(&subresource),"output subresource");
+      D3D11_TEXTURE2D_DESC desc{};texture->GetDesc(&desc);if(desc.Format!=DXGI_FORMAT_NV12||!(desc.BindFlags&D3D11_BIND_DECODER))throw std::runtime_error("Output is not an NV12 decoder surface");hardware_=true;
+      context_->End(completion_.Get());context_->Flush();BOOL finished=FALSE;for(;;){HRESULT ready=context_->GetData(completion_.Get(),&finished,sizeof(finished),D3D11_ASYNC_GETDATA_DONOTFLUSH);if(ready==S_OK&&finished)break;if(FAILED(ready))check(ready,"GPU decode completion");if(ms(decode_started)>2000)throw std::runtime_error("D3D11 decode completion timeout");std::this_thread::yield();}const double decode=ms(decode_started);
+      const auto read_started=Clock::now();D3D11_TEXTURE2D_DESC stage=desc;stage.ArraySize=1;stage.MipLevels=1;stage.Usage=D3D11_USAGE_STAGING;stage.BindFlags=0;stage.CPUAccessFlags=D3D11_CPU_ACCESS_READ;stage.MiscFlags=0;
+      if(!staging_||stage.Width!=stage_width_||stage.Height!=stage_height_){staging_.Reset();check(device_->CreateTexture2D(&stage,nullptr,&staging_),"staging texture");stage_width_=stage.Width;stage_height_=stage.Height;}
+      context_->CopySubresourceRegion(staging_.Get(),0,0,0,0,texture.Get(),subresource,nullptr);
+      D3D11_MAPPED_SUBRESOURCE mapped{};check(context_->Map(staging_.Get(),0,D3D11_MAP_READ,0,&mapped),"readback Map");
+      auto pixels=webrtc::I420Buffer::Create(width_,height_);auto y=static_cast<const uint8_t*>(mapped.pData);int converted=libyuv::NV12ToI420(y+size_t(crop_y_)*mapped.RowPitch+crop_x_,mapped.RowPitch,y+size_t(mapped.RowPitch)*desc.Height+size_t(crop_y_/2)*mapped.RowPitch+crop_x_,mapped.RowPitch,pixels->MutableDataY(),pixels->StrideY(),pixels->MutableDataU(),pixels->StrideU(),pixels->MutableDataV(),pixels->StrideV(),width_,height_);context_->Unmap(staging_.Get(),0);if(converted)throw std::runtime_error("NV12ToI420 failed");const double readback=ms(read_started);
+      {auto& mutex=window_?window_->mutex:metrics_mutex;auto& metrics=window_?window_->samples:viewer_mf::metrics;std::lock_guard lock(mutex);if(metrics.frames==0){ComPtr<IDXGIResource1> shared;hr=texture.As(&shared);HANDLE handle=nullptr;if(SUCCEEDED(hr))hr=shared->CreateSharedHandle(nullptr,DXGI_SHARED_RESOURCE_READ,nullptr,&handle);metrics.direct_shared=hr;if(handle)CloseHandle(handle);metrics.bind=desc.BindFlags;metrics.misc=desc.MiscFlags;metrics.array=desc.ArraySize;}metrics.frames++;metrics.d3d11=true;record(metrics.decode_ms,decode,metrics.frames);record(metrics.readback_ms,readback,metrics.frames);}
+      auto frame=webrtc::VideoFrame::Builder().set_video_frame_buffer(pixels).set_rtp_timestamp(rtp).build();callback_->Decoded(frame);
+    }
+  }
+  std::shared_ptr<MetricsWindow> window_;
+  webrtc::DecodedImageCallback* callback_=nullptr;
+  ComPtr<IMFTransform> transform_;ComPtr<IMFDXGIDeviceManager> manager_;ComPtr<ID3D11Device> device_;ComPtr<ID3D11DeviceContext> context_;ComPtr<ID3D11Texture2D> staging_;ComPtr<ID3D11Query> completion_;
+  UINT crop_x_=0,crop_y_=0,width_=0,height_=0,stage_width_=0,stage_height_=0;bool com_=false,configured_=false,hardware_=false;
+  std::map<LONGLONG,std::pair<uint32_t,Clock::time_point>> pending_;
+};
+class Factory final:public webrtc::VideoDecoderFactory {
+ public:
+  explicit Factory(std::shared_ptr<MetricsWindow> window=nullptr):window_(std::move(window)){}
+  std::vector<webrtc::SdpVideoFormat> GetSupportedFormats()const override{auto formats=builtin_->GetSupportedFormats();formats.push_back(webrtc::SdpVideoFormat("H264",{{"profile-level-id","42e033"},{"level-asymmetry-allowed","1"},{"packetization-mode","1"}}));return formats;}
+  std::unique_ptr<webrtc::VideoDecoder> Create(const webrtc::Environment& env,const webrtc::SdpVideoFormat& f)override{if(f.name=="H264")return std::make_unique<Decoder>(window_);return builtin_->Create(env,f);}
+ private:std::shared_ptr<MetricsWindow> window_;std::unique_ptr<webrtc::VideoDecoderFactory> builtin_=webrtc::CreateBuiltinVideoDecoderFactory();
+};
+}
