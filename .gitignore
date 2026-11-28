@@ -1,0 +1,51 @@
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+
+# 生成的报告
+tools/probe/report.html
+tools/probe/*-report.html
+
+# 依赖、缓存与构建产物（由 tools/bootstrap_*.py 与 tools/build.ps1 重新生成）
+/deps/
+/.cache/
+/build/
+/output/
+/tmp/
+/autobuild/logs/
+/autobuild/processed/
+/autobuild/status.json
+/autobuild/watcher.json
+/autobuild/request.txt
+apps/android/.gradle/
+apps/android/build/
+apps/android/app/build/
+apps/android/local.properties
+apps/**/target/
+*.apk
+*.exe
+*.dll
+*.obj
+*.pdb
+*.7z
+
+# 机密：服务器配置、配对与签名材料
+*.pem
+*.key
+*.keystore
+*.jks
+public-server.json
+server.json
+default-server.local.json
+
+# 本地工具与工作区助手缓存
+/.workbuddy/
+/.ccgui/
+
+# 嵌套缓存与下载的论文原件
+.cache/
+/research/
+/autobuild/
+research/sources/*.pdf
+research/sources/*.part

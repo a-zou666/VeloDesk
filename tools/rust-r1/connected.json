@@ -1,0 +1,77 @@
+{
+  "status": {
+    "username": "林同学",
+    "sharing": true,
+    "device": "123456789",
+    "configured": true,
+    "saved": [
+      {
+        "id": "456789012",
+        "name": "办公室工作站 · 长名称用于检查悬停全文与截断",
+        "grant": "fixture-grant-a"
+      },
+      {
+        "id": "234567890",
+        "name": "家里的电脑",
+        "grant": "fixture-grant-b"
+      },
+      {
+        "id": "567890123",
+        "name": "协作设备",
+        "grant": "fixture-grant-c"
+      }
+    ],
+    "failure": "",
+    "version": "0.3.18",
+    "logDir": "fixture-only",
+    "canShare": true,
+    "phase": "connected",
+    "info": {
+      "device": "123456789",
+      "code": "482913",
+      "expires": 1794536630,
+      "qr": true
+    },
+    "controller": {
+      "kind": "android"
+    }
+  },
+  "prefs": {
+    "quality": "smooth",
+    "network": "auto",
+    "recent": [
+      {
+        "device": "456789012",
+        "name": "办公室电脑",
+        "at": 1794532478
+      },
+      {
+        "device": "234567890",
+        "name": "家里的电脑",
+        "at": 1794449678
+      }
+    ]
+  },
+  "devices": [
+    {
+      "id": "123456789",
+      "name": "本机笔记本",
+      "online": true,
+      "lastSeen": 1794536078
+    },
+    {
+      "id": "456789012",
+      "name": "办公室工作站 · 长名称用于检查悬停全文与截断",
+      "online": true,
+      "lastSeen": 1794536078
+    },
+    {
+      "id": "234567890",
+      "name": "家里的电脑",
+      "online": false,
+      "lastSeen": 1794535478
+    }
+  ],
+  "devices_error": null,
+  "holder_revoke": true
+}

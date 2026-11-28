@@ -1,0 +1,29 @@
+[Unit]
+Description=RDPPlus authenticated public signaling and TURN
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+LoadCredential=server.json:/opt/rdpplus/private/server.json
+ExecStart=@RELEASE@/rdpplus-public --serve-public --public-config ${CREDENTIALS_DIRECTORY}/server.json
+Restart=on-failure
+RestartSec=5
+Environment=GOMEMLIMIT=160MiB
+Environment=GOMAXPROCS=2
+MemoryMax=192M
+TasksMax=128
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,53 @@
+plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+android {
+    namespace 'dev.rdpplus.client'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'dev.rdpplus.client'
+        minSdk 26
+        targetSdk 36
+        versionCode 40
+        versionName '0.4.0-alpha'
+        testInstrumentationRunner providers.gradleProperty('rdpplusTestRunner').getOrElse('dev.rdpplus.client.UiSmokeInstrumentation')
+        ndk { abiFilters 'arm64-v8a', 'x86_64' }
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    kotlinOptions { jvmTarget = '17' }
+    signingConfigs { debug { storeFile rootProject.file('../../.cache/android/debug.keystore') } }
+    buildTypes { release {
+        debuggable false
+        minifyEnabled true
+        shrinkResources true
+        signingConfig signingConfigs.debug
+        proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+    } }
+}
+dependencies {
+    implementation files('../../../deps/android/zxing-core-3.5.3.jar')
+    implementation 'io.github.webrtc-sdk:android:144.7559.12'
+    testImplementation 'junit:junit:4.13.2'
+}
+def catalogFile = file('../../../services/signal/desktop/quality-tiers.json')
+def generatedCatalogDir = layout.buildDirectory.dir('generated/qualityCatalog')
+android.sourceSets.main.java.srcDir(generatedCatalogDir)
+def generateQualityCatalog = tasks.register('generateQualityCatalog') {
+    inputs.file(catalogFile)
+    outputs.dir(generatedCatalogDir)
+    doLast {
+        def catalog = new groovy.json.JsonSlurper().parse(catalogFile)
+        assert catalog.tiers.collect { it.value }.unique().size() == catalog.tiers.size()
+        assert catalog.tiers.any { it.value == catalog.default }
+        def quote = { value -> groovy.json.JsonOutput.toJson(value) }
+        def out = new File(generatedCatalogDir.get().asFile, 'dev/rdpplus/client/GeneratedQualityTiers.kt')
+        out.parentFile.mkdirs()
+        out.setText("""package dev.rdpplus.client
+internal object GeneratedQualityTiers {
+    const val DEFAULT = ${quote(catalog.default)}
+    val values = arrayOf(${catalog.tiers.collect { quote(it.value) }.join(',')})
+    val labels = arrayOf(${catalog.tiers.collect { quote(it.label) }.join(',')})
+    val legacy: Map<String?, String> = mapOf(${(catalog.legacy ?: [:]).collect { k, v -> quote(k) + ' to ' + quote(v) }.join(',')})
+}
+""", 'UTF-8')
+    }
+}
+tasks.named('preBuild').configure { dependsOn(generateQualityCatalog) }

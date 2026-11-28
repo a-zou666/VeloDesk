@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#0b7c73" />
+    <title>RDPPlus · 电脑，就在手边</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <main id="home">
+      <aside>
+        <div class="brandBlock">
+          <a class="brand" href="#" aria-label="RDPPlus 首页">R<span>+</span></a>
+          <div class="brandText"><strong>RDPPlus</strong></div>
+        </div>
+
+        <nav class="tabs" aria-label="主导航">
+          <button class="nav" id="connectTab" data-page="connect" aria-current="page">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg>
+            <span>连接</span>
+          </button>
+          <button class="nav" id="shareTab" data-page="share">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 6v6c0 4.5 3.2 7.7 8 9 4.8-1.3 8-4.5 8-9V6l-8-3Z"/><path d="m9 12 2 2 4-4"/></svg>
+            <span>远程协助</span>
+            <i class="navBadge" id="shareBadge" hidden></i>
+          </button>
+          <button class="nav" id="devicesTab" data-page="devices">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+            <span>设备</span>
+            <em class="navBadge count" id="devicesBadge" hidden></em>
+          </button>
+          <button class="nav" id="settingsTab" data-page="settings">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.88-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1Z"/></svg>
+            <span>设置</span>
+          </button>
+        </nav>
+
+        <div class="account">
+          <span class="avatar" aria-hidden="true">R</span>
+          <div class="accountInfo">
+            <div id="username">尚未登录</div>
+            <button id="account">登录 / 注册</button>
+          </div>
+        </div>
+      </aside>
+
+      <section class="content">
+        <header class="statusBar" id="statusBar" aria-live="polite">
+          <div class="statusMain">
+            <strong id="statusText">正在读取本机状态…</strong>
+            <small id="statusSub"></small>
+          </div>
+          <div class="statusAction" id="statusAction"></div>
+        </header>
+
+        <div id="notice" role="status" hidden></div>
+
+        <section class="page" id="connectPage" data-page="connect">
+          <article class="card connectCard">
+            <div class="cardhead">
+              <span class="icon">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg>
+              </span>
+              <div class="cardTitle"><h2>连接他人的电脑</h2></div>
+            </div>
+            <form id="connectForm" novalidate>
+              <div class="connectRow">
+                <div>
+                  <label for="device">对方设备码</label>
+                  <input id="device" inputmode="numeric" maxlength="32" placeholder="000 000 000" required />
+                </div>
+                <div>
+                  <label for="code">验证码</label>
+                  <input id="code" inputmode="numeric" type="password" pattern="[0-9]{6}" maxlength="6" placeholder="6 位数字" required />
+                </div>
+                <button class="primary connectSubmit" type="submit">连接</button>
+              </div>
+              <div class="connectMeta">
+                <label class="check"><input type="checkbox" id="remember" />记住这台设备，下次免验证码</label>
+                <details class="connectOptions" id="connectOptions">
+                  <summary>连接选项 <span id="optionSummary"></span></summary>
+                  <div class="optionGrid">
+                    <select id="quality" aria-label="画质"><option value="smooth">跟手 · 1080p 60（推荐）</option></select>
+                    <select id="network" aria-label="网络">
+                      <option value="auto">网络：自动</option>
+                      <option value="fixed">网络：Wi-Fi · 有线</option>
+                      <option value="cellular">网络：移动网络 · 热点</option>
+                    </select>
+                  </div>
+                </details>
+              </div>
+              <p id="connectError" class="inlineError" role="alert" hidden></p>
+              <div class="recentBlock" id="recentBlock" hidden>
+                <div class="recentHead"><span>最近连接</span></div>
+                <div id="recentList"></div>
+              </div>
+            </form>
+          </article>
+        </section>
+
+        <section class="page" id="sharePage" data-page="share" hidden>
+          <article class="card shareCard">
+            <div class="cardhead">
+              <span class="icon">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 6v6c0 4.5 3.2 7.7 8 9 4.8-1.3 8-4.5 8-9V6l-8-3Z"/><path d="m9 12 2 2 4-4"/></svg>
+              </span>
+              <div class="cardTitle">
+                <h2>共享这台电脑</h2>
+                <p class="subtle" id="shareHint">在这台电脑上开始共享</p>
+              </div>
+              <span class="pill" id="sharingState">未开启</span>
+            </div>
+            <div class="hostGrid">
+              <div class="codeBox">
+                <label>本机设备码</label>
+                <strong id="myDevice">— — —</strong>
+              </div>
+              <div class="codeBox">
+                <label>验证码 <span id="expiry"></span></label>
+                <div class="codeLine">
+                  <strong id="myCode">— — —</strong>
+                  <button class="small" id="toggleCode" type="button" hidden>隐藏</button>
+                </div>
+              </div>
+              <div class="hostActions">
+                <button class="primary" id="share">开启远程协助</button>
+                <button class="small" id="copyShare" type="button" hidden>复制并分享</button>
+                <button class="small" id="qrButton" type="button" hidden>二维码</button>
+                <button class="small" id="rotateCode" type="button" hidden>换一个验证码</button>
+              </div>
+            </div>
+            <button class="link manageLink" id="grants" type="button">管理授权</button>
+            <p id="codeUpdated" role="status" hidden>验证码已更新，请把新码发给对方</p>
+            <details class="shareOptions"><summary>共享选项</summary><div class="options">
+              <label class="check"><input type="checkbox" id="lan" />仅局域网</label>
+              <label class="check"><input type="checkbox" id="adminControl" />允许操作需要管理员权限的窗口</label><button class="helpIcon" id="adminHelp" type="button" aria-label="管理员权限说明">?</button>
+              <small class="subtle" id="adminHint" hidden>开启时，请在这台电脑确认 Windows 提示</small>
+            </div></details>
+            <p id="shareError" class="inlineError" role="alert" hidden></p>
+          </article>
+        </section>
+
+        <section class="page" id="devicesPage" data-page="devices" hidden>
+          <article class="card devicesCard">
+            <div class="sectionhead">
+              <div class="sectionTitle"><span class="sectionMark"></span><h2>常用设备</h2></div>
+              <div class="sectionMeta"><span id="devicesUpdated">刚刚更新</span><button class="small ghost iconButton" id="refresh" type="button" aria-label="刷新设备">刷新</button></div>
+            </div>
+            <div class="devicesScroll">
+              <div id="savedList" class="deviceGrid"></div>
+              <div class="sectionhead second">
+                <div class="sectionTitle"><span class="sectionMark"></span><h2>我的设备</h2></div>
+              </div>
+              <div id="deviceList" class="deviceGrid"></div>
+            </div>
+            <p id="devicesError" class="inlineError" role="alert" hidden></p>
+            <button class="small" id="devicesRetry" type="button" hidden>重试</button>
+          </article>
+        </section>
+
+        <section class="page" id="settingsPage" data-page="settings" hidden>
+          <article class="card settingsCard">
+            <div class="cardhead"><div class="cardTitle"><h2>设置</h2></div></div>
+            <div class="settingsGrid">
+              <div class="settingRow">
+                <div><strong>账号</strong><small id="settingsAccount">未登录</small></div>
+                <button class="small" id="settingsLogin" type="button">登录 / 注册</button>
+              </div>
+              <div class="settingRow">
+                <div><strong>默认画质</strong><small>连接时沿用</small></div>
+                <select id="settingsQuality" aria-label="默认画质"></select>
+              </div>
+              <div class="settingRow">
+                <div><strong>默认网络</strong><small>连接时沿用</small></div>
+                <select id="settingsNetwork" aria-label="默认网络">
+                  <option value="auto">自动</option>
+                  <option value="fixed">Wi-Fi · 有线</option>
+                  <option value="cellular">移动网络 · 热点</option>
+                </select>
+              </div>
+              <div class="settingRow">
+                <div><strong>本机授权</strong><small>免验证码连接过这台电脑的设备</small></div>
+                <button class="small" id="settingsGrants" type="button">管理授权</button>
+              </div>
+              <div class="settingRow versionRow">
+                <div><strong>版本与诊断</strong><small id="versionText">—</small></div>
+                <div class="settingButtons"><button class="small" id="copyDiag" type="button">复制诊断</button><button class="small" id="openLog" type="button">日志目录</button></div>
+              </div>
+              <div class="settingRow trayRow" id="trayRow" hidden>
+                <div><strong>托盘运行</strong><small>关闭窗口后仍在托盘继续运行</small></div>
+                <span class="settingState">已开启</span>
+              </div>
+              <div class="settingRow aboutRow">
+                <div><strong>关于</strong><small>RDPPlus 远程桌面 · 本地工作台</small></div>
+              </div>
+            </div>
+            <p id="settingsError" class="inlineError" role="alert" hidden></p>
+          </article>
+        </section>
+      </section>
+    </main>
+
+    <section id="viewer" hidden>
+      <div id="screen" tabindex="0">
+        <video id="video" autoplay playsinline muted></video>
+        <audio id="audio" autoplay></audio>
+        <div id="remoteCursor" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 2v18l5-5 4 7 3-2-4-7h8Z"/></svg></div>
+        <div id="connecting">正在建立加密连接…</div>
+      </div>
+      <div id="viewerTop"><span id="viewerState">正在连接…</span><button id="viewerDiag">诊断</button></div>
+      <div id="toolbar">
+        <span id="metrics">等待画面</span>
+        <span class="toolDivider"></span>
+        <select id="sessionQuality" aria-label="切换画质"><option value="smooth">跟手 · 1080p 60（推荐）</option></select>
+        <button id="audioToggle">声音：开</button><button id="clipboard">剪贴板：开</button><button id="captureMouse">捕获鼠标</button><button id="sendText">文字</button><button id="shortcut">快捷键</button>
+        <span class="toolDivider"></span>
+        <button id="full">全屏</button><button id="fit">原尺寸</button><button id="hideTools">收起</button>
+        <button class="danger" id="disconnect">断开</button>
+      </div>
+      <button id="showTools" aria-label="展开工具栏" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button>
+    </section>
+
+    <dialog id="dialog">
+      <form id="modalForm">
+        <header>
+          <div class="dialogMark" aria-hidden="true">R<span>+</span></div>
+          <h2 id="modalTitle"></h2>
+          <button type="button" id="closeModal" aria-label="关闭"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+        </header>
+        <div id="modalBody"></div>
+        <div id="modalProgress" role="status" hidden><span class="spinner"></span>正在处理…</div>
+        <p id="modalError" role="alert"></p>
+        <button class="primary wide" id="modalSubmit" type="submit">确定</button>
+      </form>
+    </dialog>
+    <script src="/experience.js"></script>
+    <script src="/app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,164 @@
+import { ComboBox, LineEdit } from "std-widgets.slint";
+// Ink-Jade Lacquer HUD session chrome: unified 40px top bar + full-height desktop viewport.
+component HudAction inherits Rectangle {
+    in property <string> text;
+    in property <string> reason;
+    in property <bool> enabled: true;
+    in property <bool> primary: false;
+    in property <bool> danger: false;
+    callback clicked();
+    min-height: 26px; max-height: 28px;
+    min-width: max(48px, label.preferred-width + 18px);
+    horizontal-stretch: 0;
+    preferred-width: label.preferred-width + 18px;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: !enabled ? #222c2a : danger ? #8d4238 : primary ? #56b8a8 : #30413e;
+    background: !enabled ? #161f1e : danger ? (touch.has-hover ? #6b2920 : #4d221d) : primary ? (touch.has-hover ? #237c72 : #1d6b62) : (touch.has-hover ? #263634 : #1d2927);
+    label := Text {
+        x: 7px; width: parent.width - 14px; overflow: elide;
+        text: root.text; font-size: 12px;
+        color: !root.enabled ? #6e7d79 : root.danger ? #f6b8ae : root.primary ? #fcf9f2 : #f4efe4;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    touch := TouchArea {
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { if root.enabled { root.clicked(); } }
+    }
+    Tooltip { text: @markdown("\{!root.enabled ? root.reason : root.text}"); }
+}
+
+export component SessionWindow inherits Window {
+ title: "RDPPlus · " + root.device-name;
+ background: #0c1211;
+ default-font-family: "Microsoft YaHei UI";
+ default-font-size: 13px;
+ preferred-width: 1120px; preferred-height: 720px; min-width: 640px; min-height: 380px;
+ in property <image> video;
+ in property <string> device-name;
+ in property <string> status: "正在连接…";
+ in property <string> path: "未取得";
+ in property <string> duration: "00:00";
+ in property <string> network: "正在测量";
+ in property <bool> connected;
+ in property <bool> failed;
+ in property <string> retry-text;
+ in-out property <bool> status-open: false;
+ in property <bool> reconnect-visible: false;
+ in property <float> reconnect-angle: 0;
+ in property <bool> view-only;
+ in-out property <bool> captured;
+ in-out property <bool> full;
+ in-out property <bool> audio: true;
+ in-out property <bool> clipboard: true;
+ in property <[string]> quality-labels;
+ in-out property <int> quality-index;
+ in-out property <string> text;
+ in-out property <bool> text-open;
+ in-out property <bool> smooth-wheel: true;
+ in property <image> cursor-image;
+ in property <float> cursor-x;
+ in property <float> cursor-y;
+ in property <float> cursor-width;
+ in property <float> cursor-height;
+ in property <bool> cursor-visible;
+ in property <float> viewport-x: screen.x / 1px;
+ in property <float> viewport-y: screen.y / 1px;
+ in property <float> viewport-width: screen.width / 1px;
+ in property <float> viewport-height: screen.height / 1px;
+ callback command(string);
+
+ VerticalLayout {
+  padding: 0px; spacing: 0px;
+  // Compact Ink-Jade HUD top control strip
+  Rectangle {
+   height: 40px; background: #131b1a;
+   Rectangle { x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: #2a3835; }
+   HorizontalLayout {
+    padding-left: 12px; padding-right: 10px; padding-top: 6px; padding-bottom: 6px; spacing: 6px;
+    VerticalLayout {
+     alignment: center;
+     Rectangle { width: 8px; height: 8px; border-radius: 4px; background: root.connected ? #1f8a65 : root.failed ? #b84231 : #b08b4f; }
+    }
+    Text { text: root.device-name == "" ? "远程电脑" : root.device-name; font-weight: 700; color: #f4efe4; font-size: 12.5px; vertical-alignment: center; overflow: elide; max-width: 140px; }
+    Text { text: root.connected ? root.duration : root.failed ? "已断开" : "连接中"; color: #9eadaa; font-size: 11.5px; vertical-alignment: center; }
+    Rectangle { width: 4px; }
+    HudAction { text: root.full ? "退出全屏" : "全屏"; clicked => { root.full = !root.full; root.command("fullscreen"); } }
+    if !root.view-only : HudAction { text: root.captured ? "释放键盘" : "捕获键盘"; primary: root.captured; enabled: root.connected; reason: "连接后可用"; clicked => { root.captured = !root.captured; root.command("capture"); } }
+    ComboBox { model: root.quality-labels; current-index <=> root.quality-index; enabled: root.connected; min-width: 136px; height: 28px; selected => { root.command("quality"); } }
+    HudAction { text: root.audio ? "声音 开" : "声音 关"; primary: root.audio; clicked => { root.audio = !root.audio; root.command("audio"); } }
+    if !root.view-only : HudAction { text: "文字"; primary: root.text-open; clicked => { root.captured = false; root.command("capture"); root.text-open = !root.text-open; } }
+    HudAction { text: "状态"; primary: root.status-open; clicked => { root.command("status"); } }
+    Rectangle { horizontal-stretch: 1; }
+    if root.connected : Rectangle {
+     height: 26px; border-radius: 13px; background: #18332f; border-width: 1px; border-color: #2c5e56;
+     HorizontalLayout {
+      padding-left: 10px; padding-right: 10px; spacing: 6px;
+      Text { text: root.path + " · " + root.network; color: #7ce0ce; font-size: 11px; font-weight: 600; vertical-alignment: center; max-width: 240px; overflow: elide; }
+     }
+    }
+    HudAction { text: "复制诊断"; clicked => { root.command("diagnostics"); } }
+    HudAction { text: "断开"; danger: true; clicked => { root.command("disconnect"); } }
+   }
+  }
+  if root.text-open && !root.view-only : Rectangle {
+   height: 44px; background: #182220;
+   Rectangle { x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: #2a3835; }
+   HorizontalLayout {
+    padding-left: 12px; padding-right: 10px; padding-top: 7px; padding-bottom: 7px; spacing: 8px;
+    LineEdit { text <=> root.text; placeholder-text: "输入文字，确认后发送（支持中文输入法）"; accepted => { root.command("text"); } }
+    HudAction { text: "发送文字"; primary: true; clicked => { root.command("text"); } }
+    HudAction { text: root.clipboard ? "剪贴板 开" : "剪贴板 关"; primary: root.clipboard; clicked => { root.clipboard = !root.clipboard; root.command("clipboard"); } }
+    HudAction { text: root.smooth-wheel ? "平滑滚轮" : "整格滚轮"; primary: root.smooth-wheel; clicked => { root.smooth-wheel = !root.smooth-wheel; } }
+   }
+  }
+  screen := Rectangle {
+   vertical-stretch: 1; background: #0c1211;
+   Image { source: root.video; image-fit: contain; width: parent.width; height: parent.height; }
+   if root.cursor-visible : Image { source: root.cursor-image; x: root.cursor-x * 1px; y: root.cursor-y * 1px; width: root.cursor-width * 1px; height: root.cursor-height * 1px; }
+   if root.connected && root.status-open : Rectangle {
+    background: #131b1aeb; border-width: 1px; border-color: #364744;
+    x: 12px; y: 12px; height: 36px; width: min(720px, parent.width - 24px); border-radius: 10px;
+    Text { text: (root.view-only ? "正在查看 " : "正在控制 ") + root.device-name + " · 已加密 · " + root.path + " · " + root.duration + " · " + root.network; color: #f4efe4; overflow: elide; vertical-alignment: center; x: 12px; width: parent.width - 24px; }
+   }
+   if root.captured : Rectangle {
+    background: #131b1ad9; border-width: 1px; border-color: #30413e; border-radius: 12px;
+    width: hint-text.preferred-width + 20px; height: 26px;
+    x: parent.width - self.width - 12px; y: parent.height - self.height - 10px;
+    hint-text := Text { text: "Ctrl+Alt+Backspace 释放键盘"; color: #7ce0ce; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+   }
+   if root.reconnect-visible : Rectangle {
+    background: #131b1aeb; border-width: 1px; border-color: #364744;
+    width: pill-text.preferred-width + 42px; height: 32px; border-radius: 16px;
+    x: parent.width - self.width - 12px; y: parent.height - self.height - (root.captured ? 42px : 12px);
+    HorizontalLayout {
+     padding-left: 10px; padding-right: 12px; spacing: 8px;
+     VerticalLayout {
+      alignment: center;
+      Rectangle {
+       width: 14px; height: 14px; border-radius: 7px; border-width: 2px; border-color: #2c5e56;
+       transform-origin: { x: self.width / 2, y: self.height / 2 }; transform-rotation: root.reconnect-angle * 1deg;
+       Rectangle { width: 4px; height: 4px; x: 5px; y: -1px; border-radius: 2px; background: #56b8a8; }
+      }
+     }
+     pill-text := Text { text: root.retry-text == "" ? "重连中" : root.retry-text; color: #f4efe4; font-size: 12px; vertical-alignment: center; }
+    }
+   }
+   if !root.connected && !root.reconnect-visible : Rectangle {
+    background: #182220; border-width: 1px; border-color: #32433f; border-radius: 16px;
+    width: min(460px, parent.width - 32px); height: root.failed ? 156px : 96px;
+    x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+    VerticalLayout {
+     padding: 18px; spacing: 12px;
+     Text { text: root.failed ? "连接已断开" : "正在连接 " + root.device-name; font-size: 16px; font-weight: 700; color: root.failed ? #f6b8ae : #f4efe4; horizontal-alignment: center; }
+     Text { text: root.status; color: #9eadaa; wrap: word-wrap; horizontal-alignment: center; }
+     if root.failed : HorizontalLayout {
+      alignment: center; spacing: 10px;
+      HudAction { text: "重新连接"; primary: true; clicked => { root.command("reconnect"); } }
+      HudAction { text: "关闭窗口"; clicked => { root.command("disconnect"); } }
+     }
+    }
+   }
+  }
+ }
+}

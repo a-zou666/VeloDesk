@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Debug APK only: renders the session chrome without a connection, for tools/android-ui-shots.ps1. -->
+        <activity android:name=".UiPreviewActivity" android:exported="true" android:screenOrientation="unspecified" />
+    </application>
+</manifest>

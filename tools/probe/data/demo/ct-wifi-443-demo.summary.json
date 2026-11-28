@@ -1,0 +1,23 @@
+{
+  "run_id": "demo02",
+  "tag": "ct-wifi-443",
+  "host": "203.0.113.10",
+  "port": 443,
+  "mode": "echo",
+  "proto": "udp",
+  "sent": 1200,
+  "recv": 1176,
+  "loss_pct": 2.0,
+  "rtt_p50_ms": 61.17,
+  "rtt_p95_ms": 69.86,
+  "rtt_p99_ms": 86.84,
+  "rtt_min_ms": 46.94,
+  "rtt_max_ms": 101.93,
+  "rtt_mean_ms": 61.71,
+  "jitter_ms": 18.4,
+  "burst_loss_count": 12,
+  "burst_loss_max": 6,
+  "burst_hist": {},
+  "duration_s": 24.5,
+  "pps": 47.9
+}

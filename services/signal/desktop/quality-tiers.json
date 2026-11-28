@@ -1,0 +1,16 @@
+{
+  "default": "smooth",
+  "tiers": [
+    {"value":"smooth","label":"跟手 · 1080p 60（推荐）"},
+    {"value":"clear60","label":"清晰 · 原分辨率 60"},
+    {"value":"fast","label":"高刷 · 1080p 120（仅直连生效）"},
+    {"value":"saver","label":"省流 · 720p 30"}
+  ],
+  "legacy": {
+    "ultra": "fast",
+    "clear120": "clear60",
+    "native": "clear60",
+    "clear": "clear60",
+    "balanced": "smooth"
+  }
+}
