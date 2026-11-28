@@ -46,8 +46,8 @@ data class DesktopGeometry(val left: Int, val top: Int, val width: Int, val heig
     fun contains(x: Float, y: Float) = x >= left && x < left + width && y >= top && y < top + height
     val sensitivity: Float get() = (remoteWidth-1).toFloat() / (width-1).coerceAtLeast(1)
     fun reveal(remoteY: Float, visibleHeight: Int): DesktopGeometry {
-        val margin = minOf(32f, visibleHeight * .15f)
-        val offset = (localY(remoteY) - visibleHeight * .5f).coerceIn(0f, (top + height - visibleHeight + margin).coerceAtLeast(0f))
+        val margin = minOf(96f, visibleHeight * .25f)
+        val offset = (localY(remoteY) - visibleHeight * .45f).coerceIn(0f, (top + height - visibleHeight + margin).coerceAtLeast(0f))
         return copy(top = top - offset.roundToInt())
     }
 

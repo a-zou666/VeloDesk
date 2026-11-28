@@ -61,7 +61,7 @@ class DesktopGeometryTest {
         val panned = original.reveal(1079f,432)
         assertEquals(original.width,panned.width); assertEquals(original.height,panned.height)
         assertTrue(panned.top < original.top)
-        assertTrue(panned.localY(1079f) in 0f..432f)
+        assertTrue(panned.localY(1079f) in 0f..(432f - 40f))
         assertEquals(1079f,panned.remoteY(panned.localY(1079f)),.01f)
         assertEquals(original,DesktopGeometry.fit(2400,1080,1728,1080))
     }

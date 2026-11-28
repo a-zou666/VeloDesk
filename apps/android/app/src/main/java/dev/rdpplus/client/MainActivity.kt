@@ -248,6 +248,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 phoneKeyboardOpen=true; ui.phoneKeyboard.text="收起手机键盘"
                 ui.ime.requestFocus()
                 (getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).showSoftInput(ui.ime,android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+                ui.root.requestApplyInsets(); layoutDesktop(); drawCursor()
             }
         }
         ui.ime.onText = { text ->
@@ -415,6 +416,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 imeWasVisible=imeVisible
                 val imeHeight = if (phoneKeyboardOpen) (insets.getInsets(WindowInsets.Type.ime()).bottom-if(fullscreen)0 else bars.bottom).coerceAtLeast(0) else 0
                 ui.setImeHeight(imeHeight)
+                layoutDesktop(); drawCursor()
                 if (fullscreen) {
                     view.setPadding(0, 0, 0, 0)
                     val cutout = insets.getInsets(WindowInsets.Type.displayCutout())
@@ -426,6 +428,12 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                     }
                 } else { view.setPadding(bars.left,bars.top,bars.right,bars.bottom); ui.safeInsets(0, 0, 0, 0) }
             } else {
+                val imeHeight = if (phoneKeyboardOpen) {
+                    val r = android.graphics.Rect()
+                    view.getWindowVisibleDisplayFrame(r)
+                    (view.rootView.height - r.bottom - insets.systemWindowInsetBottom).coerceAtLeast(0)
+                } else 0
+                ui.setImeHeight(imeHeight)
                 if (fullscreen) {
                     view.setPadding(0, 0, 0, 0)
                     if (android.os.Build.VERSION.SDK_INT >= 28) {
@@ -433,6 +441,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                         ui.safeInsets(cutout?.safeInsetLeft ?: 0, cutout?.safeInsetTop ?: 0, cutout?.safeInsetRight ?: 0, cutout?.safeInsetBottom ?: 0)
                     } else ui.safeInsets(0, 0, 0, 0)
                 } else { view.setPadding(insets.systemWindowInsetLeft,insets.systemWindowInsetTop,insets.systemWindowInsetRight,insets.systemWindowInsetBottom); ui.safeInsets(0, 0, 0, 0) }
+                layoutDesktop(); drawCursor()
             }
             insets
         }
@@ -826,9 +835,13 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 pointerDiagnostics.touch();useTouchPointer()
                 if (::cursor.isInitialized) { cursor.visible = false; drawCursor() }
                 if (!phoneKeyboardOpen) surface.requestFocus()
+                val rect = geometry()
+                if (event.actionMasked == MotionEvent.ACTION_DOWN && rect.contains(event.x, event.y)) {
+                    x = rect.remoteX(event.x); y = rect.remoteY(event.y)
+                }
                 directTouch.staleCancelOnDown(event.actionMasked)?.let { clearPendingTouchMove(); send(Wire.TOUCH, it) }
                 val pointers = List(event.pointerCount) { i -> RawTouchPointer(event.getPointerId(i), event.getX(i), event.getY(i)) }
-                directTouch.onEvent(event.actionMasked, event.actionIndex, pointers, geometry(), remoteW, remoteH)?.let { payload ->
+                directTouch.onEvent(event.actionMasked, event.actionIndex, pointers, rect, remoteW, remoteH)?.let { payload ->
                     if (event.actionMasked == MotionEvent.ACTION_MOVE) {
                         val now = android.os.SystemClock.uptimeMillis()
                         val elapsed = now - lastTouchMoveSentAt
@@ -847,6 +860,9 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                         clearPendingTouchMove()
                         lastTouchMoveSentAt = android.os.SystemClock.uptimeMillis()
                         send(Wire.TOUCH, payload)
+                        if (event.actionMasked == MotionEvent.ACTION_UP && ui.keyboardOcclusion > 0) {
+                            keyboardAnchorY = y; layoutDesktop(); drawCursor()
+                        }
                     }
                 }
                 true
