@@ -57,7 +57,7 @@ internal class RdptReceiver(private val session: Long) {
         if (h.session != session) return out
         if (countLoss) loss.add(h.seq)
         if (!started) { started = true; next = h.frame }
-        if (!deliveredAny && h.frame < next) next = h.frame
+        if (!deliveredAny && droppedFrames == 0L && h.frame < next) next = h.frame
         if (h.frame < next) return out
         var pf = frames[h.frame]
         if (pf == null) {
@@ -85,12 +85,14 @@ internal class RdptReceiver(private val session: Long) {
         val nacks = ArrayList<RdptWire.Nack>()
         val hi = if (frames.isEmpty()) next else frames.lastKey()
         for ((id, pf) in frames) {
-            if (pf.done || nacks.size >= RdptWire.MAX_NACKS) continue
+            if (pf.done || isUseless(pf) || nacks.size >= RdptWire.MAX_NACKS) continue
             if (nowUs - pf.lastUs < 2000 || (id >= hi && nowUs - pf.lastUs < 5000)) continue
             pf.blocks.forEachIndexed { i, b -> if (!b.done && nacks.size < RdptWire.MAX_NACKS) nacks.add(RdptWire.Nack(id, i, minOf(b.count, 254))) }
         }
-        var id = next
-        while (id < hi && nacks.size < RdptWire.MAX_NACKS) { if (!frames.containsKey(id)) nacks.add(RdptWire.Nack(id, RdptWire.WHOLE_FRAME, 0)); id++ }
+        if (!keyNeeded && !recoveryNeeded) {
+            var id = next
+            while (id < hi && nacks.size < RdptWire.MAX_NACKS) { if (!frames.containsKey(id)) nacks.add(RdptWire.Nack(id, RdptWire.WHOLE_FRAME, 0)); id++ }
+        }
         return RdptWire.Feedback(
             session, feedbackSeq++, c.received, c.lost, c.runs,
             keyNeeded, nacks, 0,
@@ -112,6 +114,7 @@ internal class RdptReceiver(private val session: Long) {
         pf.data = out; pf.done = true
         pf.blocks.forEach { it.data = null }
     }
+    private fun isUseless(pf: Pending) = (keyNeeded && !pf.key) || (recoveryNeeded && !pf.key && !pf.recovery)
     private fun drop(id: Long) { frames.remove(id); next = id + 1 }
     private fun effectiveGiveUpUs(): Long =
         if (rfiEnabled && deliveredAny) (rttMs * 1800.0).toLong().coerceIn(80_000L, 180_000L) else GIVE_UP_US
@@ -130,18 +133,20 @@ internal class RdptReceiver(private val session: Long) {
         }
         while (true) {
             val pf = frames[next]
-            if (pf != null && pf.done) {
-                if (keyNeeded && !pf.key) { droppedFrames++; drop(next); continue }
-                if (recoveryNeeded && !pf.key && !pf.recovery) { droppedFrames++; drop(next); continue }
-                if (pf.key || pf.recovery) { keyNeeded = false; recoveryNeeded = false; recoveryRequestedAt = 0L }
-                out.add(Frame(next, pf.key, pf.data!!, pf.captureMs, pf.recovery)); deliveredAny = true; lastDelivered = next; drop(next); continue
-            }
-            if (pf == null) {
-                val later = frames.higherEntry(next)
-                if (later != null && nowUs - later.value.firstUs > limitUs) { requestRepair(nowUs); droppedFrames++; next++; continue }
+            if (pf != null) {
+                if (isUseless(pf)) { droppedFrames++; drop(next); continue }
+                if (pf.done) {
+                    if (pf.key || pf.recovery) { keyNeeded = false; recoveryNeeded = false; recoveryRequestedAt = 0L }
+                    out.add(Frame(next, pf.key, pf.data!!, pf.captureMs, pf.recovery)); deliveredAny = true; lastDelivered = next; drop(next); continue
+                }
+                if (nowUs - pf.firstUs > limitUs) { requestRepair(nowUs); droppedFrames++; drop(next); continue }
                 return
             }
-            if (nowUs - pf.firstUs > limitUs) { requestRepair(nowUs); droppedFrames++; drop(next); continue }
+            val later = frames.higherEntry(next)
+            if (later != null && ((keyNeeded || recoveryNeeded) && later.value.done && !isUseless(later.value))) {
+                droppedFrames++; next++; continue
+            }
+            if (later != null && nowUs - later.value.firstUs > limitUs) { requestRepair(nowUs); droppedFrames++; next++; continue }
             return
         }
     }

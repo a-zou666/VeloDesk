@@ -130,6 +130,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
     if (!fb || fb->session != offer_.session) return;
     const int64_t now = rdpplus::rdpt::link_now_us();
     std::vector<std::vector<uint8_t>> repairs;
+    uint32_t cur_rate = 0;
     {
       std::lock_guard lock(sender_mutex_);
       const double rtt = link_.rtt_ms();
@@ -137,12 +138,15 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       repairs = sender_.on_feedback(now, *fb);
       if (fb->has_ack) { last_ack_frame_.store(fb->ack_frame); has_ack_.store(true); }
       rate_.on_feedback(now, fb->delay_ms, sender_.estimator().loss(now), sender_.estimator().raw_loss(now));
+      cur_rate = rate_.rate();
       queue_ms_ = fb->delay_ms;
-      link_.set_pacing_bps(rate_.rate());
+      link_.set_pacing_bps(cur_rate);
+      if (link_.relayed()) link_.set_relay_degraded(sender_.estimator().raw_loss(now) > 0.25 || fb->delay_ms > 150);
       // One IDR per gap however often the receiver repeats its request (rdpplus/keyframe_gate.hpp).
       if (rtt > 0) min_idr_gap_us_.store(std::clamp<int64_t>(int64_t(rtt * 1500), 400000, 1500000));
     }
-    if (!repairs.empty()) link_.queue(std::move(repairs), true, true);
+    const size_t repair_budget = std::max<size_t>(16000, size_t(cur_rate) / 40);
+    if (!repairs.empty() && link_.queued_bytes() <= repair_budget) link_.queue(std::move(repairs), true, true);
   }
   void encode_loop() {
     int64_t next_log = rdpplus::rdpt::link_now_us() + 2000000;
@@ -233,7 +237,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       }
       // A queue the pacer cannot drain in 250 ms is stale: drop it and restart from a key frame.
       const size_t queued = link_.queued_bytes();
-      if (queued > 64000 && queued * 8 > size_t(current_rate()) / 4) { link_.clear_queue(); force_key_ = true; ++flushes_; }
+      if (queued > 16000 && queued * 8 > size_t(current_rate()) / 4) { link_.clear_queue(); force_key_ = true; ++flushes_; }
       const bool forced = force_key_.exchange(false);
       {
         std::lock_guard lock(sender_mutex_);
@@ -256,6 +260,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       }
       const bool key = forced || (deferred_key_ && (now - last_idr_us_ >= min_idr_gap_us_.load()));
       if (key) {
+        if (link_.queued_bytes() > 16000) { link_.clear_queue(); ++flushes_; }
         deferred_key_ = false;
         pending_rfi_ = false;
         next_frame_recovery_ = false;
@@ -306,7 +311,14 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
     if (relayed == relayed_ && path_changes_seen_ == link_.path_changes()) return;
     relayed_ = relayed; path_changes_seen_ = link_.path_changes();
     const uint32_t cap = relayed ? std::min(max_bps_, rdpplus::relay_bps_cap) : max_bps_;
-    { std::lock_guard lock(sender_mutex_); rate_.on_path_change(); rate_.set_max(cap); }
+    link_.clear_queue();
+    force_key_ = true;
+    {
+      std::lock_guard lock(sender_mutex_);
+      rate_.on_path_change();
+      rate_.set_max(cap);
+      if (relayed) rate_.cap_rate(2500000);
+    }
     std::cout << "RDPT_PATH now=" << peer() << " changes=" << path_changes_seen_ << " relay_bound=" << link_.relay_bound()
               << " max_kbps=" << cap / 1000 << " at_ms=" << (now - created_us_) / 1000 << '\n';
   }

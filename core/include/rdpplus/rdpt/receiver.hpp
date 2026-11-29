@@ -67,7 +67,7 @@ class Receiver {
     if (!h || h->session != session_) return out;
     if (count_loss) loss_.add(h->seq);
     if (!started_) { started_ = true; next_ = h->frame; }
-    if (!delivered_any_ && h->frame < next_) next_ = h->frame;
+    if (!delivered_any_ && dropped_ == 0 && h->frame < next_) next_ = h->frame;
     if (h->frame < next_) return out;
     auto it = frames_.find(h->frame);
     if (it == frames_.end()) {
@@ -106,14 +106,16 @@ class Receiver {
     f.ack_frame = last_delivered_;
     const uint32_t hi = frames_.empty() ? next_ : frames_.rbegin()->first;
     for (auto& [id, pf] : frames_) {
-      if (pf.done || f.nacks.size() >= max_nacks) continue;
+      if (pf.done || is_useless(pf) || f.nacks.size() >= max_nacks) continue;
       // Settled: nothing new for 2 ms and either a later frame has started or 5 ms of silence.
       if (now_us - pf.last_us < 2000 || (id >= hi && now_us - pf.last_us < 5000)) continue;
       for (size_t b = 0; b < pf.blocks.size() && f.nacks.size() < max_nacks; ++b)
         if (!pf.blocks[b].done) f.nacks.push_back({id, uint8_t(b), uint8_t(std::min(pf.blocks[b].count, 254))});
     }
-    for (uint32_t id = next_; id < hi && f.nacks.size() < max_nacks; ++id)
-      if (!frames_.count(id)) f.nacks.push_back({id, whole_frame, 0});
+    if (!need_key_ && !need_recovery_) {
+      for (uint32_t id = next_; id < hi && f.nacks.size() < max_nacks; ++id)
+        if (!frames_.count(id)) f.nacks.push_back({id, whole_frame, 0});
+    }
     return f;
   }
   bool key_needed() const { return need_key_; }
@@ -156,6 +158,9 @@ class Receiver {
     pf.blocks.clear();
     pf.done = true;
   }
+  bool is_useless(const Pending& pf) const {
+    return (need_key_ && !pf.key) || (need_recovery_ && !pf.key && !pf.recovery);
+  }
   void drop(uint32_t id) { frames_.erase(id); next_ = id + 1; }
   int64_t effective_give_up_us() const {
     if (rfi_enabled_ && delivered_any_) return std::clamp<int64_t>(int64_t(rtt_ms_ * 1800.0), 80000, 180000);
@@ -176,27 +181,29 @@ class Receiver {
     }
     while (true) {
       auto it = frames_.find(next_);
-      if (it != frames_.end() && it->second.done) {
+      if (it != frames_.end()) {
         auto& pf = it->second;
-        if (need_key_ && !pf.key) { ++dropped_; drop(next_); continue; }
-        if (need_recovery_ && !pf.key && !pf.recovery) { ++dropped_; drop(next_); continue; }
-        if (pf.key || pf.recovery) {
-          need_key_ = false;
-          need_recovery_ = false;
-          recovery_requested_at_ = 0;
+        if (is_useless(pf)) { ++dropped_; drop(next_); continue; }
+        if (pf.done) {
+          if (pf.key || pf.recovery) {
+            need_key_ = false;
+            need_recovery_ = false;
+            recovery_requested_at_ = 0;
+          }
+          out.push_back({next_, pf.key, std::move(pf.data), pf.capture_ms, pf.recovery});
+          delivered_any_ = true;
+          last_delivered_ = next_;
+          drop(next_);
+          continue;
         }
-        out.push_back({next_, pf.key, std::move(pf.data), pf.capture_ms, pf.recovery});
-        delivered_any_ = true;
-        last_delivered_ = next_;
-        drop(next_);
-        continue;
-      }
-      if (it == frames_.end()) {
-        auto later = frames_.upper_bound(next_);
-        if (later != frames_.end() && now_us - later->second.first_us > limit_us) { request_repair(now_us); ++dropped_; ++next_; continue; }
+        if (now_us - pf.first_us > limit_us) { request_repair(now_us); ++dropped_; drop(next_); continue; }
         return;
       }
-      if (now_us - it->second.first_us > limit_us) { request_repair(now_us); ++dropped_; drop(next_); continue; }
+      auto later = frames_.upper_bound(next_);
+      if (later != frames_.end() && ((need_key_ || need_recovery_) && later->second.done && !is_useless(later->second))) {
+        ++dropped_; ++next_; continue;
+      }
+      if (later != frames_.end() && now_us - later->second.first_us > limit_us) { request_repair(now_us); ++dropped_; ++next_; continue; }
       return;
     }
   }

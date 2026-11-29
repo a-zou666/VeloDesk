@@ -135,18 +135,31 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
       hooks_.event("RDPT_ACTIVE path=" + link_.path_kind() + " elapsed_ms=" + std::to_string(now - started_ms_) + " decoder=Media Foundation");
     }
     if (state_ == State::active) {
-      // A brief outage keeps the session (and the last picture): "suspect" until frames flow again.
+      // A brief outage keeps the session (and the last picture): "suspect" until frames flow steadily again.
       const int64_t heard = link_.last_heard_us();
       const int64_t quiet = heard ? (rdpplus::rdpt::link_now_us() - heard) / 1000 : 0, frame_age = now - last_frame_ms_.load();
+      const int64_t stall_ms = suspect_ ? (now - suspect_since_) : frame_age;
       if (quiet > 15000) { stop("silent", true); return; }
-      if (frame_age > 15000) { stop("client_stall", true); return; }
+      if (stall_ms > 15000) { stop("client_stall", true); return; }
       if (!suspect_ && (quiet > 2500 || frame_age > 2500)) {
         suspect_ = true; suspect_since_ = now - std::max(quiet, frame_age); last_key_ask_ms_ = 0;
+        recovery_times_.clear(); last_recovery_frames_ = frames_.load();
         hooks_.event("RDPT_SUSPECT reason=" + std::string(quiet > 2500 ? "silent" : "no_frame") + " quiet_ms=" + std::to_string(quiet) + " frame_age_ms=" + std::to_string(frame_age));
-      } else if (suspect_ && quiet <= 1500 && frame_age <= 1500) {
-        suspect_ = false;
-        hooks_.event("RDPT_RECOVERED after_ms=" + std::to_string(now - suspect_since_));
+      } else if (suspect_) {
+        const uint64_t cur_frames = frames_.load();
+        const uint64_t delta = std::min<uint64_t>(3, cur_frames > last_recovery_frames_ ? cur_frames - last_recovery_frames_ : 0);
+        for (uint64_t i = 0; i < delta; ++i) recovery_times_.push_back(now);
+        last_recovery_frames_ = cur_frames;
+        while (!recovery_times_.empty() && now - recovery_times_.front() > 1500) recovery_times_.pop_front();
+        if (quiet <= 1500 && frame_age <= 1500 && recovery_times_.size() >= 3) {
+          suspect_ = false;
+          recovery_times_.clear();
+          hooks_.event("RDPT_RECOVERED after_ms=" + std::to_string(now - suspect_since_));
+        }
       }
+      uint16_t q_ms = 0;
+      { std::lock_guard lock(rx_mutex_); q_ms = delay_.value(); }
+      link_.set_relay_degraded(link_.relayed() && (suspect_ || q_ms > 150));
       // Packets are back but nothing decodes: the reference chain is gone, ask for a key frame.
       if (suspect_ && quiet < 1000 && frame_age > 2500 && now - last_key_ask_ms_ >= 1000) {
         last_key_ask_ms_ = now;
@@ -323,6 +336,8 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
   State state_ = State::gathering;
   std::string reason_, path_ = "-";
   int64_t started_ms_ = 0, active_at_ms_ = 0, active_for_ms_ = 0, suspect_since_ = 0, last_key_ask_ms_ = 0;
+  std::deque<int64_t> recovery_times_;
+  uint64_t last_recovery_frames_ = 0;
   bool suspect_ = false;
   std::atomic<size_t> local_cands_{0}, stun_cands_{0}, remote_cands_{0};
   std::atomic<int64_t> last_frame_ms_{0};

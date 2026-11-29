@@ -45,6 +45,7 @@ class RateController {
   RateController(uint32_t start_bps, uint32_t min_bps, uint32_t max_bps)
       : rate_(std::clamp(double(start_bps), double(min_bps), double(std::max(min_bps, max_bps)))), min_(min_bps), max_(std::max(min_bps, max_bps)) {}
   void set_max(uint32_t max_bps) { max_ = std::max(min_, double(max_bps)); rate_ = std::min(rate_, max_); }
+  void cap_rate(uint32_t cap_bps) { rate_ = std::min(rate_, std::max(min_, double(cap_bps))); }
   void on_rtt(double rtt_ms) { if (rtt_ms > 0) { rtt_ = rtt_ms; min_rtt_ = std::min(min_rtt_, rtt_ms); } }
   // Reset path-specific delay/policer state when switching network paths (direct <-> relay/cell).
   void on_path_change() {
@@ -108,7 +109,8 @@ class RateController {
     if (loss_ > 0.3 && instant_loss > 0.3 && now_us - last_cut_ > 400000) {
       policer_high_loss_since_ = 0;
       wait_loss_sum_ = 0; wait_loss_n_ = 0;
-      rate_ = std::max(min_, rate_ * 0.9);
+      const double cut = instant_loss > 0.5 ? 0.70 : instant_loss > 0.4 ? 0.80 : 0.90;
+      rate_ = std::max(min_, rate_ * cut);
       last_cut_ = now_us; hold_until_ = now_us + 800000; state_ = "heavy_loss"; ++cuts_;
       return;
     }

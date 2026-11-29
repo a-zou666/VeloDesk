@@ -168,6 +168,13 @@ class RdptRelayTest {
                 link2.blockRelay = true
                 host.directOff = false
                 assertTrue(waitFor(3500) { !link2.relayed })
+                // Degraded relay under a long failback cooldown: escapes back to direct even while relay packets flow.
+                link2.blockRelay = false
+                host.directOff = true
+                assertTrue(waitFor(3500) { link2.relayed })
+                link2.setRelayDegraded(true)
+                host.directOff = false
+                assertTrue(waitFor(3500) { !link2.relayed })
             }
             link2.close()
             assertTrue(relay.forwarded > 0)

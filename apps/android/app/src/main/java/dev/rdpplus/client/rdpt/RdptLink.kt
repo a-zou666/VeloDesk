@@ -189,6 +189,7 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     @Volatile var relayBound = false; private set
     @Volatile var relayPeerBound = false; private set
     @Volatile var relayRefused = 0; private set
+    @Volatile var relayDegraded = false; private set
     @Volatile var pathChanges = 0; private set
     private var peerHeardMs = 0L
     private var directSeen: InetSocketAddress? = null
@@ -202,6 +203,7 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     private var nextSidePing = 0L
     @Volatile var blockDirect = false   // tests
     @Volatile var blockRelay = false    // tests
+    fun setRelayDegraded(on: Boolean) { relayDegraded = on }
     fun setFailbackTimingMs(cooldownBaseMs: Long, stableMs: Long) {
         failbackBaseMs = cooldownBaseMs
         directStableMs = stableMs
@@ -268,7 +270,7 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
                 nextSecondPing = now + if (sp == null) 50 else 250
             }
             if (now >= nextPing) {
-                val suspect = target != null && now - peerHeardMs > 300  // quiet path: ping both fast
+                val suspect = target != null && (now - peerHeardMs > 300 || (relayDegraded && target in relays))  // quiet or degraded relay: ping both fast
                 val side = suspect || now >= nextSidePing
                 if (side) nextSidePing = now + 1000
                 val relay = if (relayBound) relayActive?.let { listOf(it) } ?: relays else emptyList()
@@ -340,15 +342,16 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
             val onRelay = current in relays
             take = if (fromRelay && !onRelay) {
                 val go = now - peerHeardMs > FAILOVER_MS
-                if (go) { failoverCount++; relaySinceMs = now }
+                if (go) { failoverCount++; relaySinceMs = now; relayDegraded = false }
                 go
             } else if (!fromRelay && onRelay) {
-                // Emergency failover when the relay itself goes silent; otherwise fail back after
-                // probe window, exponential cooldown and steady answers.
+                // Emergency failover when the relay itself goes silent or degrades; otherwise fail back
+                // after probe window, exponential cooldown and steady answers.
                 if (directSeen != from || now - directLastMs > 1500) directSinceMs = now
                 directSeen = from; directLastMs = now
                 if (now - peerHeardMs > FAILOVER_MS) true
                 else if (now < probeUntil) true
+                else if (relayDegraded && now - directSinceMs >= minOf(directStableMs, 1_000L)) true
                 else {
                     val mult = when {
                         failoverCount <= 1 -> 1L
@@ -363,8 +366,10 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
         }
         if (take) {
             if (current != null) { pathChanges++; delay.reset(); queueMs = 0 }
-            if (!fromRelay && current != null && current in relays) directReturnedMs = now
-            else if (fromRelay) directReturnedMs = 0L
+            if (!fromRelay) {
+                relayDegraded = false
+                if (current != null && current in relays) directReturnedMs = now
+            } else directReturnedMs = 0L
             peer = from; peerCounter = opened.counter
         }
         val fromPeer = peer == from

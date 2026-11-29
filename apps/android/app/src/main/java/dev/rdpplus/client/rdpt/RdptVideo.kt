@@ -53,6 +53,10 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
     private var startedAt = 0L
     private var activeAt = 0L
     private var lastStats: LongArray? = null
+    private val recoveryTimes = ArrayDeque<Long>()
+    private var wdPackets = 0L
+    private var wdLost = 0L
+    private var wdFrames = 0L
     private val watchdog = object : Runnable {
         override fun run() {
             if (stopped) return
@@ -63,13 +67,25 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
                 State.STARTING -> if (now - startedAt > 9000) stop("no_video", true)
                 State.ACTIVE -> {
                     val idle = now - lastFrameMs
-                    if (idle > RdptPolicy.SUSPECT_MS) {
-                        markSuspect("stall", idle)
-                        // Packets are arriving but nothing decodes: ask for a key frame once a second.
+                    val stallMs = if (suspectAt != 0L) now - suspectAt else idle
+                    if (idle > RdptPolicy.SUSPECT_MS) markSuspect("stall", idle)
+                    if (suspectAt != 0L) {
+                        // Packets are arriving but nothing decodes steadily: ask for a key frame once a second.
                         val l = link
                         if (l != null && l.heardAgoMs() < 1000 && now - keyAskedAt >= 1000) { keyAskedAt = now; l.wantKey() }
                     }
-                    if (idle > RdptPolicy.HARD_MS) stop(if (link?.let { it.heardAgoMs() < 1000 } == true) "client_stall" else "silent", true)
+                    link?.let { l ->
+                        val dp = l.packets - wdPackets; val dl = l.lostPackets - wdLost; val df = frames - wdFrames
+                        wdPackets = l.packets; wdLost = l.lostPackets; wdFrames = frames
+                        if (l.relayed) {
+                            val lossRatio = if (dp + dl >= 10) dl.toDouble() / (dp + dl) else 0.0
+                            if (suspectAt != 0L || (l.queueMs > 150 && lossRatio > 0.25)) l.setRelayDegraded(true)
+                            else if (df >= 2 && l.queueMs < 80 && lossRatio < 0.15) l.setRelayDegraded(false)
+                        } else {
+                            l.setRelayDegraded(false)
+                        }
+                    }
+                    if (stallMs > RdptPolicy.HARD_MS) stop(if (link?.let { it.heardAgoMs() < 1000 } == true) "client_stall" else "silent", true)
                 }
                 State.STOPPED -> return
             }
@@ -170,6 +186,7 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
     }
     private fun markSuspect(source: String, quietMs: Long) {
         if (stopped || suspectAt != 0L || state != State.ACTIVE) return
+        recoveryTimes.clear()
         suspectAt = android.os.SystemClock.elapsedRealtime() - quietMs
         diagnostics.event("RDPT_SUSPECT silent_ms=$quietMs source=$source path=${link?.pathKind() ?: path} relay=${relayState()}")
     }
@@ -206,8 +223,14 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
         present(frame)
         if (suspectAt != 0L) main.post {
             if (stopped || suspectAt == 0L) return@post
-            diagnostics.event("RDPT_RECOVERED after_ms=${android.os.SystemClock.elapsedRealtime() - suspectAt} path=${link?.pathKind() ?: path}")
-            suspectAt = 0L
+            val t = android.os.SystemClock.elapsedRealtime()
+            recoveryTimes.addLast(t)
+            while (recoveryTimes.isNotEmpty() && t - recoveryTimes.first() > 1500L) recoveryTimes.removeFirst()
+            if (recoveryTimes.size >= 3) {
+                diagnostics.event("RDPT_RECOVERED after_ms=${t - suspectAt} path=${link?.pathKind() ?: path}")
+                suspectAt = 0L
+                recoveryTimes.clear()
+            }
         }
         if (!firstShown) {
             firstShown = true

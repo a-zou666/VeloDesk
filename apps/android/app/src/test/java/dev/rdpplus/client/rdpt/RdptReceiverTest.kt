@@ -135,4 +135,23 @@ class RdptReceiverTest {
         assertFalse(fb.refInvalid)
         assertEquals(RdptWire.FEEDBACK_HEADER_SIZE, RdptWire.encodeFeedback(fb).size)
     }
+
+    @Test fun suppressesUselessPFrameNacksAndFastDropsDuringRecovery() {
+        val r = RdptReceiver(7).apply { rfiEnabled = true }
+        for ((_, p) in frame(0, bytes(2200, 41), true, 0)) r.onPacket(1000, p)
+        // Frame 1 lost; frame 2 arrives -> frame 1 times out -> recoveryNeeded = true.
+        for ((_, p) in frame(2, bytes(1800, 42), false, 0)) r.onPacket(20_000, p)
+        assertTrue(r.poll(300_000).isEmpty())
+        assertTrue(r.recoveryNeeded)
+        // Incomplete normal P-frame 3 arrives: must not emit NACKs and must drop immediately when recovery frame 4 arrives.
+        val p3 = frame(3, bytes(5000, 43), false, 0)
+        for ((index, p) in p3) if (index != 0) r.onPacket(310_000, p)
+        val fb = r.feedback(320_000)
+        assertTrue(fb.refInvalid)
+        assertTrue("must not NACK useless P-frames during recovery", fb.nacks.isEmpty())
+        val got = ArrayList<RdptReceiver.Frame>()
+        for ((_, p) in frame(4, bytes(2200, 44), false, 0, recovery = true)) got += r.onPacket(330_000, p)
+        assertEquals(listOf(4L), got.map { it.id })
+        assertFalse(r.recoveryNeeded)
+    }
 }

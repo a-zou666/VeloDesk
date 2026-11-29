@@ -145,6 +145,7 @@ class Sender {
       if (it == frames_.end()) continue;
       auto& st = it->second;
       if (now_us > st.capture_us + horizon_us) continue;  // would arrive after the receiver gave up
+      if (l > 0.50 && !st.key && !st.recovery) continue;  // extreme loss: save bandwidth for key/recovery frames
       const size_t first = nack.block == whole_frame ? 0 : nack.block, last = nack.block == whole_frame ? st.layout.ks.size() : size_t(nack.block) + 1;
       if (first >= st.layout.ks.size()) continue;
       for (size_t b = first; b < last && b < st.layout.ks.size(); ++b) {
@@ -153,9 +154,12 @@ class Sender {
         const int missing = nack.block == whole_frame ? k : k - nack.have;
         if (missing <= 0) continue;
         int extra = 0;
-        if (cfg_.fixed_rate < 0 && cfg_.fec) extra = int(std::ceil(missing * l / std::max(0.05, 1 - l))) + (l > 0.03 ? 1 : 0);
+        if (cfg_.fixed_rate < 0 && cfg_.fec) {
+          const double capped_l = std::min(l, 0.45);
+          extra = int(std::ceil(missing * capped_l / (1.0 - capped_l))) + (capped_l > 0.03 ? 1 : 0);
+        }
         const int room = max_shards - k - st.next_parity[b];
-        const int n = std::min(missing + extra, room);
+        const int n = std::min({missing + extra, room, std::max(4, k / 2)});
         for (int i = 0; i < n; ++i) { out.push_back(shard(nack.frame, st, b, k + st.next_parity[b]++)); ++repair_shards_; }
         st.last_repair[b] = now_us;
       }

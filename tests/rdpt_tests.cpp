@@ -557,6 +557,39 @@ void rfi_recovery_and_dual_loss() {
   auto lfb = legacy.feedback(5000);
   CHECK(!lfb.has_ack && !lfb.ref_invalid && encode_feedback(lfb).size() == feedback_header_size);
 
+  // While waiting for key or recovery, incomplete P-frames must not generate NACKs and are fast-dropped.
+  {
+    Sender s7(7);
+    Receiver rec7(7, true);
+    for (auto& p : s7.on_frame(0, 0, std::vector<uint8_t>(2200, 0x11), true, false)) rec7.on_packet(1000, p.data(), p.size());
+    s7.on_frame(16667, 1, std::vector<uint8_t>(2000, 0x22), false, false);
+    for (auto& p : s7.on_frame(33333, 2, std::vector<uint8_t>(2000, 0x33), false, false)) rec7.on_packet(34000, p.data(), p.size());
+    CHECK(rec7.poll(300000).empty());
+    CHECK(rec7.recovery_needed());
+    auto p3 = s7.on_frame(310000, 3, std::vector<uint8_t>(5000, 0x44), false, false);
+    for (size_t i = 0; i + 1 < p3.size(); ++i) rec7.on_packet(311000, p3[i].data(), p3[i].size());
+    CHECK(rec7.poll(311000).empty());
+    auto fb_wait = rec7.feedback(320000);
+    CHECK(fb_wait.ref_invalid && fb_wait.nacks.empty());
+    auto rec_p = s7.on_frame(330000, 4, std::vector<uint8_t>(2200, 0x55), false, true);
+    std::vector<Frame> out;
+    for (auto& p : rec_p) for (auto& fr : rec7.on_packet(331000, p.data(), p.size())) out.push_back(std::move(fr));
+    CHECK(out.size() == 1 && out[0].id == 4);
+  }
+  // Extreme loss (>50%) caps repair amplification and skips normal P-frame repairs.
+  {
+    Sender storm(7);
+    storm.set_rtt_ms(40);
+    auto k0 = storm.on_frame(0, 0, std::vector<uint8_t>(40000, 0xAA), true, false);
+    auto p1 = storm.on_frame(16000, 1, std::vector<uint8_t>(40000, 0xBB), false, false);
+    (void)k0; (void)p1;
+    Feedback heavy;
+    heavy.session = 7; heavy.received = 10; heavy.lost = 90; heavy.runs = 10;
+    heavy.nacks = {{0, 0, 1}, {1, 0, 1}};
+    auto rep = storm.on_feedback(200000, heavy);
+    CHECK(!rep.empty() && rep.size() <= 20);  // key repaired with cap, P frame skipped at >50% loss
+  }
+
   Sender sender(7);
   Receiver receiver(7, true);
   // Frame 0 (key) delivered.
@@ -819,6 +852,27 @@ void udp_relay(const char* report_path) {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     CHECK(escape_ms > 0 && escape_ms < 3500);
+    // Degraded relay under a long failback cooldown: escapes back to direct even while relay keeps answering.
+    host.block_relay(false); client.block_relay(false);
+    host.block_direct(true); client.block_direct(true);
+    const int64_t cut3 = link_now_us();
+    while (link_now_us() - cut3 < 3500000 && !(host.relayed() && client.relayed())) {
+      Feedback fb; fb.session = 5;
+      host.send_now(encode_feedback(fb)); client.send_now(encode_feedback(fb));
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(host.relayed() && client.relayed());
+    host.block_direct(false); client.block_direct(false);
+    host.set_relay_degraded(true); client.set_relay_degraded(true);
+    const int64_t deg_at = link_now_us();
+    int64_t deg_ms = 0;
+    while (link_now_us() - deg_at < 3500000) {
+      Feedback fb; fb.session = 5;
+      host.send_now(encode_feedback(fb)); client.send_now(encode_feedback(fb));
+      if (!host.relayed() && !client.relayed()) { deg_ms = (link_now_us() - deg_at) / 1000; break; }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(deg_ms > 0 && deg_ms < 3500);
     host.stop(); client.stop();
   }
 }
