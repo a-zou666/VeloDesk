@@ -117,7 +117,6 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
       case State::probing:
         if (link_.locked()) {
           path_ = link_.path_kind();
-          relay_entered_ms_ = (path_ == "relay4" || path_ == "relay6") ? now : 0;
           hooks_.event("RDPT_PATH " + path_ + " rtt_ms=" + std::to_string(int(link_.rtt_ms())));
           streaming_ = true;
           state_ = State::starting;
@@ -158,9 +157,6 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
           hooks_.event("RDPT_RECOVERED after_ms=" + std::to_string(now - suspect_since_));
         }
       }
-      uint16_t q_ms = 0;
-      { std::lock_guard lock(rx_mutex_); q_ms = delay_.value(); }
-      link_.set_relay_degraded(link_.relayed() && now - relay_entered_ms_ >= 3000 && (suspect_ || q_ms > 150));
       // Packets are back but nothing decodes: the reference chain is gone, ask for a key frame.
       if (suspect_ && quiet < 1000 && frame_age > 2500 && now - last_key_ask_ms_ >= 1000) {
         last_key_ask_ms_ = now;
@@ -174,7 +170,6 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
       const auto kind = link_.path_kind();
       if (kind != path_ && kind != "-") {
         path_ = kind;
-        relay_entered_ms_ = (kind == "relay4" || kind == "relay6") ? now : 0;
         { std::lock_guard lock(rx_mutex_); delay_.reset(); }
         hooks_.event("RDPT_PATH_CHANGE now=" + kind + " changes=" + std::to_string(link_.path_changes()));
       }
@@ -337,7 +332,7 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
   std::atomic<bool> running_{false}, streaming_{false}, first_shown_{false}, decoder_failed_{false}, key_wanted_{false};
   State state_ = State::gathering;
   std::string reason_, path_ = "-";
-  int64_t started_ms_ = 0, active_at_ms_ = 0, active_for_ms_ = 0, suspect_since_ = 0, last_key_ask_ms_ = 0, relay_entered_ms_ = 0;
+  int64_t started_ms_ = 0, active_at_ms_ = 0, active_for_ms_ = 0, suspect_since_ = 0, last_key_ask_ms_ = 0;
   std::deque<int64_t> recovery_times_;
   uint64_t last_recovery_frames_ = 0;
   bool suspect_ = false;

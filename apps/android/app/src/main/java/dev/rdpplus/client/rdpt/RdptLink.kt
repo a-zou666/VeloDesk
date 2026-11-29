@@ -15,7 +15,7 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     /** Second-network STUN before [attachSecond]; blocking, on the caller's thread. */
     companion object {
         const val FAILOVER_MS = 1500L
-        const val UPLINK_FAILOVER_MS = 2500L
+        const val DIRECT_PREFER_MS = 600L
         fun stunOn(s: DatagramSocket, servers: List<Pair<String, Int>>, timeoutMs: Long): List<RdptControl.Candidate> {
             val random = java.security.SecureRandom()
             val txns = ArrayList<ByteArray>()
@@ -173,11 +173,13 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     }
     fun setRemote(candidates: List<RdptControl.Candidate>, probeMs: Long = 5000) {
         remote = candidates.mapNotNull { c -> try { InetSocketAddress(InetAddress.getByName(c.ip), c.port) } catch (_: Exception) { null } }
-        probeUntil = nowMs() + probeMs
+        val now = nowMs()
+        probeUntil = now + probeMs
+        directPreferUntil = if (remote.isNotEmpty()) now + directPreferMs else 0L
     }
 
-    // Relay (core/include/rdpplus/rdpt/relay.hpp): same rules as UdpLink. A direct path always wins;
-    // the bound relay stays warm and takes over when the direct path is silent for 0.8 s.
+    // Relay (core/include/rdpplus/rdpt/relay.hpp): direct paths get a short preference window
+    // during handshake; once a single path is locked, it stays locked (no mid-session switching).
     @Volatile private var relays: List<InetSocketAddress> = emptyList()
     @Volatile private var relayActive: InetSocketAddress? = null
     private var relayToken = ByteArray(16)
@@ -190,30 +192,14 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     @Volatile var relayBound = false; private set
     @Volatile var relayPeerBound = false; private set
     @Volatile var relayRefused = 0; private set
-    @Volatile var relayDegraded = false; private set
     @Volatile var pathChanges = 0; private set
     private var peerHeardMs = 0L
-    private var peerPongSeen = false
-    private var peerPongMs = 0L
-    private var peerShardSeen = false
-    private var peerShardMs = 0L
     private var feedbackNow = false
-    private var directSeen: InetSocketAddress? = null
-    private var directSinceMs = 0L
-    private var directLastMs = 0L
-    private var failoverCount = 0
-    private var relaySinceMs = 0L
-    private var directReturnedMs = 0L
-    private var failbackBaseMs = 30_000L
-    private var directStableMs = 3_000L
-    private var nextSidePing = 0L
+    private var directPreferMs = DIRECT_PREFER_MS
+    private var directPreferUntil = 0L
     @Volatile var blockDirect = false   // tests
     @Volatile var blockRelay = false    // tests
-    fun setRelayDegraded(on: Boolean) { relayDegraded = on }
-    fun setFailbackTimingMs(cooldownBaseMs: Long, stableMs: Long) {
-        failbackBaseMs = cooldownBaseMs
-        directStableMs = stableMs
-    }
+    fun setDirectPreferMs(ms: Long) { directPreferMs = ms }
 
     fun setRelay(entries: List<RdptControl.Candidate>, token: ByteArray, username: String, password: String) {
         relayToken = token.copyOf(); relayUser = username; relayPass = password
@@ -229,6 +215,7 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     private fun sendBinds(now: Long) {
         val all = relays
         if (all.isEmpty() || relayRefused != 0 || now < nextBindMs) return
+        if (peer != null && !relayed) return  // direct path locked: no relay refresh needed
         if (!relayBound && bindUnanswered >= 25) return  // relay absent or UDP blocked: give up after ~5 s
         bindUnanswered++; binds++
         for (to in relayActive?.let { listOf(it) } ?: all) {
@@ -276,19 +263,11 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
                 nextSecondPing = now + if (sp == null) 50 else 250
             }
             if (now >= nextPing) {
-                val directBad = target != null && target !in relays && (
-                    (peerPongSeen && now - peerPongMs > 800L) ||
-                    (active && peerShardSeen && now - peerShardMs > 500L)
-                )
-                val suspect = target != null && (now - peerHeardMs > 300 || directBad || (relayDegraded && target in relays))  // quiet, stalled, or degraded: ping both fast
-                val side = suspect || now >= nextSidePing
-                if (side) nextSidePing = now + 1000
+                val suspect = target != null && (now - peerHeardMs > 300)
                 val relay = if (relayBound) relayActive?.let { listOf(it) } ?: relays else emptyList()
                 val targets = ArrayList<InetSocketAddress>()
                 if (target != null) {
                     targets.add(target)
-                    if (target in relays) { if (now < probeUntil || side) targets.addAll(remote) }
-                    else if (side) targets.addAll(relay)
                 } else if (now < probeUntil) { targets.addAll(remote); targets.addAll(relay) }
                 for (t in targets) send(RdptWire.encodePing(RdptWire.PING, 0, pingSeq++, nowUs()), t)
                 nextPing = now + if (target == null) 50 else if (suspect) 100 else 250
@@ -349,58 +328,24 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
         val now = nowMs()
         val current = peer
         var take = current == null
-        if (current == null && fromRelay) relaySinceMs = now
-        if (current != null && current != from) {
+        if (current == null) {
+            if (fromRelay && remote.isNotEmpty() && now < directPreferUntil) take = false
+        } else if (current != from) {
             val onRelay = current in relays
-            take = if (fromRelay && !onRelay) {
-                val uplinkDead = peerPongSeen && now - peerPongMs > UPLINK_FAILOVER_MS
-                val shardStalled = active && peerShardSeen && now - peerShardMs > FAILOVER_MS
-                val go = (now - peerHeardMs > FAILOVER_MS) || uplinkDead || shardStalled
-                if (go) { failoverCount++; relaySinceMs = now; relayDegraded = false }
-                go
-            } else if (!fromRelay && onRelay) {
-                // Emergency failover when the relay itself goes silent or degrades; otherwise fail back
-                // after initial probe window, exponential cooldown and steady answers.
-                if (directSeen != from || now - directLastMs > 1500) directSinceMs = now
-                directSeen = from; directLastMs = now
-                if (now - peerHeardMs > FAILOVER_MS) true
-                else if (now < probeUntil && failoverCount == 0) true
-                else if (relayDegraded && now - directSinceMs >= minOf(directStableMs, 1_000L)) true
-                else {
-                    val mult = when {
-                        failoverCount <= 1 -> 1L
-                        failoverCount == 2 -> 4L
-                        failoverCount == 3 -> 10L
-                        else -> 20L
-                    }
-                    val cooldown = failbackBaseMs * mult
-                    (now - relaySinceMs >= cooldown) && (now - directSinceMs >= directStableMs)
-                }
-            } else opened.counter > peerCounter
+            // Single-path lock: never switch between direct and relay mid-session; only follow same-kind NAT rebinding.
+            take = (fromRelay == onRelay) && (opened.counter > peerCounter)
         }
         if (take) {
             if (current != null) { pathChanges++; delay.reset(); queueMs = 0 }
-            if (!fromRelay) {
-                relayDegraded = false
-                if (current != null && current in relays) directReturnedMs = now
-            } else directReturnedMs = 0L
             peer = from; peerCounter = opened.counter
-            peerPongSeen = false; peerPongMs = now
-            peerShardSeen = false; peerShardMs = now
             feedbackNow = true
         }
         val fromPeer = peer == from
         if (fromPeer) {
             lastHeardMs = now; peerCounter = maxOf(peerCounter, opened.counter); peerHeardMs = now
-            if (pktType == RdptWire.PONG) { peerPongSeen = true; peerPongMs = now }
-            if (pktType == RdptWire.SHARD) { peerShardSeen = true; peerShardMs = now }
-            if (!fromRelay && directReturnedMs > 0L && now - directReturnedMs >= 60_000L) {
-                failoverCount = 0
-                directReturnedMs = 0L
-            }
         }
-        if (current == null) events.locked(pathKind())
-        else if (take) events.pathChanged(pathKind())
+        if (current == null && take) events.locked(pathKind())
+        else if (current != null && take) events.pathChanged(pathKind())
         when (pktType) {
             RdptWire.PING -> if (plain.size == RdptWire.COMMON_SIZE + 4) { plain[3] = RdptWire.PONG.toByte(); send(plain, from) }
             RdptWire.PONG -> if (plain.size == RdptWire.COMMON_SIZE + 4) {

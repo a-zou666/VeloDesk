@@ -36,6 +36,7 @@ internal object RdptPolicy {
     /** The text for a stop reason (RdptVideo.stop, "host_" + the host's text, or RemoteSession's own). */
     fun message(reason: String): String = when {
         reason == "no_candidates" || reason == "socket" -> "本机网络无法创建 UDP 通道，无法使用抗丢包线路。"
+        reason == "no_relay" -> "当前已设为仅服务器中转，但服务器未提供中转通道。"
         reason == "no_path" || reason == "host_no_path" -> "无法建立 UDP 通道：直连和服务器中转都不通，当前网络可能屏蔽了 UDP。"
         reason == "no_answer" || reason == "channel" -> "主机端没有响应抗丢包线路请求，主机端可能版本过旧。"
         reason == "host_relay_required" -> "主机要求经服务器中转，但中转不可用。"

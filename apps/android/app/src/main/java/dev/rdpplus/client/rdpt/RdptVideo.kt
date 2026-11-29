@@ -23,22 +23,33 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
                          private val diagnostics: ConnectionDiagnostics, private val main: Handler,
                          private val turnUrls: List<String>, private val send: (String) -> Boolean,
                          private val relay: Relay?,
-                         private val present: (VideoFrame) -> Unit, private val changed: (Boolean, String) -> Unit) {
+                         private val present: (VideoFrame) -> Unit, private val changed: (Boolean, String) -> Unit,
+                         private val forceRelayOnly: Boolean = false) {
     /** The room's TURN credentials and the RDPT relay entries from /v1/ice (rdptRelay). */
     data class Relay(val entries: List<RdptControl.Candidate>, val username: String, val password: String)
+    enum class PathMode(val pref: Int, val label: String) {
+        AUTO(0, "auto"), DIRECT_ONLY(1, "direct"), RELAY_ONLY(2, "relay")
+    }
     companion object {
         /** Always on: the old "rdptMode" setting is gone and a stored value from an old install is ignored. */
         @Suppress("UNUSED_PARAMETER")
         fun enabled(context: Context) = true
         /** Settings "Wi-Fi + 移动数据双通道": 0 on, 1 off (default off to avoid hot-switching jitter). */
         fun dualEnabled(context: Context) = context.getSharedPreferences("connection", Context.MODE_PRIVATE).getInt("rdptDual", 1) == 0
+        /** Settings "连接线路": 0 auto (prefer direct, lock single path), 1 direct only, 2 relay only. */
+        fun pathMode(context: Context): PathMode = when (context.getSharedPreferences("connection", Context.MODE_PRIVATE).getInt("rdptPathMode", 0)) {
+            1 -> PathMode.DIRECT_ONLY
+            2 -> PathMode.RELAY_ONLY
+            else -> PathMode.AUTO
+        }
     }
     private enum class State { GATHERING, OFFERED, PROBING, STARTING, ACTIVE, STOPPED }
     private var state = State.GATHERING
     private val key = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
     private val session = (java.security.SecureRandom().nextInt().toLong() and 0xFFFFFFFFL).coerceAtLeast(1)
     private val relayToken = ByteArray(16).also { java.security.SecureRandom().nextBytes(it) }
-    private val useRelay = relay != null && relay.entries.isNotEmpty() && relay.username.isNotEmpty()
+    private val mode = if (forceRelayOnly) PathMode.RELAY_ONLY else pathMode(context)
+    private val useRelay = mode != PathMode.DIRECT_ONLY && relay != null && relay.entries.isNotEmpty() && relay.username.isNotEmpty()
     private var link: RdptLink? = null
     private var decoder: RdptDecoder? = null
     @Volatile private var stopped = false
@@ -52,12 +63,8 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
     private var path = "-"
     private var startedAt = 0L
     private var activeAt = 0L
-    private var relayEnteredAt = 0L
     private var lastStats: LongArray? = null
     private val recoveryTimes = ArrayDeque<Long>()
-    private var wdPackets = 0L
-    private var wdLost = 0L
-    private var wdFrames = 0L
     private val watchdog = object : Runnable {
         override fun run() {
             if (stopped) return
@@ -75,18 +82,6 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
                         val l = link
                         if (l != null && l.heardAgoMs() < 1000 && now - keyAskedAt >= 1000) { keyAskedAt = now; l.wantKey() }
                     }
-                    link?.let { l ->
-                        val dp = l.packets - wdPackets; val dl = l.lostPackets - wdLost; val df = frames - wdFrames
-                        wdPackets = l.packets; wdLost = l.lostPackets; wdFrames = frames
-                        if (l.relayed) {
-                            val lossRatio = if (dp + dl >= 10) dl.toDouble() / (dp + dl) else 0.0
-                            val settled = now - relayEnteredAt >= 3_000L
-                            if (settled && (suspectAt != 0L || (l.queueMs > 150 && lossRatio > 0.25))) l.setRelayDegraded(true)
-                            else if (df >= 2 && l.queueMs < 80 && lossRatio < 0.15) l.setRelayDegraded(false)
-                        } else {
-                            l.setRelayDegraded(false)
-                        }
-                    }
                     if (stallMs > RdptPolicy.HARD_MS) stop(if (link?.let { it.heardAgoMs() < 1000 } == true) "client_stall" else "silent", true)
                 }
                 State.STOPPED -> return
@@ -97,21 +92,22 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
 
     fun begin() {
         startedAt = android.os.SystemClock.elapsedRealtime()
+        if (mode == PathMode.RELAY_ONLY && !useRelay) { stop("no_relay", true); return }
         val l = try { RdptLink(key, session, events) } catch (e: Exception) { stop("socket", true); return }
         link = l
         if (useRelay) l.setRelay(relay!!.entries, relayToken, relay.username, relay.password)
         l.start()
         main.postDelayed(watchdog, 250)
         Thread({
-            val local = localCandidates(l.port)
-            val stun = l.stun(turnUrls.mapNotNull { RdptControl.stunServer(it) }.distinct(), 600)
+            val local = if (mode == PathMode.RELAY_ONLY) emptyList() else localCandidates(l.port)
+            val stun = if (mode == PathMode.RELAY_ONLY) emptyList() else l.stun(turnUrls.mapNotNull { RdptControl.stunServer(it) }.distinct(), 600)
             val all = (local + stun).distinct().take(RdptControl.MAX_CANDIDATES)
             main.post {
                 if (stopped) return@post
                 localCount = local.size; stunCount = stun.size
-                if (all.isEmpty()) { stop("no_candidates", true); return@post }
+                if (all.isEmpty() && !useRelay) { stop("no_candidates", true); return@post }
                 state = State.OFFERED
-                diagnostics.event("RDPT_OFFER local=${local.size} stun=${stun.size} relays=${if (useRelay) relay!!.entries.size else 0}")
+                diagnostics.event("RDPT_OFFER local=${local.size} stun=${stun.size} relays=${if (useRelay) relay!!.entries.size else 0} mode=${mode.label}")
                 val offer = if (useRelay) RdptControl.encodeOffer(key, session, all, relayToken, relay!!.entries) else RdptControl.encodeOffer(key, session, all)
                 if (!send(RdptControl.STRICT)) { stop("channel", false); return@post }
                 diagnostics.event("RDPT_STRICT sent")
@@ -128,7 +124,7 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
                 state = State.PROBING
                 diagnostics.event("RDPT_ANSWER candidates=${cands.size} relay=${if (RdptControl.answerRelay(text)) 1 else 0} rfi=${if (RdptControl.answerRfi(text)) 1 else 0}")
                 link?.setRfiEnabled(RdptControl.answerRfi(text))
-                link?.setRemote(cands)
+                link?.setRemote(if (mode == PathMode.RELAY_ONLY) emptyList() else cands)
             }
             "rdpt-rfi" -> {
                 val on = text.trim().endsWith(" 1")
@@ -198,7 +194,6 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
             main.post {
                 if (stopped || state == State.STARTING || state == State.ACTIVE) return@post
                 this@RdptVideo.path = path
-                relayEnteredAt = if (path == "relay4" || path == "relay6") android.os.SystemClock.elapsedRealtime() else 0L
                 diagnostics.event("RDPT_PATH $path rtt_ms=${link?.rttMs?.toInt() ?: -1}")
                 val d = try { RdptDecoder(egl, ::shown, { link?.wantKey() }, { reason -> main.post { stop(reason.substringBefore('_'), true) } }) }
                         catch (e: Exception) { stop("decoder", true); return@post }
@@ -215,7 +210,6 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
             main.post {
                 if (stopped) return@post
                 this@RdptVideo.path = path
-                relayEnteredAt = if (path == "relay4" || path == "relay6") android.os.SystemClock.elapsedRealtime() else 0L
                 diagnostics.event("RDPT_PATH_CHANGE now=$path changes=${link?.pathChanges ?: 0}")
                 if (state == State.ACTIVE) changed(true, path)
             }

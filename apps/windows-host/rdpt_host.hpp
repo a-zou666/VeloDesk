@@ -30,7 +30,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
            uint32_t start_bps, uint32_t max_bps, std::vector<std::pair<std::string, uint16_t>> stun, RdptRelaySetup relay = {})
       : offer_(offer), source_(source), fps_(std::max(1, fps)), stun_(std::move(stun)), relay_(std::move(relay)),
         link_(offer.key, rdpplus::rdpt::to_client, rdpplus::rdpt::to_host), sender_(offer.session),
-        rate_(start_bps, std::min<uint32_t>(500000, max_bps), max_bps), max_bps_(max_bps), created_us_(rdpplus::rdpt::link_now_us()) {
+        rate_(start_bps, std::min<uint32_t>(250000, max_bps), max_bps), max_bps_(max_bps), created_us_(rdpplus::rdpt::link_now_us()) {
     const char* pref = std::getenv("RDPPLUS_RDPT_ENCODER");
     force_mf_ = pref && (std::string(pref) == "mf" || std::string(pref) == "software");
     use_nvenc_ = !force_mf_ && NvEncoder::available();
@@ -141,7 +141,6 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       cur_rate = rate_.rate();
       queue_ms_ = fb->delay_ms;
       link_.set_pacing_bps(cur_rate);
-      if (link_.relayed()) link_.set_relay_degraded(sender_.estimator().raw_loss(now) > 0.25 || fb->delay_ms > 150);
       // One IDR per gap however often the receiver repeats its request (rdpplus/keyframe_gate.hpp).
       if (rtt > 0) min_idr_gap_us_.store(std::clamp<int64_t>(int64_t(rtt * 1500), 400000, 1500000));
     }
@@ -176,8 +175,9 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         enc_h = std::max(2, int(enc_h * s) & ~1);
       }
       int eff_fps = max_fps;
+      const int min_fps = (relayed_ && target < 800000) ? 8 : 15;
       if (enc_w > 0 && enc_h > 0) {
-        eff_fps = std::clamp(int(double(target) / (clarity_bpp * double(enc_w) * double(enc_h))), 15, max_fps);
+        eff_fps = std::clamp(int(double(target) / (clarity_bpp * double(enc_w) * double(enc_h))), min_fps, max_fps);
       }
       // Through the relay every frame crosses the server twice: at most 60 per second (path_policy.hpp).
       if (relayed_) eff_fps = std::min(eff_fps, rdpplus::relay_fps_cap);
@@ -327,7 +327,8 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
   uint32_t encoder_rate(int64_t now) {
     std::lock_guard lock(sender_mutex_);
     const double fec = sender_.fec_rate(now, false);
-    return std::max<uint32_t>(300000, uint32_t(rate_.rate() / (1.0 + fec) * 0.94));
+    const uint32_t floor_bps = relayed_ ? 180000u : 300000u;
+    return std::max<uint32_t>(floor_bps, uint32_t(rate_.rate() / (1.0 + fec) * 0.94));
   }
   void log(int64_t now, uint64_t& last_sent) {
     if (!streaming_) return;

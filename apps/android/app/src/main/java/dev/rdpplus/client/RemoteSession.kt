@@ -1127,7 +1127,8 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
             send={ text -> val dc=rdptChannel; dc!=null&&open(dc)&&dc.send(DataChannel.Buffer(java.nio.ByteBuffer.wrap(text.toByteArray(Charsets.UTF_8)),false)) },
             relay=ice?.let { i -> RdptVideo.Relay(i.rdptRelay.mapNotNull { dev.rdpplus.client.rdpt.RdptRelay.parseEntry(it) },i.username,i.password) },
             present={ frame -> present(frame) },
-            changed={ active, reason -> rdptChanged(active,reason) })
+            changed={ active, reason -> rdptChanged(active,reason) },
+            forceRelayOnly=pairing?.relayOnly == true)
         rdpt?.begin()
     }
     /** RdptVideo callback (main thread): active=true on the first frame / path change, false when the attempt ended. */

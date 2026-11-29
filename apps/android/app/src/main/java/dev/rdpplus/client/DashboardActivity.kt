@@ -405,6 +405,8 @@ class DashboardActivity : Activity() {
             addView(heading("控制偏好"))
             addView(preferenceSpinner("Win 键替代", WinSubstitute.labels, "winSubstitute", WinSubstitute.explanation))
             addView(preferenceSpinner("触控滚动方式", TouchpadScroll.Mode.values().map { it.label }.toTypedArray(), "scrollMode"))
+            addView(preferenceSpinner("连接线路", arrayOf("自动（直连优先，锁定单线）", "仅直连（IPv6 / 局域网 / 公网）", "仅服务器中转"), "rdptPathMode",
+                "建连时选定一条线路后全程锁定，中途不再来回切换。", defaultIndex = 0))
             addView(preferenceSpinner("Wi-Fi + 移动数据双通道", arrayOf("开启（多耗流量）", "关闭（推荐）"), "rdptDual",
                 "连着 Wi-Fi 时同时开启移动数据辅助（默认关闭，仅在 Wi-Fi 频繁断流时开启）。", defaultIndex = 1))
             addView(button("会话显示设置（全屏、旋转、画面铺满）") { SessionDisplaySettings.show(this@DashboardActivity) })
@@ -437,7 +439,7 @@ class DashboardActivity : Activity() {
         val isTablet = homeLayout is TabletHomeLayout
         if (::brandBannerTitle.isInitialized) {
             brandBannerTitle.text = if (index == 0) "远控工作台" else "偏好设置"
-            brandBannerSub.text = if (index == 0) "千里江山 · 咫尺即达（支持直连中继自切换与视频外设映射）"
+            brandBannerSub.text = if (index == 0) "千里江山 · 咫尺即达（直连优先单线锁定与视频外设映射）"
             else "清简调度 · 弱网优先降帧保清晰，识别限速与参考帧恢复"
         }
         tabs.forEachIndexed { i, tab ->

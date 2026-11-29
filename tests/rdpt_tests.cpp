@@ -657,6 +657,11 @@ void rate_control() {
   // Never below the floor.
   for (int64_t t = 3000000; t < 30000000; t += 20000) b.on_feedback(t, 500, 0.0);
   CHECK(b.rate() == 500000);
+  // Small-bandwidth relay policer (80% loss, empty queue) rapidly cuts down below 400 kbps.
+  RateController low(2000000, 250000, 10000000);
+  low.on_rtt(80);
+  for (int64_t t = 0; t < 3000000; t += 100000) low.on_feedback(t, 5, 0.80, 0.80);
+  CHECK(low.rate() < 400000);
 
   QueueDelay q;
   for (int64_t t = 0; t < 3000; t += 5) q.arrival(1000000 + t + (t % 17), uint32_t(t));
@@ -785,176 +790,58 @@ void udp_relay(const char* report_path) {
     bad.stop();
   }
   {
+    // Direct-prefer & single-path lock: both ends prefer direct during handshake and stay locked on direct
+    // even when direct goes quiet for 2 s (no mid-session jump to relay).
     UdpLink host(key, to_client, to_host), client(key, to_host, to_client);
-    host.set_failback_timing_ms(800, 800);
-    client.set_failback_timing_ms(800, 800);
+    host.set_direct_prefer_ms(600);
+    client.set_direct_prefer_ms(600);
     CHECK(host.open([](const uint8_t*, size_t) {}));
     CHECK(client.open([&](const uint8_t* p, size_t n) { if (decode_feedback(p, n)) ++got; }));
     RelayToken t2 = token; t2[0] ^= 0xFF;
     host.set_relay(relays, t2, relay_host, "u", "pw");
     client.set_relay(relays, t2, relay_client, "u", "pw");
-    host.set_remote(client.local_candidates(true), 300); client.set_remote(host.local_candidates(true), 300);
-    for (int i = 0; i < 300 && !(host.locked() && client.locked() && host.relay_peer_bound() && client.relay_peer_bound()); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    std::this_thread::sleep_for(std::chrono::milliseconds(400));  // past the probe window
-    CHECK(host.locked() && !host.relayed() && !client.relayed() && host.path_kind() == "loopback");
-    // Direct path dies both ways: both ends move to the relay after ~1.5 s, no renegotiation.
+    host.set_remote(client.local_candidates(true), 600); client.set_remote(host.local_candidates(true), 600);
+    for (int i = 0; i < 300 && !(host.locked() && client.locked()); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(host.locked() && client.locked() && !host.relayed() && !client.relayed() && host.path_kind() == "loopback");
+    CHECK(host.path_changes() == 0 && client.path_changes() == 0);
+    // Direct pauses for 2.0 s (> 1.5 s): neither end jumps to relay; after resuming, direct continues cleanly.
     host.block_direct(true); client.block_direct(true);
-    const int64_t cut = link_now_us();
-    int64_t moved = 0;
-    while (link_now_us() - cut < 3500000) {
-      Feedback fb; fb.session = 5;
+    for (int i = 0; i < 200; ++i) {
+      Feedback fb; fb.session = 5; fb.seq = uint32_t(i + 1);
       host.send_now(encode_feedback(fb)); client.send_now(encode_feedback(fb));
-      if (host.relayed() && client.relayed()) { moved = link_now_us() - cut; break; }
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    CHECK(moved > 0);
-    const int after = stream(host, 300);
-    // Direct comes back: stays on relay during cooldown, then returns after steady answers.
+    CHECK(!host.relayed() && !client.relayed() && host.path_changes() == 0 && client.path_changes() == 0);
     host.block_direct(false); client.block_direct(false);
-    const int64_t back_at = link_now_us();
-    int64_t back = 0;
-    bool stayed_during_cooldown = true;
-    while (link_now_us() - back_at < 6000000) {
-      Feedback fb; fb.session = 5;
-      host.send_now(encode_feedback(fb)); client.send_now(encode_feedback(fb));
-      const int64_t elapsed = link_now_us() - back_at;
-      if (elapsed < 600000 && (!host.relayed() || !client.relayed())) stayed_during_cooldown = false;
-      if (!host.relayed() && !client.relayed()) { back = elapsed; break; }
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    std::snprintf(line, sizeof line, "RDPT_FAILOVER direct->relay_ms=%lld delivered_on_relay=%d relay->direct_ms=%lld path_changes=%u/%u\n",
-                  (long long)(moved / 1000), after, (long long)(back / 1000), host.path_changes(), client.path_changes());
-    std::fputs(line, stdout);
-    if (FILE* report = report_path ? std::fopen(report_path, "a") : nullptr) { std::fputs(line, report); std::fclose(report); }
-    CHECK(moved >= 1200000 && moved < 2500000);
-    CHECK(after >= 20);
-    CHECK(stayed_during_cooldown);
-    CHECK(back >= 750000);
-    // Relay dies under a long failback cooldown: both ends must escape to direct promptly.
-    host.set_failback_timing_ms(600000, 600000);
-    client.set_failback_timing_ms(600000, 600000);
-    host.block_direct(true); client.block_direct(true);
-    const int64_t cut2 = link_now_us();
-    while (link_now_us() - cut2 < 3500000 && !(host.relayed() && client.relayed())) {
-      Feedback fb; fb.session = 5;
-      host.send_now(encode_feedback(fb)); client.send_now(encode_feedback(fb));
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    CHECK(host.relayed() && client.relayed());
-    host.block_direct(false); client.block_direct(false);
-    host.block_relay(true); client.block_relay(true);
-    const int64_t escape_at = link_now_us();
-    int64_t escape_ms = 0;
-    while (link_now_us() - escape_at < 3500000) {
-      Feedback fb; fb.session = 5;
-      host.send_now(encode_feedback(fb)); client.send_now(encode_feedback(fb));
-      if (!host.relayed() && !client.relayed()) { escape_ms = (link_now_us() - escape_at) / 1000; break; }
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    CHECK(escape_ms > 0 && escape_ms < 3500);
-    // Degraded relay under a long failback cooldown: escapes back to direct even while relay keeps answering.
-    host.block_relay(false); client.block_relay(false);
-    host.block_direct(true); client.block_direct(true);
-    const int64_t cut3 = link_now_us();
-    while (link_now_us() - cut3 < 3500000 && !(host.relayed() && client.relayed())) {
-      Feedback fb; fb.session = 5;
-      host.send_now(encode_feedback(fb)); client.send_now(encode_feedback(fb));
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    CHECK(host.relayed() && client.relayed());
-    host.block_direct(false); client.block_direct(false);
-    host.set_relay_degraded(true); client.set_relay_degraded(true);
-    const int64_t deg_at = link_now_us();
-    int64_t deg_ms = 0;
-    while (link_now_us() - deg_at < 3500000) {
-      Feedback fb; fb.session = 5;
-      host.send_now(encode_feedback(fb)); client.send_now(encode_feedback(fb));
-      if (!host.relayed() && !client.relayed()) { deg_ms = (link_now_us() - deg_at) / 1000; break; }
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    CHECK(deg_ms > 0 && deg_ms < 3500);
+    CHECK(stream(host, 300) >= 20);
     host.stop(); client.stop();
   }
   {
-    // Asymmetric outages and shard blackhole: fresh pair where host follows client FEEDBACK.
+    // Direct blocked at startup: after direct_prefer_ms (400 ms), falls back to relay4 and stays locked on relay4
+    // even once direct becomes reachable later.
     UdpLink host(key, to_client, to_host), client(key, to_host, to_client);
-    host.set_failback_timing_ms(200, 200);
-    client.set_failback_timing_ms(200, 200);
+    host.set_direct_prefer_ms(400);
+    client.set_direct_prefer_ms(400);
+    host.block_direct(true); client.block_direct(true);
     CHECK(host.open([](const uint8_t*, size_t) {}));
     CHECK(client.open([&](const uint8_t* p, size_t n) { if (decode_feedback(p, n)) ++got; }));
     RelayToken t3 = token; t3[0] ^= 0x55;
     host.set_relay(relays, t3, relay_host, "u", "pw");
     client.set_relay(relays, t3, relay_client, "u", "pw");
-    host.set_remote(client.local_candidates(true), 300); client.set_remote(host.local_candidates(true), 300);
-    for (int i = 0; i < 300 && !(host.locked() && client.locked() && host.relay_peer_bound() && client.relay_peer_bound()); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    std::this_thread::sleep_for(std::chrono::milliseconds(400));
-    CHECK(host.locked() && !host.relayed() && !client.relayed());
-
-    // A) Asymmetric downlink dead: client drops direct, host keeps receiving client's direct side-pings.
-    // Host must follow client's FEEDBACK onto relay4 instead of staying pinned to direct by pings.
-    client.block_direct(true);
-    const int64_t asym_down = link_now_us();
-    int64_t asym_down_ms = 0;
-    while (link_now_us() - asym_down < 4000000) {
-      Feedback fb; fb.session = 5;
-      client.send_now(encode_feedback(fb));
-      if (host.relayed() && client.relayed()) { asym_down_ms = (link_now_us() - asym_down) / 1000; break; }
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    CHECK(asym_down_ms > 0 && asym_down_ms < 3500);
+    host.set_remote(client.local_candidates(true), 2000); client.set_remote(host.local_candidates(true), 2000);
+    for (int i = 0; i < 300 && !(host.locked() && client.locked()); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(host.locked() && client.locked() && host.relayed() && client.relayed());
     CHECK(stream(host, 200) >= 10);
-
-    // Return to direct before B).
-    client.block_direct(false);
-    for (int i = 0; i < 200 && (host.relayed() || client.relayed()); ++i) {
-      Feedback fb; fb.session = 5;
+    host.block_direct(false); client.block_direct(false);
+    for (int i = 0; i < 100; ++i) {
+      Feedback fb; fb.session = 5; fb.seq = uint32_t(i + 1);
       client.send_now(encode_feedback(fb));
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    CHECK(!host.relayed() && !client.relayed());
-
-    // B) Asymmetric uplink dead: host drops direct (so client gets no PONGs on direct), while host keeps
-    // sending Feedback packets to client over direct. Client must detect missing PONGs (>2.5s) and switch.
-    const uint64_t pongs_before = client.pongs();
-    for (int i = 0; i < 100 && client.pongs() == pongs_before; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    CHECK(client.pongs() > pongs_before);
-    host.block_direct(true);
-    const int64_t asym_up = link_now_us();
-    int64_t asym_up_ms = 0;
-    while (link_now_us() - asym_up < 5500000) {
-      Feedback fb; fb.session = 5;
-      host.send_now(encode_feedback(fb));
-      client.send_now(encode_feedback(fb));
-      if (host.relayed() && client.relayed()) { asym_up_ms = (link_now_us() - asym_up) / 1000; break; }
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    CHECK(asym_up_ms > 0 && asym_up_ms < 5000);
-
-    // Return to direct before C).
-    host.block_direct(false);
-    for (int i = 0; i < 300 && (host.relayed() || client.relayed()); ++i) {
-      Feedback fb; fb.session = 5;
-      client.send_now(encode_feedback(fb));
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    CHECK(!host.relayed() && !client.relayed());
-
-    // C) Shard blackhole: PING/PONG keeps working on direct, but shards stop arriving.
-    {
-      ShardHeader sh; sh.session = 5; sh.seq = 1; sh.frame = 0; sh.size = 10; sh.blocks = 1; sh.k = 1; sh.len = 10;
-      std::vector<uint8_t> pay(10, 0x42);
-      host.queue({encode_shard(sh, pay.data())});
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    const int64_t blackhole = link_now_us();
-    int64_t blackhole_ms = 0;
-    while (link_now_us() - blackhole < 4000000) {
-      Feedback fb; fb.session = 5;
-      client.send_now(encode_feedback(fb));
-      if (host.relayed() && client.relayed()) { blackhole_ms = (link_now_us() - blackhole) / 1000; break; }
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    CHECK(blackhole_ms > 0 && blackhole_ms < 3500);
+    CHECK(host.relayed() && client.relayed() && host.path_changes() == 0 && client.path_changes() == 0);
+    std::snprintf(line, sizeof line, "RDPT_SINGLE_PATH direct+relay lock ok path_changes=%u/%u\n", host.path_changes(), client.path_changes());
+    std::fputs(line, stdout);
+    if (FILE* report = report_path ? std::fopen(report_path, "a") : nullptr) { std::fputs(line, report); std::fclose(report); }
     host.stop(); client.stop();
   }
 }

@@ -106,10 +106,13 @@ class RateController {
       }
       return;
     }
-    if (loss_ > 0.3 && instant_loss > 0.3 && now_us - last_cut_ > 400000) {
+    const int64_t heavy_gap = (instant_loss > 0.5 && queue_ < 15) ? 300000 : 400000;
+    if (loss_ > 0.3 && instant_loss > 0.3 && now_us - last_cut_ > heavy_gap) {
       policer_high_loss_since_ = 0;
       wait_loss_sum_ = 0; wait_loss_n_ = 0;
-      const double cut = instant_loss > 0.5 ? 0.70 : instant_loss > 0.4 ? 0.80 : 0.90;
+      const double cut = (instant_loss > 0.5 && queue_ < 15) ? 0.65
+                       : instant_loss > 0.5 ? 0.70
+                       : instant_loss > 0.4 ? 0.80 : 0.90;
       rate_ = std::max(min_, rate_ * cut);
       last_cut_ = now_us; hold_until_ = now_us + 800000; state_ = "heavy_loss"; ++cuts_;
       return;

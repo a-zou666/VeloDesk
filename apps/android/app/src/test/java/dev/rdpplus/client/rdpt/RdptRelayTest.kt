@@ -82,7 +82,6 @@ class RdptRelayTest {
         @Volatile var direct: InetSocketAddress? = null
         @Volatile var running = true
         @Volatile var directOff = false
-        @Volatile var sendShardOnce = false
         val thread = Thread {
             var nonce = 0L; var next = 0L
             val b = ByteArray(2048)
@@ -95,17 +94,7 @@ class RdptRelayTest {
                     val s1 = crypto.seal(RdptCrypto.TO_CLIENT, ++counter, ping)
                     socket.send(DatagramPacket(s1, s1.size, relay))
                     val d = direct
-                    if (d != null && !directOff) {
-                        val s2 = crypto.seal(RdptCrypto.TO_CLIENT, ++counter, ping)
-                        socket.send(DatagramPacket(s2, s2.size, d))
-                        if (sendShardOnce) {
-                            sendShardOnce = false
-                            val sh = RdptWire.ShardHeader(9, 1, 0, 10, 100, 0, 1, 1, 0, 1, 10)
-                            val pkt = RdptWire.encodeShard(sh, ByteArray(10))
-                            val s3 = crypto.seal(RdptCrypto.TO_CLIENT, ++counter, pkt)
-                            socket.send(DatagramPacket(s3, s3.size, d))
-                        }
-                    }
+                    if (d != null && !directOff) { val s2 = crypto.seal(RdptCrypto.TO_CLIENT, ++counter, ping); socket.send(DatagramPacket(s2, s2.size, d)) }
                     next = now + 20
                 }
                 try { socket.receive(DatagramPacket(b, b.size)) } catch (_: Exception) {}
@@ -142,7 +131,7 @@ class RdptRelayTest {
             }
             link.close()
 
-            // 2) Direct first, then the direct path dies: the link fails over to the relay.
+            // 2) Direct-prefer & single-path lock: prefers direct at handshake, stays locked on direct even during outage.
             val token2 = token.copyOf().also { it[0] = 0 }
             val changes = ArrayList<String>()
             val link2 = RdptLink(key, 8, object : RdptLink.Events {
@@ -151,67 +140,47 @@ class RdptRelayTest {
                 override fun silent() {}
                 override fun pathChanged(path: String) { synchronized(changes) { changes.add(path) } }
             })
-            link2.setFailbackTimingMs(800, 800)
+            link2.setDirectPreferMs(600)
             link2.setRelay(listOf(RdptControl.Candidate("127.0.0.1", relay.port)), token2, "u:r:client", "pw")
             link2.start()
             FakeHost(key, relayAddr, token2).use { host ->
-                link2.setRemote(listOf(RdptControl.Candidate("127.0.0.1", host.socket.localPort)), 300)
+                link2.setRemote(listOf(RdptControl.Candidate("127.0.0.1", host.socket.localPort)), 600)
                 host.direct = InetSocketAddress(InetAddress.getByName("127.0.0.1"), link2.port)
-                assertTrue(waitFor(3000) { link2.peer != null && !link2.relayed && link2.relayPeerBound })
-                Thread.sleep(400)
+                assertTrue(waitFor(3000) { link2.peer != null && !link2.relayed })
                 assertEquals("loopback", link2.pathKind())
+                assertEquals(0, link2.pathChanges)
+                // Direct goes quiet for 2.0 s (> 1.5 s): stays locked on direct, never jumps to relay.
                 host.directOff = true
-                val cut = System.currentTimeMillis()
-                assertTrue(waitFor(3500) { link2.relayed })
-                val ms = System.currentTimeMillis() - cut
-                assertTrue("failover took $ms ms", ms in 1400..2400)
-                assertEquals("relay4", link2.pathKind())
-                // Direct back: stays on relay during cooldown, then returns after steady answers.
-                host.directOff = false
-                Thread.sleep(500)
-                assertTrue(link2.relayed)
-                assertTrue(waitFor(3000) { !link2.relayed })
-                synchronized(changes) { assertEquals(listOf("relay4", "loopback"), changes) }
-                // Relay dies under a long failback cooldown: link escapes back to direct promptly.
-                link2.setFailbackTimingMs(600_000, 600_000)
-                host.directOff = true
-                assertTrue(waitFor(3500) { link2.relayed })
-                link2.blockRelay = true
-                host.directOff = false
-                assertTrue(waitFor(3500) { !link2.relayed })
-                // Degraded relay under a long failback cooldown: escapes back to direct even while relay packets flow.
-                link2.blockRelay = false
-                host.directOff = true
-                assertTrue(waitFor(3500) { link2.relayed })
-                link2.setRelayDegraded(true)
-                host.directOff = false
-                assertTrue(waitFor(3500) { !link2.relayed })
+                Thread.sleep(2000)
+                assertFalse(link2.relayed)
+                assertEquals(0, link2.pathChanges)
+                synchronized(changes) { assertTrue(changes.isEmpty()) }
             }
             link2.close()
             assertTrue(relay.forwarded > 0)
 
-            // 3) Guard probeUntil after failover + shard blackhole failover while active.
+            // 3) Direct blocked at startup: waits directPreferMs (400 ms), then locks relay4 and stays locked on relay4.
             val token3 = token.copyOf().also { it[0] = 0x7F }
             val link3 = RdptLink(key, 9, object : RdptLink.Events {
                 override fun locked(path: String) {}
                 override fun frame(frame: RdptReceiver.Frame) {}
                 override fun silent() {}
             })
-            link3.setFailbackTimingMs(10_000, 10_000)
+            link3.setDirectPreferMs(400)
             link3.setRelay(listOf(RdptControl.Candidate("127.0.0.1", relay.port)), token3, "u:r:client", "pw")
             link3.start()
             FakeHost(key, relayAddr, token3).use { host ->
-                link3.setRemote(listOf(RdptControl.Candidate("127.0.0.1", host.socket.localPort)), 5000)
+                host.directOff = true
+                link3.setRemote(listOf(RdptControl.Candidate("127.0.0.1", host.socket.localPort)), 2000)
                 host.direct = InetSocketAddress(InetAddress.getByName("127.0.0.1"), link3.port)
-                assertTrue(waitFor(3000) { link3.peer != null && !link3.relayed && link3.relayPeerBound })
-                link3.active = true
-                // Shard blackhole: direct receives one shard, then only PINGs arrive -> fails over to relay4.
-                host.sendShardOnce = true
-                assertTrue(waitFor(1000) { !host.sendShardOnce })
-                assertTrue(waitFor(3500) { link3.relayed })
-                // Even while probeUntil (5s) is still active, failoverCount > 0 prevents immediate bounce-back.
-                Thread.sleep(500)
+                assertTrue(waitFor(3000) { link3.peer != null })
                 assertTrue(link3.relayed)
+                assertEquals("relay4", link3.pathKind())
+                // Even once direct recovers, single-path lock keeps relay4 without mid-session flapping.
+                host.directOff = false
+                Thread.sleep(800)
+                assertTrue(link3.relayed)
+                assertEquals(0, link3.pathChanges)
             }
             link3.close()
         }

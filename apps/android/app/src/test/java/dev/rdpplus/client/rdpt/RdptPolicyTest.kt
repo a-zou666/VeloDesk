@@ -55,7 +55,7 @@ class RdptPolicyTest {
 
     @Test fun messagesReachTheUserUnchanged() {
         // ExperienceMessages.session rewrites texts that mention UDP/TCP; these must pass through.
-        val reasons = listOf("no_candidates", "socket", "no_path", "host_no_path", "no_answer", "channel", "host_relay_required", "host_encoder",
+        val reasons = listOf("no_candidates", "no_relay", "socket", "no_path", "host_no_path", "no_answer", "channel", "host_relay_required", "host_encoder",
             "decoder", "no_video", "host_socket", "host_x", "silent", "client_stall", "channel_closed", "channel_create", "bad_answer")
         for (r in reasons) assertEquals(r, RdptPolicy.message(r), ExperienceMessages.session(RdptPolicy.message(r)))
         assertEquals(RdptPolicy.UNSUPPORTED_HOST, ExperienceMessages.session(RdptPolicy.UNSUPPORTED_HOST))
