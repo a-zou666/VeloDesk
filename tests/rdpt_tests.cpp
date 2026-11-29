@@ -875,6 +875,88 @@ void udp_relay(const char* report_path) {
     CHECK(deg_ms > 0 && deg_ms < 3500);
     host.stop(); client.stop();
   }
+  {
+    // Asymmetric outages and shard blackhole: fresh pair where host follows client FEEDBACK.
+    UdpLink host(key, to_client, to_host), client(key, to_host, to_client);
+    host.set_failback_timing_ms(200, 200);
+    client.set_failback_timing_ms(200, 200);
+    CHECK(host.open([](const uint8_t*, size_t) {}));
+    CHECK(client.open([&](const uint8_t* p, size_t n) { if (decode_feedback(p, n)) ++got; }));
+    RelayToken t3 = token; t3[0] ^= 0x55;
+    host.set_relay(relays, t3, relay_host, "u", "pw");
+    client.set_relay(relays, t3, relay_client, "u", "pw");
+    host.set_remote(client.local_candidates(true), 300); client.set_remote(host.local_candidates(true), 300);
+    for (int i = 0; i < 300 && !(host.locked() && client.locked() && host.relay_peer_bound() && client.relay_peer_bound()); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    CHECK(host.locked() && !host.relayed() && !client.relayed());
+
+    // A) Asymmetric downlink dead: client drops direct, host keeps receiving client's direct side-pings.
+    // Host must follow client's FEEDBACK onto relay4 instead of staying pinned to direct by pings.
+    client.block_direct(true);
+    const int64_t asym_down = link_now_us();
+    int64_t asym_down_ms = 0;
+    while (link_now_us() - asym_down < 4000000) {
+      Feedback fb; fb.session = 5;
+      client.send_now(encode_feedback(fb));
+      if (host.relayed() && client.relayed()) { asym_down_ms = (link_now_us() - asym_down) / 1000; break; }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(asym_down_ms > 0 && asym_down_ms < 3500);
+    CHECK(stream(host, 200) >= 10);
+
+    // Return to direct before B).
+    client.block_direct(false);
+    for (int i = 0; i < 200 && (host.relayed() || client.relayed()); ++i) {
+      Feedback fb; fb.session = 5;
+      client.send_now(encode_feedback(fb));
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(!host.relayed() && !client.relayed());
+
+    // B) Asymmetric uplink dead: host drops direct (so client gets no PONGs on direct), while host keeps
+    // sending Feedback packets to client over direct. Client must detect missing PONGs (>2.5s) and switch.
+    const uint64_t pongs_before = client.pongs();
+    for (int i = 0; i < 100 && client.pongs() == pongs_before; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(client.pongs() > pongs_before);
+    host.block_direct(true);
+    const int64_t asym_up = link_now_us();
+    int64_t asym_up_ms = 0;
+    while (link_now_us() - asym_up < 5500000) {
+      Feedback fb; fb.session = 5;
+      host.send_now(encode_feedback(fb));
+      client.send_now(encode_feedback(fb));
+      if (host.relayed() && client.relayed()) { asym_up_ms = (link_now_us() - asym_up) / 1000; break; }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(asym_up_ms > 0 && asym_up_ms < 5000);
+
+    // Return to direct before C).
+    host.block_direct(false);
+    for (int i = 0; i < 300 && (host.relayed() || client.relayed()); ++i) {
+      Feedback fb; fb.session = 5;
+      client.send_now(encode_feedback(fb));
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(!host.relayed() && !client.relayed());
+
+    // C) Shard blackhole: PING/PONG keeps working on direct, but shards stop arriving.
+    {
+      ShardHeader sh; sh.session = 5; sh.seq = 1; sh.frame = 0; sh.size = 10; sh.blocks = 1; sh.k = 1; sh.len = 10;
+      std::vector<uint8_t> pay(10, 0x42);
+      host.queue({encode_shard(sh, pay.data())});
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const int64_t blackhole = link_now_us();
+    int64_t blackhole_ms = 0;
+    while (link_now_us() - blackhole < 4000000) {
+      Feedback fb; fb.session = 5;
+      client.send_now(encode_feedback(fb));
+      if (host.relayed() && client.relayed()) { blackhole_ms = (link_now_us() - blackhole) / 1000; break; }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(blackhole_ms > 0 && blackhole_ms < 3500);
+    host.stop(); client.stop();
+  }
 }
 // Client with two networks (Wi-Fi + cellular): key frames and repairs go over both, ordinary
 // shards over the main one; when the main network dies the host moves to the second in < 1.2 s.

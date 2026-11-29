@@ -82,6 +82,7 @@ class RdptRelayTest {
         @Volatile var direct: InetSocketAddress? = null
         @Volatile var running = true
         @Volatile var directOff = false
+        @Volatile var sendShardOnce = false
         val thread = Thread {
             var nonce = 0L; var next = 0L
             val b = ByteArray(2048)
@@ -94,7 +95,17 @@ class RdptRelayTest {
                     val s1 = crypto.seal(RdptCrypto.TO_CLIENT, ++counter, ping)
                     socket.send(DatagramPacket(s1, s1.size, relay))
                     val d = direct
-                    if (d != null && !directOff) { val s2 = crypto.seal(RdptCrypto.TO_CLIENT, ++counter, ping); socket.send(DatagramPacket(s2, s2.size, d)) }
+                    if (d != null && !directOff) {
+                        val s2 = crypto.seal(RdptCrypto.TO_CLIENT, ++counter, ping)
+                        socket.send(DatagramPacket(s2, s2.size, d))
+                        if (sendShardOnce) {
+                            sendShardOnce = false
+                            val sh = RdptWire.ShardHeader(9, 1, 0, 10, 100, 0, 1, 1, 0, 1, 10)
+                            val pkt = RdptWire.encodeShard(sh, ByteArray(10))
+                            val s3 = crypto.seal(RdptCrypto.TO_CLIENT, ++counter, pkt)
+                            socket.send(DatagramPacket(s3, s3.size, d))
+                        }
+                    }
                     next = now + 20
                 }
                 try { socket.receive(DatagramPacket(b, b.size)) } catch (_: Exception) {}
@@ -178,6 +189,31 @@ class RdptRelayTest {
             }
             link2.close()
             assertTrue(relay.forwarded > 0)
+
+            // 3) Guard probeUntil after failover + shard blackhole failover while active.
+            val token3 = token.copyOf().also { it[0] = 0x7F }
+            val link3 = RdptLink(key, 9, object : RdptLink.Events {
+                override fun locked(path: String) {}
+                override fun frame(frame: RdptReceiver.Frame) {}
+                override fun silent() {}
+            })
+            link3.setFailbackTimingMs(10_000, 10_000)
+            link3.setRelay(listOf(RdptControl.Candidate("127.0.0.1", relay.port)), token3, "u:r:client", "pw")
+            link3.start()
+            FakeHost(key, relayAddr, token3).use { host ->
+                link3.setRemote(listOf(RdptControl.Candidate("127.0.0.1", host.socket.localPort)), 5000)
+                host.direct = InetSocketAddress(InetAddress.getByName("127.0.0.1"), link3.port)
+                assertTrue(waitFor(3000) { link3.peer != null && !link3.relayed && link3.relayPeerBound })
+                link3.active = true
+                // Shard blackhole: direct receives one shard, then only PINGs arrive -> fails over to relay4.
+                host.sendShardOnce = true
+                assertTrue(waitFor(1000) { !host.sendShardOnce })
+                assertTrue(waitFor(3500) { link3.relayed })
+                // Even while probeUntil (5s) is still active, failoverCount > 0 prevents immediate bounce-back.
+                Thread.sleep(500)
+                assertTrue(link3.relayed)
+            }
+            link3.close()
         }
     }
 }

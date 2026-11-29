@@ -52,6 +52,7 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
     private var path = "-"
     private var startedAt = 0L
     private var activeAt = 0L
+    private var relayEnteredAt = 0L
     private var lastStats: LongArray? = null
     private val recoveryTimes = ArrayDeque<Long>()
     private var wdPackets = 0L
@@ -79,7 +80,8 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
                         wdPackets = l.packets; wdLost = l.lostPackets; wdFrames = frames
                         if (l.relayed) {
                             val lossRatio = if (dp + dl >= 10) dl.toDouble() / (dp + dl) else 0.0
-                            if (suspectAt != 0L || (l.queueMs > 150 && lossRatio > 0.25)) l.setRelayDegraded(true)
+                            val settled = now - relayEnteredAt >= 3_000L
+                            if (settled && (suspectAt != 0L || (l.queueMs > 150 && lossRatio > 0.25))) l.setRelayDegraded(true)
                             else if (df >= 2 && l.queueMs < 80 && lossRatio < 0.15) l.setRelayDegraded(false)
                         } else {
                             l.setRelayDegraded(false)
@@ -196,6 +198,7 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
             main.post {
                 if (stopped || state == State.STARTING || state == State.ACTIVE) return@post
                 this@RdptVideo.path = path
+                relayEnteredAt = if (path == "relay4" || path == "relay6") android.os.SystemClock.elapsedRealtime() else 0L
                 diagnostics.event("RDPT_PATH $path rtt_ms=${link?.rttMs?.toInt() ?: -1}")
                 val d = try { RdptDecoder(egl, ::shown, { link?.wantKey() }, { reason -> main.post { stop(reason.substringBefore('_'), true) } }) }
                         catch (e: Exception) { stop("decoder", true); return@post }
@@ -212,6 +215,7 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
             main.post {
                 if (stopped) return@post
                 this@RdptVideo.path = path
+                relayEnteredAt = if (path == "relay4" || path == "relay6") android.os.SystemClock.elapsedRealtime() else 0L
                 diagnostics.event("RDPT_PATH_CHANGE now=$path changes=${link?.pathChanges ?: 0}")
                 if (state == State.ACTIVE) changed(true, path)
             }

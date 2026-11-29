@@ -307,6 +307,12 @@ class UdpLink {
       if (!plain) continue;
       window.accept(head->counter);
       ++received_;
+      auto c = decode_common(plain->data(), plain->size());
+      if (!c) continue;
+      const bool is_host = (recv_dir_ == to_host);
+      const bool is_feedback = (c->type == Type::feedback);
+      const bool is_pong = (c->type == Type::pong);
+      const bool is_shard = (c->type == Type::shard);
       bool from_peer = false;
       if (alt) {
         std::lock_guard lock(peer_mutex_);
@@ -315,54 +321,97 @@ class UdpLink {
         if (!alt_known_ || (!same_address(alt_peer_, from) && head->counter > alt_counter_)) { alt_peer_ = from; alt_known_ = true; }
         if (same_address(alt_peer_, from)) { alt_counter_ = std::max(alt_counter_, head->counter); alt_heard_us_ = now; }
         if (!locked_) { peer_ = from; locked_ = true; peer_counter_ = 0; }  // only the second network gets through
-        else if (!same_address(peer_, from) && now - peer_heard_us_ > failover_us) { peer_ = from; ++path_changes_; }  // main network silent
+        else if (is_host && is_feedback) {
+          const bool newer = !have_feedback_ || int32_t(c->seq - last_feedback_seq_) > 0 || (c->seq == last_feedback_seq_ && head->counter > alt_feedback_counter_);
+          if (newer) {
+            have_feedback_ = true; last_feedback_seq_ = c->seq; alt_feedback_counter_ = head->counter;
+            if (!same_address(peer_, from)) { peer_ = from; ++path_changes_; relay_degraded_ = false; }
+          }
+        } else if ((!is_host || !have_feedback_) && !same_address(peer_, from) && now - peer_heard_us_ > failover_us) {
+          peer_ = from; ++path_changes_;  // main network silent
+        }
         from_peer = same_address(peer_, from);
-        if (from_peer) peer_heard_us_ = now;
+        if (from_peer && (!is_host || !have_feedback_ || is_feedback)) peer_heard_us_ = now;
       } else {
         std::lock_guard lock(peer_mutex_);
         const int64_t now = link_now_us();
-        bool take = !locked_;
-        if (!locked_ && from_relay) relay_since_us_ = now;
-        if (locked_ && !same_address(peer_, from)) {
-          const bool on_relay = is_relay(peer_);
-          if (from_relay && !on_relay) {
-            take = now - peer_heard_us_ > failover_us;  // direct went silent: fail over
-            if (take) { ++failover_count_; relay_since_us_ = now; relay_degraded_ = false; }
-          } else if (!from_relay && on_relay) {
-            // Back to direct: at once when the relay went silent, degraded, or while probing,
-            // otherwise after exponential cooldown and steady answers.
-            if (!same_address(direct_seen_, from) || now - direct_last_us_ > 1500000) direct_since_us_ = now;
-            direct_seen_ = from; direct_last_us_ = now;
-            if (now - peer_heard_us_ > failover_us) take = true;
-            else if (now < probe_until_us_) take = true;
-            else if (relay_degraded_.load() && now - direct_since_us_ >= std::min<int64_t>(direct_stable_us_, 1000000)) take = true;
-            else {
-              const int64_t mult = failover_count_ <= 1 ? 1 : failover_count_ == 2 ? 4 : failover_count_ == 3 ? 10 : 20;
-              const int64_t cooldown = failback_base_us_ * mult;
-              take = (now - relay_since_us_ >= cooldown) && (now - direct_since_us_ >= direct_stable_us_);
+        if (is_host && is_feedback) {
+          const bool newer = !have_feedback_ || int32_t(c->seq - last_feedback_seq_) > 0 || (c->seq == last_feedback_seq_ && head->counter > peer_feedback_counter_);
+          if (newer) {
+            have_feedback_ = true; last_feedback_seq_ = c->seq; peer_feedback_counter_ = head->counter;
+            if (!locked_ || !same_address(peer_, from)) {
+              const bool was_relay = locked_ && is_relay(peer_);
+              if (locked_) ++path_changes_;
+              if (!from_relay) {
+                relay_degraded_ = false;
+                if (was_relay) direct_returned_us_ = now;
+              } else {
+                direct_returned_us_ = 0;
+                relay_since_us_ = now;
+                relay_degraded_ = false;
+              }
+              peer_ = from; locked_ = true; peer_counter_ = head->counter;
             }
-          } else take = head->counter > peer_counter_;  // same kind: follow NAT rebinding
-        }
-        if (take) {
-          const bool was_relay = locked_ && is_relay(peer_);
-          if (locked_) ++path_changes_;
-          if (!from_relay) {
-            relay_degraded_ = false;
-            if (was_relay) direct_returned_us_ = now;
-          } else direct_returned_us_ = 0;
-          peer_ = from; locked_ = true; peer_counter_ = head->counter;
-        }
-        from_peer = same_address(peer_, from);
-        if (from_peer) {
-          last_heard_us_ = now; peer_counter_ = std::max(peer_counter_, head->counter); peer_heard_us_ = now;
-          if (!from_relay && direct_returned_us_ > 0 && now - direct_returned_us_ >= 60000000) {
-            failover_count_ = 0;
-            direct_returned_us_ = 0;
+          }
+          from_peer = same_address(peer_, from);
+          if (from_peer) {
+            last_heard_us_ = now; peer_counter_ = std::max(peer_counter_, head->counter); peer_heard_us_ = now;
+            if (!from_relay && direct_returned_us_ > 0 && now - direct_returned_us_ >= 60000000) {
+              failover_count_ = 0;
+              direct_returned_us_ = 0;
+            }
+          }
+        } else if (is_host && have_feedback_) {
+          // Once the client is sending FEEDBACK, side-pings never steer or pin the host's path.
+          from_peer = same_address(peer_, from);
+          if (from_peer) last_heard_us_ = now;
+        } else {
+          bool take = !locked_;
+          if (!locked_ && from_relay) relay_since_us_ = now;
+          if (locked_ && !same_address(peer_, from)) {
+            const bool on_relay = is_relay(peer_);
+            if (from_relay && !on_relay) {
+              const bool uplink_dead = !is_host && peer_pong_seen_ && (now - peer_pong_us_ > uplink_failover_us);
+              const bool shard_stalled = !is_host && peer_shard_seen_ && (now - peer_shard_us_ > failover_us);
+              take = (now - peer_heard_us_ > failover_us) || uplink_dead || shard_stalled;
+              if (take) { ++failover_count_; relay_since_us_ = now; relay_degraded_ = false; }
+            } else if (!from_relay && on_relay) {
+              // Back to direct: at once when the relay went silent, degraded, or on initial probe,
+              // otherwise after exponential cooldown and steady answers.
+              if (!same_address(direct_seen_, from) || now - direct_last_us_ > 1500000) direct_since_us_ = now;
+              direct_seen_ = from; direct_last_us_ = now;
+              if (now - peer_heard_us_ > failover_us) take = true;
+              else if (now < probe_until_us_ && failover_count_ == 0) take = true;
+              else if (relay_degraded_.load() && now - direct_since_us_ >= std::min<int64_t>(direct_stable_us_, 1000000)) take = true;
+              else {
+                const int64_t mult = failover_count_ <= 1 ? 1 : failover_count_ == 2 ? 4 : failover_count_ == 3 ? 10 : 20;
+                const int64_t cooldown = failback_base_us_ * mult;
+                take = (now - relay_since_us_ >= cooldown) && (now - direct_since_us_ >= direct_stable_us_);
+              }
+            } else take = head->counter > peer_counter_;  // same kind: follow NAT rebinding
+          }
+          if (take) {
+            const bool was_relay = locked_ && is_relay(peer_);
+            if (locked_) ++path_changes_;
+            if (!from_relay) {
+              relay_degraded_ = false;
+              if (was_relay) direct_returned_us_ = now;
+            } else direct_returned_us_ = 0;
+            peer_ = from; locked_ = true; peer_counter_ = head->counter;
+            peer_pong_seen_ = false; peer_shard_seen_ = false; peer_pong_us_ = now; peer_shard_us_ = now;
+          }
+          from_peer = same_address(peer_, from);
+          if (from_peer) {
+            last_heard_us_ = now; peer_counter_ = std::max(peer_counter_, head->counter); peer_heard_us_ = now;
+            if (is_pong) { peer_pong_seen_ = true; peer_pong_us_ = now; }
+            if (is_shard) { peer_shard_seen_ = true; peer_shard_us_ = now; }
+            if (!from_relay && direct_returned_us_ > 0 && now - direct_returned_us_ >= 60000000) {
+              failover_count_ = 0;
+              direct_returned_us_ = 0;
+            }
           }
         }
       }
-      auto c = decode_common(plain->data(), plain->size());
-      if (!c) continue;
       if (c->type == Type::ping && plain->size() == common_size + 4) {
         auto pong = *plain; pong[3] = uint8_t(Type::pong);
         seal_send(pong.data(), pong.size(), from);
@@ -427,7 +476,13 @@ class UdpLink {
         std::vector<sockaddr_in6> targets;
         const bool probing = !locked_;
         bool suspect;  // the path in use has gone quiet: ping both paths fast so failover is quick
-        { std::lock_guard lock(peer_mutex_); suspect = locked_ && (now - peer_heard_us_ > 300000 || (relay_degraded_.load() && is_relay(peer_))); }
+        {
+          std::lock_guard lock(peer_mutex_);
+          const bool direct_bad = (recv_dir_ == to_client) && !is_relay(peer_) &&
+                                  ((peer_pong_seen_ && now - peer_pong_us_ > 800000) ||
+                                   (peer_shard_seen_ && now - peer_shard_us_ > 500000));
+          suspect = locked_ && (now - peer_heard_us_ > 300000 || direct_bad || (relay_degraded_.load() && is_relay(peer_)));
+        }
         const bool side = suspect || now >= next_side_ping;  // the path not in use, once a second
         if (side) next_side_ping = now + 1000000;
         {
@@ -506,9 +561,15 @@ class UdpLink {
   std::vector<Candidate> stun_found_;
   int loss_permille_ = 0, loss_burst_ = 1;
   static constexpr int64_t failover_us = 1500000;
+  static constexpr int64_t uplink_failover_us = 2500000;
   int64_t peer_heard_us_ = 0, direct_since_us_ = 0, direct_last_us_ = 0;
   int failover_count_ = 0;
   int64_t relay_since_us_ = 0, direct_returned_us_ = 0, failback_base_us_ = 30000000, direct_stable_us_ = 3000000;
+  bool have_feedback_ = false;
+  uint32_t last_feedback_seq_ = 0;
+  uint64_t peer_feedback_counter_ = 0, alt_feedback_counter_ = 0;
+  bool peer_pong_seen_ = false, peer_shard_seen_ = false;
+  int64_t peer_pong_us_ = 0, peer_shard_us_ = 0;
   sockaddr_in6 direct_seen_{};
   std::atomic<uint32_t> path_changes_{0};
   std::vector<sockaddr_in6> relays_;

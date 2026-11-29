@@ -15,6 +15,7 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     /** Second-network STUN before [attachSecond]; blocking, on the caller's thread. */
     companion object {
         const val FAILOVER_MS = 1500L
+        const val UPLINK_FAILOVER_MS = 2500L
         fun stunOn(s: DatagramSocket, servers: List<Pair<String, Int>>, timeoutMs: Long): List<RdptControl.Candidate> {
             val random = java.security.SecureRandom()
             val txns = ArrayList<ByteArray>()
@@ -192,6 +193,11 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     @Volatile var relayDegraded = false; private set
     @Volatile var pathChanges = 0; private set
     private var peerHeardMs = 0L
+    private var peerPongSeen = false
+    private var peerPongMs = 0L
+    private var peerShardSeen = false
+    private var peerShardMs = 0L
+    private var feedbackNow = false
     private var directSeen: InetSocketAddress? = null
     private var directSinceMs = 0L
     private var directLastMs = 0L
@@ -270,7 +276,11 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
                 nextSecondPing = now + if (sp == null) 50 else 250
             }
             if (now >= nextPing) {
-                val suspect = target != null && (now - peerHeardMs > 300 || (relayDegraded && target in relays))  // quiet or degraded relay: ping both fast
+                val directBad = target != null && target !in relays && (
+                    (peerPongSeen && now - peerPongMs > 800L) ||
+                    (active && peerShardSeen && now - peerShardMs > 500L)
+                )
+                val suspect = target != null && (now - peerHeardMs > 300 || directBad || (relayDegraded && target in relays))  // quiet, stalled, or degraded: ping both fast
                 val side = suspect || now >= nextSidePing
                 if (side) nextSidePing = now + 1000
                 val relay = if (relayBound) relayActive?.let { listOf(it) } ?: relays else emptyList()
@@ -285,7 +295,8 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
             }
             sendBinds(now)
             val sp = secondPeer
-            if ((target != null || sp != null) && now >= nextFeedback) {
+            if ((target != null || sp != null) && (feedbackNow || now >= nextFeedback)) {
+                feedbackNow = false
                 for (f in receiver.poll(nowUs())) events.frame(f)
                 if (keyWanted) { keyWanted = false; receiver.requireKey() }
                 var fb = receiver.feedback(nowUs())
@@ -333,6 +344,7 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
         if (!replay.check(opened.counter)) return
         replay.accept(opened.counter)
         val plain = opened.plain
+        val pktType = RdptWire.type(plain, plain.size)
         packets++; bytes += n + 48
         val now = nowMs()
         val current = peer
@@ -341,16 +353,18 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
         if (current != null && current != from) {
             val onRelay = current in relays
             take = if (fromRelay && !onRelay) {
-                val go = now - peerHeardMs > FAILOVER_MS
+                val uplinkDead = peerPongSeen && now - peerPongMs > UPLINK_FAILOVER_MS
+                val shardStalled = active && peerShardSeen && now - peerShardMs > FAILOVER_MS
+                val go = (now - peerHeardMs > FAILOVER_MS) || uplinkDead || shardStalled
                 if (go) { failoverCount++; relaySinceMs = now; relayDegraded = false }
                 go
             } else if (!fromRelay && onRelay) {
                 // Emergency failover when the relay itself goes silent or degrades; otherwise fail back
-                // after probe window, exponential cooldown and steady answers.
+                // after initial probe window, exponential cooldown and steady answers.
                 if (directSeen != from || now - directLastMs > 1500) directSinceMs = now
                 directSeen = from; directLastMs = now
                 if (now - peerHeardMs > FAILOVER_MS) true
-                else if (now < probeUntil) true
+                else if (now < probeUntil && failoverCount == 0) true
                 else if (relayDegraded && now - directSinceMs >= minOf(directStableMs, 1_000L)) true
                 else {
                     val mult = when {
@@ -371,10 +385,15 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
                 if (current != null && current in relays) directReturnedMs = now
             } else directReturnedMs = 0L
             peer = from; peerCounter = opened.counter
+            peerPongSeen = false; peerPongMs = now
+            peerShardSeen = false; peerShardMs = now
+            feedbackNow = true
         }
         val fromPeer = peer == from
         if (fromPeer) {
             lastHeardMs = now; peerCounter = maxOf(peerCounter, opened.counter); peerHeardMs = now
+            if (pktType == RdptWire.PONG) { peerPongSeen = true; peerPongMs = now }
+            if (pktType == RdptWire.SHARD) { peerShardSeen = true; peerShardMs = now }
             if (!fromRelay && directReturnedMs > 0L && now - directReturnedMs >= 60_000L) {
                 failoverCount = 0
                 directReturnedMs = 0L
@@ -382,7 +401,7 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
         }
         if (current == null) events.locked(pathKind())
         else if (take) events.pathChanged(pathKind())
-        when (RdptWire.type(plain, plain.size)) {
+        when (pktType) {
             RdptWire.PING -> if (plain.size == RdptWire.COMMON_SIZE + 4) { plain[3] = RdptWire.PONG.toByte(); send(plain, from) }
             RdptWire.PONG -> if (plain.size == RdptWire.COMMON_SIZE + 4) {
                 val rtt = ((nowUs() - RdptWire.get(plain, 12, 4)) and 0xFFFFFFFFL) / 1000.0
