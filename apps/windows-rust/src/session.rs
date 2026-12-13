@@ -14,9 +14,96 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     rc::Rc,
-    sync::mpsc,
+    sync::mpsc::{self, SyncSender},
     time::{Duration, Instant},
 };
+
+const VIEWER_LOG_LIMIT: u64 = 4 * 1024 * 1024;
+const VIEWER_LOG_RETENTION_DAYS: i64 = 7;
+
+fn local_log_path() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("VeloDesk").join("logs")
+}
+
+fn clean_old_viewer_logs(directory: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let cutoff = chrono::Local::now().date_naive() - chrono::Duration::days(VIEWER_LOG_RETENTION_DAYS);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(date) = name.strip_prefix("viewer-").and_then(|s| s.strip_suffix(".log")) else { continue };
+        let Ok(date) = chrono::NaiveDate::parse_from_str(date, "%Y%m%d") else { continue };
+        if date < cutoff {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn start_viewer_logger() -> SyncSender<String> {
+    let (tx, rx) = mpsc::sync_channel::<String>(128);
+    let _ = std::thread::Builder::new()
+        .name("viewer-log-writer".into())
+        .spawn(move || {
+            let directory = local_log_path();
+            if std::fs::create_dir_all(&directory).is_err() {
+                return;
+            }
+            clean_old_viewer_logs(&directory);
+            while let Ok(line) = rx.recv() {
+                let now = chrono::Local::now();
+                let path = directory.join(format!("viewer-{}.log", now.format("%Y%m%d")));
+                let line = format!("{} {}\n", now.format("%H:%M:%S%.3f"), line);
+                let Ok(metadata) = std::fs::metadata(&path) else {
+                    if !path.exists() {
+                        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                            use std::io::Write;
+                            if metadata_len(&path) == Some(0) { let _ = file.write_all(line.as_bytes()); }
+                        }
+                    }
+                    continue;
+                };
+                if metadata.len() >= VIEWER_LOG_LIMIT || metadata.len().saturating_add(line.len() as u64) > VIEWER_LOG_LIMIT {
+                    continue;
+                }
+                if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&path) {
+                    use std::io::Write;
+                    let _ = file.write_all(line.as_bytes());
+                }
+            }
+        });
+    tx
+}
+
+fn metadata_len(path: &std::path::Path) -> Option<u64> {
+    std::fs::metadata(path).ok().map(|metadata| metadata.len())
+}
+
+fn queue_viewer_log(
+    tx: &SyncSender<String>,
+    event: &str,
+    phase: &str,
+    path: &str,
+    health: i32,
+    rtt: Option<f64>,
+    fps: Option<f64>,
+    frozen: bool,
+    reconnects: usize,
+    reason: &str,
+) {
+    let metric = |value: Option<f64>| value.filter(|v| v.is_finite()).map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into());
+    let line = format!(
+        "{event} phase={phase} path={path} network_health={health} rtt={} fps={} frozen={} reconnects={reconnects} reason={reason}",
+        metric(rtt), metric(fps), frozen as u8
+    );
+    let _ = tx.try_send(line);
+}
+
 pub struct Panel {
     ui: SessionWindow,
     timer: Timer,
@@ -199,6 +286,8 @@ impl Panel {
         if !info.is_object() {
             return Err("viewer info 无效".into());
         }
+        let logger = start_viewer_logger();
+        queue_viewer_log(&logger, "VIEWER_SESSION_OPEN", "connecting", "unknown", 0, None, None, false, 0, "session_open");
         let ui = SessionWindow::new().map_err(|e| e.to_string())?;
         ui.set_device_name(name.into());
         ui.set_view_only(view_only);
@@ -249,6 +338,7 @@ impl Panel {
         let weak = ui.as_weak();
         let command_tx = tx.clone();
         let command_closed = closed.clone();
+        let command_logger = logger.clone();
         let command_shared = shared.clone();
         let command_input = input.clone();
         ui.on_command(move |command| {
@@ -340,6 +430,7 @@ impl Panel {
                     }
                 }
                 "disconnect" => {
+                    queue_viewer_log(&command_logger, "VIEWER_DISCONNECTED", "ended", "unknown", 0, None, None, false, command_retry.borrow().attempt(), "user_disconnect");
                     command_retry.borrow_mut().cancel();
                     if let Err(e) = keyboard::set(None) {
                         u.set_status(e.into());
@@ -446,8 +537,10 @@ impl Panel {
         let weak = ui.as_weak();
         let close_flag = closed.clone();
         let close_tx = tx.clone();
+        let close_logger = logger.clone();
         ui.window().on_close_requested(move || {
             let u = weak.unwrap();
+            queue_viewer_log(&close_logger, "VIEWER_DISCONNECTED", "ended", "unknown", u.get_network_health().max(0), None, None, false, 0, "window_closed");
             if let Err(e) = keyboard::set(None) {
                 u.set_status(e.into());
             }
@@ -480,7 +573,14 @@ impl Panel {
         let timer_info = info.clone();
         let timer_closed = closed.clone();
         let timer_retry = retry.clone();
+        let timer_logger = logger;
         let mut phase = Phase::Connecting;
+        let mut last_state = None::<u32>;
+        let mut last_path = "unknown";
+        let mut last_rtt = None::<f64>;
+        let mut last_fps = None::<f64>;
+        let mut last_health = 0i32;
+        let mut next_health_sample = Instant::now() + Duration::from_secs(10);
         let start = Instant::now();
         let mut decorated = false;
         let mut fixture_sent = false;
@@ -563,6 +663,17 @@ impl Panel {
                     _ => r.progressed(),
                 }
                 drop(r);
+                if last_state != Some(s) {
+                    let (event, reason) = match s {
+                        1 => ("VIEWER_CONNECTED", "connected"),
+                        2 => ("VIEWER_RECONNECTING", "reconnecting"),
+                        3 => ("VIEWER_FAILED", "connection_failed"),
+                        4 => ("VIEWER_DISCONNECTED", "remote_ended"),
+                        _ => ("VIEWER_CONNECTING", "connecting"),
+                    };
+                    queue_viewer_log(&timer_logger, event, match phase { Phase::Connecting => "connecting", Phase::Connected => "connected", Phase::Reconnecting => "reconnecting", Phase::Failed => "failed", Phase::Ended => "ended" }, last_path, last_health, last_rtt, last_fps, false, timer_retry.borrow().attempt(), reason);
+                    last_state = Some(s);
+                }
                 if s == 3 || s == 4 {
                     u.set_captured(false);
                     if let Err(e) = keyboard::set(None) {
@@ -585,7 +696,11 @@ impl Panel {
                     Err(e) => u.set_status(e.into()),
                 }
             }
-            if let Some(stats) = shared.stats.lock().expect("stats mutex").as_ref() {
+            let stats = shared.stats.lock().expect("stats mutex").clone();
+            if let Some(stats) = stats.as_ref() {
+                let path = if stats.relayed { "relay" } else { "direct" };
+                last_rtt = Some(stats.rtt);
+                last_fps = Some(stats.fps);
                 u.set_path(stats.path.clone().into());
                 u.set_network(if stats.rtt < 0. {
                     "尚未取得 RTT".into()
@@ -606,6 +721,10 @@ impl Panel {
                     )
                     .into()
                 });
+                if path != last_path {
+                    queue_viewer_log(&timer_logger, "VIEWER_PATH_CHANGED", match phase { Phase::Connecting => "connecting", Phase::Connected => "connected", Phase::Reconnecting => "reconnecting", Phase::Failed => "failed", Phase::Ended => "ended" }, path, last_health, last_rtt, last_fps, false, timer_retry.borrow().attempt(), "path_changed");
+                    last_path = path;
+                }
             }
             {
                 let mut r = timer_retry.borrow_mut();
@@ -637,6 +756,33 @@ impl Panel {
                 u.set_status("已连接".into());
             }
             let reconnect = sessioninfo::reconnect_visible(phase, frozen) || timer_retry.borrow().pending();
+            let network_health = if reconnect || phase == Phase::Reconnecting || frozen {
+                2
+            } else if let Some(stats) = stats.as_ref() {
+                if stats.rtt >= 160. || stats.fps < 12. {
+                    2
+                } else if stats.rtt >= 80. || stats.fps < 25. {
+                    1
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            u.set_network_health(network_health);
+            let phase_label = match phase { Phase::Connecting => "connecting", Phase::Connected => "connected", Phase::Reconnecting => "reconnecting", Phase::Failed => "failed", Phase::Ended => "ended" };
+            if network_health != last_health {
+                if network_health == 1 || network_health == 2 {
+                    queue_viewer_log(&timer_logger, "ANOMALY_VIEWER_HEALTH", phase_label, last_path, network_health, last_rtt, last_fps, frozen, timer_retry.borrow().attempt(), if network_health == 2 { "congested_frozen_or_reconnecting" } else { "unstable" });
+                } else if last_health == 1 || last_health == 2 {
+                    queue_viewer_log(&timer_logger, "RECOVERED_VIEWER_HEALTH", phase_label, last_path, network_health, last_rtt, last_fps, frozen, timer_retry.borrow().attempt(), "health_recovered");
+                }
+                last_health = network_health;
+            }
+            if now >= next_health_sample {
+                queue_viewer_log(&timer_logger, "VIEWER_SAMPLE", phase_label, last_path, network_health, last_rtt, last_fps, frozen, timer_retry.borrow().attempt(), "periodic");
+                next_health_sample = now + Duration::from_secs(10);
+            }
             if u.get_reconnect_visible() != reconnect {
                 u.set_reconnect_visible(reconnect);
             }

@@ -10,10 +10,12 @@ import (
 	"crypto/hmac"
 	"crypto/sha1"
 	"encoding/binary"
+	"log"
 	"net"
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -32,16 +34,18 @@ const (
 	relayEndIdle      = 30 * time.Second
 	relayMaxPairs     = 256
 	relayPairsPerRoom = 4
-	// Per pair and direction. Endpoints cap relayed video at 10 Mbps (path_policy.hpp), plus parity.
-	relayRateBytes  = 30_000_000 / 8
-	relayBurstBytes = 1_500_000
+	// Per pair and direction.
+	relayRateBytes  = 50_000_000 / 8
+	relayBurstBytes = 2_500_000
 )
 
 // relayCredentials checks a TURN username and returns its password, room and role.
 type relayCredentials func(username string, now time.Time) (password, room string, role byte, expired, ok bool)
 
 type relayEnd struct {
+	mu       sync.Mutex
 	conn     net.PacketConn
+	udpConn  *net.UDPConn
 	addr     netip.AddrPort
 	nonce    uint64
 	seen     time.Time
@@ -57,14 +61,19 @@ type relayPair struct {
 }
 
 type rdptRelay struct {
-	mu        sync.Mutex
-	creds     relayCredentials
-	now       func() time.Time
-	pairs     map[[16]byte]*relayPair
-	byAddr    map[netip.AddrPort]*relayPair
-	lastSweep time.Time
-	forwarded uint64
-	dropped   uint64
+	mu                  sync.RWMutex
+	creds               relayCredentials
+	now                 func() time.Time
+	pairs               map[[16]byte]*relayPair
+	byAddr              map[netip.AddrPort]*relayPair
+	pairCount           atomic.Int64
+	lastSweep           time.Time
+	forwarded           atomic.Uint64
+	dropped             atomic.Uint64
+	bucketDropped       atomic.Uint64
+	lastLog             atomic.Int64
+	lastLoggedForwarded atomic.Uint64
+	lastLoggedDropped   atomic.Uint64
 }
 
 func newRdptRelay(creds relayCredentials, now func() time.Time) *rdptRelay {
@@ -148,6 +157,7 @@ func (r *rdptRelay) bind(conn net.PacketConn, addr netip.AddrPort, p []byte) []b
 		}
 		pair = &relayPair{token: token, room: room}
 		r.pairs[token] = pair
+		r.pairCount.Add(1)
 	}
 	if pair.room != room {
 		return relayReply(relayRefused, role, token, refuseMismatch)
@@ -178,7 +188,10 @@ func (r *rdptRelay) bind(conn net.PacketConn, addr netip.AddrPort, p []byte) []b
 			}
 		}
 	}
-	end.conn, end.addr, end.nonce, end.seen, end.username = conn, addr, nonce, now, username
+	end.mu.Lock()
+	udpConn, _ := conn.(*net.UDPConn)
+	end.conn, end.udpConn, end.addr, end.nonce, end.seen, end.username = conn, udpConn, addr, nonce, now, username
+	end.mu.Unlock()
 	r.byAddr[addr] = pair
 	other := pair.ends[2-role]
 	var peer byte
@@ -189,7 +202,7 @@ func (r *rdptRelay) bind(conn net.PacketConn, addr netip.AddrPort, p []byte) []b
 }
 
 func (r *rdptRelay) forward(addr netip.AddrPort, p []byte) {
-	r.mu.Lock()
+	r.mu.RLock()
 	pair := r.byAddr[addr]
 	var from, to *relayEnd
 	if pair != nil {
@@ -200,11 +213,15 @@ func (r *rdptRelay) forward(addr netip.AddrPort, p []byte) {
 		}
 	}
 	if from == nil || to == nil {
-		r.dropped++
-		r.mu.Unlock()
+		r.mu.RUnlock()
+		r.dropped.Add(1)
+		r.maybeLogStats()
 		return
 	}
+	conn, udpConn, dest := to.conn, to.udpConn, to.addr
+	r.mu.RUnlock()
 	now := r.now()
+	from.mu.Lock()
 	from.seen = now
 	// Token bucket per sending end: a relay is shared, one pair must not take it all.
 	from.tokens += now.Sub(from.filled).Seconds() * relayRateBytes
@@ -213,15 +230,21 @@ func (r *rdptRelay) forward(addr netip.AddrPort, p []byte) {
 	}
 	from.filled = now
 	if from.tokens < float64(len(p)) {
-		r.dropped++
-		r.mu.Unlock()
+		from.mu.Unlock()
+		r.dropped.Add(1)
+		r.bucketDropped.Add(1)
+		r.maybeLogStats()
 		return
 	}
 	from.tokens -= float64(len(p))
-	conn, dest := to.conn, to.addr
-	r.forwarded++
-	r.mu.Unlock()
-	conn.WriteTo(p, net.UDPAddrFromAddrPort(dest))
+	from.mu.Unlock()
+	r.forwarded.Add(1)
+	if udpConn != nil {
+		_, _ = udpConn.WriteToUDPAddrPort(p, dest)
+	} else {
+		_, _ = conn.WriteTo(p, net.UDPAddrFromAddrPort(dest))
+	}
+	r.maybeLogStats()
 }
 
 func (r *rdptRelay) sweep(now time.Time) {
@@ -235,7 +258,10 @@ func (r *rdptRelay) sweep(now time.Time) {
 			if e == nil {
 				continue
 			}
-			if now.Sub(e.seen) > relayEndIdle {
+			e.mu.Lock()
+			seen := e.seen
+			e.mu.Unlock()
+			if now.Sub(seen) > relayEndIdle {
 				if r.byAddr[e.addr] == pair {
 					delete(r.byAddr, e.addr)
 				}
@@ -246,14 +272,33 @@ func (r *rdptRelay) sweep(now time.Time) {
 		}
 		if !alive {
 			delete(r.pairs, token)
+			r.pairCount.Add(-1)
 		}
 	}
 }
 
-func (r *rdptRelay) stats() (pairs int, forwarded, dropped uint64) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.pairs), r.forwarded, r.dropped
+func (r *rdptRelay) stats() (pairs int, forwarded, dropped, bucketDropped uint64) {
+	pairs = int(r.pairCount.Load())
+	return pairs, r.forwarded.Load(), r.dropped.Load(), r.bucketDropped.Load()
+}
+
+func (r *rdptRelay) maybeLogStats() {
+	forwarded, dropped := r.forwarded.Load(), r.dropped.Load()
+	if forwarded == r.lastLoggedForwarded.Load() && dropped == r.lastLoggedDropped.Load() {
+		return
+	}
+	now := time.Now().UnixNano()
+	lastLog := r.lastLog.Load()
+	if lastLog != 0 && now-lastLog < int64(30*time.Second) {
+		return
+	}
+	if !r.lastLog.CompareAndSwap(lastLog, now) {
+		return
+	}
+	pairs := r.pairCount.Load()
+	log.Printf("RDPT_RELAY pairs=%d forwarded=%d dropped=%d bucket_dropped=%d", pairs, forwarded, dropped, r.bucketDropped.Load())
+	r.lastLoggedForwarded.Store(forwarded)
+	r.lastLoggedDropped.Store(dropped)
 }
 
 // relayDemux hands RDPT datagrams to the relay and everything else to the TURN server.

@@ -1,10 +1,15 @@
 """Package Cargo dependency attributions from already-cached metadata and license files."""
-import argparse,json,os,subprocess
+import argparse,json,os,shutil,subprocess
 from pathlib import Path
 root=Path(__file__).resolve().parents[1]
 args=argparse.ArgumentParser();args.add_argument('--output',required=True);opts=args.parse_args()
-env=dict(os.environ,CARGO_HOME=str(root/'.cache/cargo'))
-cargo=root/'.cache/rust-overnight/toolchain/bin/cargo.exe'
+env=dict(os.environ)
+env.setdefault('CARGO_HOME',str(root/'.cache/cargo'))
+cargo=shutil.which('cargo',path=env.get('PATH'))
+if cargo is None:
+ candidate=root/'.cache/rust-overnight/toolchain/bin/cargo.exe'
+ if candidate.is_file():cargo=str(candidate)
+if cargo is None:raise SystemExit('Cargo was not found on PATH or in the repository Rust toolchain cache')
 result=subprocess.run([str(cargo),'metadata','--locked','--offline','--format-version','1','--filter-platform','x86_64-pc-windows-msvc'],cwd=root/'apps/windows-rust',env=env,check=True,capture_output=True,text=True)
 metadata=json.loads(result.stdout);sections=[(root/'apps/windows-rust/NOTICE').read_text(encoding='utf-8'),(root/'apps/windows-rust/licenses/LicenseRef-Slint-Royalty-free-2.0.md').read_text(encoding='utf-8')]
 inventory=[]

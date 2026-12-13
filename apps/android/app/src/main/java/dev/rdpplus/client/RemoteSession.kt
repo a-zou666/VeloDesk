@@ -34,6 +34,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
     private var clipboardEnabled=true
     private var clipboardOpened=false
     private var pairing: Pairing? = null
+    @Volatile private var lastDiagUploadMs = 0L
     // Backup connection relayed over TCP at both ends: a copy of all input, plus
     // in-session signaling for moving media between the UDP and TCP paths.
     private var signal: DataChannel? = null
@@ -454,6 +455,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
             " input_path=${input.keys.joinToString(",") { it.code }.ifEmpty { "none" }}")
     }
     init {
+        diagnostics.attachLogDir(context.getExternalFilesDir("logs") ?: java.io.File(context.filesDir, "logs"))
         // FlexFEC repairs scattered loss without waiting a round trip for retransmission.
         PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
             .setInjectableLogger({ message, severity, tag ->
@@ -478,7 +480,26 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         main.post(videoStallTick)
     }
     private fun report(text: String) { main.post { if (!closed.get()) status(text) } }
-    private fun failure(text: String) { main.post { if (!closed.get()) { markReconnecting(false); disconnected(text) } } }
+    private fun uploadDiagLogAsync() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        synchronized(this) {
+            if (lastDiagUploadMs != 0L && now - lastDiagUploadMs < 60_000L) return
+            val currentPairing = pairing ?: return
+            val lines = diagnostics.recentLines(120)
+            if (lines.isEmpty()) return
+            lastDiagUploadMs = now
+            val payload = org.json.JSONObject().put("source", "android").put("device", diagnostics.deviceLabel())
+                .put("lines", org.json.JSONArray(lines)).toString()
+            Thread({ try { currentPairing.request("POST", "/v1/diag-log", payload, budgetMs = 3000L) } catch (_: Exception) {} }, "diagnostics-upload").apply { isDaemon = true }.start()
+        }
+    }
+    private fun failure(text: String) {
+        main.post { if (!closed.get()) {
+            diagnostics.event("SESSION_FAILURE $text")
+            markReconnecting(false); disconnected(text)
+            uploadDiagLogAsync()
+        } }
+    }
     private fun observer(done: (SessionDescription?) -> Unit) = object : SdpObserver {
         override fun onCreateSuccess(sdp: SessionDescription) { main.post { if(!closed.get())done(sdp) } }
         override fun onSetSuccess() { main.post { if(!closed.get())done(null) } }
@@ -1139,6 +1160,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
             return
         }
         rdpt=null
+        uploadDiagLogAsync()
         if(closed.get()||rdptGaveUp)return
         if(rdptActiveSince!=0L&&now-rdptActiveSince>=RdptPolicy.STABLE_MS)rdptFailures=0
         rdptActiveSince=0L
@@ -1260,6 +1282,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         cameraUplink?.stop(); cameraUplink = null; cameraEnabled = false
         AvForegroundService.sync(appContext, false, false)
         rdpt?.stop("close",false);rdpt=null
+        uploadDiagLogAsync()
         rdptChannel?.unregisterObserver();rdptChannel?.close();rdptChannel?.dispose();rdptChannel=null
         pointer?.unregisterObserver();pointer?.close();pointer?.dispose();pointer=null
         signal?.unregisterObserver();signal?.close();signal?.dispose();signal=null

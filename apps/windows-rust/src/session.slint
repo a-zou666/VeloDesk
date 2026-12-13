@@ -29,7 +29,7 @@ component HudAction inherits Rectangle {
 }
 
 export component SessionWindow inherits Window {
- title: "RDPPlus · " + root.device-name;
+ title: "VeloDesk · " + root.device-name;
  background: #0c1211;
  default-font-family: "Microsoft YaHei UI";
  default-font-size: 13px;
@@ -40,6 +40,7 @@ export component SessionWindow inherits Window {
  in property <string> path: "未取得";
  in property <string> duration: "00:00";
  in property <string> network: "正在测量";
+ in property <int> network-health: 0;
  in property <bool> connected;
  in property <bool> failed;
  in property <string> retry-text;
@@ -91,10 +92,16 @@ export component SessionWindow inherits Window {
     HudAction { text: "状态"; primary: root.status-open; clicked => { root.command("status"); } }
     Rectangle { horizontal-stretch: 1; }
     if root.connected : Rectangle {
-     height: 26px; border-radius: 13px; background: #18332f; border-width: 1px; border-color: #2c5e56;
+     height: 26px; border-radius: 13px;
+     background: root.network-health == 2 ? #3a1e1b : root.network-health == 1 ? #332a18 : #18332f;
+     border-width: 1px;
+     border-color: root.network-health == 2 ? #7a362e : root.network-health == 1 ? #6e5628 : #2c5e56;
      HorizontalLayout {
       padding-left: 10px; padding-right: 10px; spacing: 6px;
-      Text { text: root.path + " · " + root.network; color: #7ce0ce; font-size: 11px; font-weight: 600; vertical-alignment: center; max-width: 240px; overflow: elide; }
+      VerticalLayout { alignment: center;
+       Rectangle { width: 6px; height: 6px; border-radius: 3px; background: root.network-health == 2 ? #ef4444 : root.network-health == 1 ? #f59e0b : #2dd4bf; }
+      }
+      Text { text: root.path + " · " + root.network; color: root.network-health == 2 ? #f6b8ae : root.network-health == 1 ? #f2c97d : #7ce0ce; font-size: 11px; font-weight: 600; vertical-alignment: center; max-width: 240px; overflow: elide; }
      }
     }
     HudAction { text: "复制诊断"; clicked => { root.command("diagnostics"); } }

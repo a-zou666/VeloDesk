@@ -3,12 +3,15 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 )
 
 // The browser client keeps no logs of its own, so a stutter or failed connection
@@ -22,10 +25,222 @@ const (
 	viewerLogLineMax  = 400
 )
 
+var diagLogMu sync.Mutex
+
 var (
 	ipv4Pattern = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b`)
-	ipv6Pattern = regexp.MustCompile(`(?i)\b(?:[0-9a-f]{0,4}:){3,}[0-9a-f]{0,4}\b`)
+	ipv6Pattern = regexp.MustCompile(`(?i)(?:[0-9a-f]{0,4}:){2,}[0-9a-f]{0,4}`)
 )
+
+const (
+	diagLogFileMax  = 4 << 20
+	diagLogTotalMax = 16 << 20
+	diagLogDays     = 7
+)
+
+func safeDiagLabel(value string, max int) string {
+	var b strings.Builder
+	for _, r := range value {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		}
+	}
+	clean := scrubViewerLine(b.String())
+	runes := []rune(clean)
+	if len(runes) > max {
+		runes = runes[:max]
+	}
+	return string(runes)
+}
+
+func pruneDiagLogs(directory, keep string, now time.Time) error {
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return err
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasPrefix(entry.Name(), "diag-") && strings.HasSuffix(entry.Name(), ".log") {
+			names = append(names, entry.Name())
+		}
+	}
+	sort.Strings(names)
+	var total int64
+	sizes := map[string]int64{}
+	cutoff := now.AddDate(0, 0, -diagLogDays).Format("20060102")
+	for _, name := range names {
+		info, e := os.Stat(filepath.Join(directory, name))
+		if e != nil {
+			return e
+		}
+		sizes[name] = info.Size()
+		total += info.Size()
+	}
+	remove := func(name string) error {
+		if err := os.Remove(filepath.Join(directory, name)); err != nil {
+			return err
+		}
+		total -= sizes[name]
+		delete(sizes, name)
+		for i, candidate := range names {
+			if candidate == name {
+				names = append(names[:i], names[i+1:]...)
+				break
+			}
+		}
+		return nil
+	}
+	for _, name := range append([]string(nil), names...) {
+		date := strings.TrimSuffix(strings.TrimPrefix(name, "diag-"), ".log")
+		if name != keep && date < cutoff {
+			if err := remove(name); err != nil {
+				return err
+			}
+		}
+	}
+	for len(names) > diagLogDays || total > diagLogTotalMax {
+		oldest := ""
+		for _, name := range names {
+			if name != keep {
+				oldest = name
+				break
+			}
+		}
+		if oldest == "" {
+			break
+		}
+		if err := remove(oldest); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func appendDiagLog(dir, source, device string, lines []string, now time.Time) error {
+	diagLogMu.Lock()
+	defer diagLogMu.Unlock()
+	if dir == "" {
+		return errors.New("日志目录不可用")
+	}
+	directory := filepath.Join(dir, "diag-logs")
+	if err := os.MkdirAll(directory, 0755); err != nil {
+		return err
+	}
+	if err := os.Chmod(directory, 0755); err != nil {
+		return err
+	}
+	file := "diag-" + now.Format("20060102") + ".log"
+	path := filepath.Join(directory, file)
+	if err := pruneDiagLogs(directory, file, now); err != nil {
+		return err
+	}
+	if info, err := os.Stat(path); err == nil && info.Size() >= diagLogFileMax {
+		return nil
+	} else if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	source, device = safeDiagLabel(source, 32), safeDiagLabel(device, 48)
+	var b strings.Builder
+	for _, line := range lines {
+		clean := scrubViewerLine(line)
+		if clean == "" {
+			continue
+		}
+		row := fmt.Sprintf("%s [%s/%s] %s\n", now.Format("15:04:05.000"), source, device, clean)
+		if b.Len()+len(row) > diagLogFileMax {
+			continue
+		}
+		b.WriteString(row)
+	}
+	if b.Len() == 0 {
+		return nil
+	}
+	info, err := os.Stat(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if info != nil && info.Size()+int64(b.Len()) > diagLogFileMax {
+		return nil
+	}
+	var total int64
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasPrefix(entry.Name(), "diag-") && strings.HasSuffix(entry.Name(), ".log") {
+			st, e := os.Stat(filepath.Join(directory, entry.Name()))
+			if e != nil {
+				return e
+			}
+			total += st.Size()
+		}
+	}
+	if total+int64(b.Len()) > diagLogTotalMax {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(b.String())
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Chmod(path, 0644)
+}
+
+func readDiagLogTail(dir string, maxLines int, now time.Time) (string, error) {
+	if maxLines < 1 {
+		maxLines = 1
+	}
+	if maxLines > 1000 {
+		maxLines = 1000
+	}
+	directory := filepath.Join(dir, "diag-logs")
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	cutoff := now.AddDate(0, 0, -diagLogDays).Format("20060102")
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasPrefix(entry.Name(), "diag-") && strings.HasSuffix(entry.Name(), ".log") {
+			date := strings.TrimSuffix(strings.TrimPrefix(entry.Name(), "diag-"), ".log")
+			if date >= cutoff {
+				names = append(names, entry.Name())
+			}
+		}
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(names)))
+	var tail []string
+	for _, name := range names {
+		data, e := os.ReadFile(filepath.Join(directory, name))
+		if e != nil {
+			return "", e
+		}
+		rows := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+		for i := len(rows) - 1; i >= 0 && len(tail) < maxLines; i-- {
+			tail = append(tail, rows[i])
+		}
+		if len(tail) >= maxLines {
+			break
+		}
+	}
+	for i, j := 0, len(tail)-1; i < j; i, j = i+1, j-1 {
+		tail[i], tail[j] = tail[j], tail[i]
+	}
+	if len(tail) == 0 {
+		return "", nil
+	}
+	return strings.Join(tail, "\n") + "\n", nil
+}
 
 func scrubViewerLine(line string) string {
 	var b strings.Builder

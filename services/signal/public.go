@@ -10,6 +10,8 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -101,6 +103,7 @@ type publicRoom struct {
 type publicHub struct {
 	mu              sync.Mutex
 	config          publicConfig
+	stateDir        string
 	rooms           map[string]*publicRoom
 	registry        *registry
 	turnMu          sync.Mutex
@@ -141,6 +144,86 @@ func (h *publicHub) handler() http.Handler {
 		}
 		if r.URL.Path == "/healthz" && r.Method == "GET" {
 			fmt.Fprint(w, "rdpplus-public-v1")
+			return
+		}
+		if r.URL.Path == "/v1/diag-log" {
+			token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if r.Method == http.MethodPost {
+				authorizedRequest := authorized(r, h.config.EnrollmentToken) || h.registry != nil && h.registry.validLogin(token) || h.validDiagRoomToken(token) || h.validDiagRoomToken(r.URL.Query().Get("token"))
+				if !authorizedRequest {
+					http.Error(w, "Unauthorized", http.StatusUnauthorized)
+					return
+				}
+				if h.stateDir == "" {
+					http.Error(w, "Diagnostic log storage unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+				if err != nil {
+					var maxBytesErr *http.MaxBytesError
+					if errors.As(err, &maxBytesErr) {
+						http.Error(w, "Diagnostic log too large", http.StatusRequestEntityTooLarge)
+					} else {
+						http.Error(w, "Invalid diagnostic log", http.StatusBadRequest)
+					}
+					return
+				}
+				var input struct {
+					Source string   `json:"source"`
+					Device string   `json:"device"`
+					Lines  []string `json:"lines"`
+				}
+				if err := json.Unmarshal(data, &input); err != nil {
+					http.Error(w, "Invalid diagnostic log", http.StatusBadRequest)
+					return
+				}
+				if len(input.Lines) > viewerLogLines {
+					input.Lines = input.Lines[len(input.Lines)-viewerLogLines:]
+				}
+				if err := appendDiagLog(h.stateDir, input.Source, input.Device, input.Lines, time.Now()); err != nil {
+					http.Error(w, "Diagnostic log write failed", http.StatusInternalServerError)
+					return
+				}
+				for _, line := range input.Lines {
+					clean := scrubViewerLine(line)
+					if strings.Contains(clean, "RDPT_STOP") || strings.Contains(clean, "RDPT_SUSPECT") || strings.Contains(clean, "RDPT_PATH_CHANGE") || strings.Contains(clean, "ANOMALY_") {
+						log.Printf("DIAG_EVENT source=%s line=%s", safeDiagLabel(input.Source, 32), clean)
+					}
+				}
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			if r.Method == http.MethodGet {
+				if !authorized(r, h.config.EnrollmentToken) && !(h.registry != nil && h.registry.validLogin(token)) {
+					http.Error(w, "Unauthorized", http.StatusUnauthorized)
+					return
+				}
+				if h.stateDir == "" {
+					http.Error(w, "Diagnostic log storage unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				count := 200
+				if raw := r.URL.Query().Get("lines"); raw != "" {
+					if parsed, err := strconv.Atoi(raw); err == nil {
+						count = parsed
+					}
+				}
+				if count < 1 {
+					count = 1
+				}
+				if count > 1000 {
+					count = 1000
+				}
+				body, err := readDiagLogTail(h.stateDir, count, time.Now())
+				if err != nil {
+					http.Error(w, "Diagnostic log read failed", http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				_, _ = io.WriteString(w, body)
+				return
+			}
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 		if r.URL.Path == "/v1/register" && r.Method == "POST" {
@@ -228,6 +311,25 @@ func (h *publicHub) handler() http.Handler {
 		}
 	})
 }
+
+func (h *publicHub) validDiagRoomToken(token string) bool {
+	if token == "" {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := time.Now()
+	for id, room := range h.rooms {
+		if now.After(room.expires) {
+			delete(h.rooms, id)
+			continue
+		}
+		if equalSecret(token, room.hostToken) || room.broker != nil && equalSecret(token, room.broker.token) {
+			return true
+		}
+	}
+	return false
+}
 func (h *publicHub) turnPassword(username string) string {
 	mac := hmac.New(sha1.New, []byte(h.config.TurnSecret))
 	mac.Write([]byte(username))
@@ -301,7 +403,7 @@ func runPublic(file, stateDirectory string) error {
 	if err != nil {
 		return err
 	}
-	h := &publicHub{config: c, rooms: make(map[string]*publicRoom)}
+	h := &publicHub{config: c, stateDir: stateDirectory, rooms: make(map[string]*publicRoom)}
 	storePath := registryPath(file)
 	if stateDirectory != "" {
 		if err = os.MkdirAll(stateDirectory, 0700); err != nil {
@@ -322,6 +424,14 @@ func runPublic(file, stateDirectory string) error {
 	if err != nil {
 		return err
 	}
+	if conn, ok := udp.(*net.UDPConn); ok {
+		if err := conn.SetReadBuffer(16 << 20); err != nil {
+			log.Printf("warning: set TURN UDP read buffer: %v", err)
+		}
+		if err := conn.SetWriteBuffer(16 << 20); err != nil {
+			log.Printf("warning: set TURN UDP write buffer: %v", err)
+		}
+	}
 	defer udp.Close()
 	tcp, err := net.Listen("tcp4", fmt.Sprintf(":%d", c.TurnPort))
 	if err != nil {
@@ -337,6 +447,14 @@ func runPublic(file, stateDirectory string) error {
 		udp6, e := net.ListenPacket("udp6", fmt.Sprintf("[::]:%d", c.TurnPort))
 		if e != nil {
 			return e
+		}
+		if conn, ok := udp6.(*net.UDPConn); ok {
+			if err := conn.SetReadBuffer(16 << 20); err != nil {
+				log.Printf("warning: set TURN UDP6 read buffer: %v", err)
+			}
+			if err := conn.SetWriteBuffer(16 << 20); err != nil {
+				log.Printf("warning: set TURN UDP6 write buffer: %v", err)
+			}
 		}
 		defer udp6.Close()
 		go serveRelayOnly(udp6, rdpt)

@@ -55,7 +55,7 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
       auto cands = link_.local_candidates(loopback_only_);
       const size_t local = cands.size();
       size_t stun = 0;
-      if (!loopback_only_)
+      if (!loopback_only_ && !use_relay())
         for (const auto& c : link_.stun(stun_, 600))
           if (std::find(cands.begin(), cands.end(), c) == cands.end() && cands.size() < rdpplus::rdpt::max_candidates) { cands.push_back(c); ++stun; }
       local_cands_ = local; stun_cands_ = stun;
@@ -276,7 +276,7 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
         // Repairs are only asked for while something is missing; otherwise a light heartbeat.
         next = now_us + (fb.nacks.empty() && !fb.key_request && !fb.ref_invalid ? 30000 : 10000);
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(3));
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
   }
   void decode_loop() {

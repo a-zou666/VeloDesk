@@ -307,7 +307,7 @@ component QuickConnectCard inherits Card {
 }
 
 export component Workbench inherits Window {
-    title: "RDPPlus";
+    title: "VeloDesk";
     default-font-family: "Microsoft YaHei UI";
     default-font-size: 13px;
     background: #f6f1e7;
@@ -409,7 +409,7 @@ export component Workbench inherits Window {
                     VerticalLayout { alignment: center; CinnabarSeal { size: root.compact ? 28px : 34px; } }
                     VerticalLayout {
                         alignment: center; spacing: 1px;
-                        Text { text: "RDPPlus"; font-size: root.compact ? 14px : 16.5px; font-weight: 700; color: #1e2623; }
+                        Text { text: "VeloDesk"; font-size: root.compact ? 14px : 16.5px; font-weight: 700; color: #1e2623; }
                         if !root.compact : Text { text: "青绿远控"; font-size: 11px; color: #7a857e; }
                     }
                 }
@@ -478,13 +478,13 @@ export component Workbench inherits Window {
                     VerticalLayout {
                         alignment: center; spacing: 2px; horizontal-stretch: 1;
                         Text {
-                            text: root.page == 1 ? "本机共享 · 跨屏互助" : root.page == 3 ? "偏好设置 · 传输调度" : "远控工作台 · 千里江山，咫尺即达";
+                            text: root.page == 1 ? "本机共享 · 跨屏互助" : root.page == 3 ? "偏好设置 · 画质与网络" : "远控工作台 · 千里江山，咫尺即达";
                             font-size: 15.5px; font-weight: 700; color: #1e2623;
                         }
                         Text {
                             text: root.page == 1 ? "开启远程协助后，平板或电脑输入设备码与验证码即可加密接入"
-                                : root.page == 3 ? "弱网优先降帧保清晰，直连中断 1.5s 切中继并带退避冷却"
-                                : "直连与中继自研 RDPT 抗丢包 · 清晰画质优先";
+                                : root.page == 3 ? "按需设置默认画质与网络类型"
+                                : "远程连接 · 清晰画质优先";
                             font-size: 11.5px; color: #5f6c65; overflow: elide;
                         }
                     }
@@ -497,7 +497,7 @@ export component Workbench inherits Window {
                             HorizontalLayout {
                                 padding-left: 10px; padding-right: 10px; spacing: 6px;
                                 VerticalLayout { alignment: center; Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: #1f8a65; } }
-                                badge-txt := Text { text: root.online-count > 0 ? root.online-count + " 台在线" : "RDPT 就绪"; color: #1d6b62; font-size: 11.5px; font-weight: 600; vertical-alignment: center; }
+                                badge-txt := Text { text: root.online-count > 0 ? root.online-count + " 台在线" : "远程连接"; color: #1d6b62; font-size: 11.5px; font-weight: 600; vertical-alignment: center; }
                             }
                         }
                     }
@@ -668,7 +668,7 @@ export component Workbench inherits Window {
                         FullText { text: "版本：" + root.version; color: #47544f; vertical-stretch: 0; }
                         HorizontalLayout { alignment: start; vertical-stretch: 0; Action { text: root.diagnostics-busy ? "收集中…" : "复制诊断信息"; enabled: root.ready && !root.diagnostics-busy; reason: "本地服务不可用或正在收集"; clicked => { root.command("diagnostics", ""); } } }
                         if root.has-logs : HorizontalLayout { alignment: start; vertical-stretch: 0; Action { text: "打开日志目录"; clicked => { root.command("open-log", ""); } } }
-                        HorizontalLayout { alignment: start; vertical-stretch: 0; Action { text: "关于 RDPPlus"; clicked => { root.modal = "about"; } } }
+                        HorizontalLayout { alignment: start; vertical-stretch: 0; Action { text: "关于 VeloDesk"; clicked => { root.modal = "about"; } } }
                         Rectangle { vertical-stretch: 1; }
                     }
                 }
@@ -688,7 +688,7 @@ export component Workbench inherits Window {
                         spacing: 8px; alignment: start;
                         Action { text: root.diagnostics-busy ? "收集中…" : "复制诊断信息"; enabled: root.ready && !root.diagnostics-busy; clicked => { root.command("diagnostics", ""); } }
                         if root.has-logs : Action { text: "打开日志目录"; clicked => { root.command("open-log", ""); } }
-                        Action { text: "关于 RDPPlus"; clicked => { root.modal = "about"; } }
+                        Action { text: "关于 VeloDesk"; clicked => { root.modal = "about"; } }
                     }
                 }
                 }
@@ -706,12 +706,12 @@ export component Workbench inherits Window {
             VerticalLayout {
                 padding: 18px; spacing: 10px;
                 HorizontalLayout {
-                    Text { text: root.modal == "about" ? "关于 RDPPlus" : root.modal == "account" ? "账号" : root.modal == "qr" ? "扫描二维码连接" : root.modal == "confirm" ? "确认操作" : root.modal == "saved" ? "管理常用设备" : root.modal == "device" ? "设备详情" : "信任的设备"; color: #1e2623; font-size: 17px; font-weight: 700; horizontal-stretch: 1; }
+                    Text { text: root.modal == "about" ? "关于 VeloDesk" : root.modal == "account" ? "账号" : root.modal == "qr" ? "扫描二维码连接" : root.modal == "confirm" ? "确认操作" : root.modal == "saved" ? "管理常用设备" : root.modal == "device" ? "设备详情" : "信任的设备"; color: #1e2623; font-size: 17px; font-weight: 700; horizontal-stretch: 1; }
                     Action { text: "关闭"; clicked => { root.modal = ""; root.password = ""; } }
                 }
                 if root.modal == "about" : VerticalLayout {
                     spacing: 6px;
-                    Text { text: "RDPPlus · " + root.version + " 原生客户端"; color: #1e2623; }
+                    Text { text: "VeloDesk · " + root.version + " 原生客户端"; color: #1e2623; }
                     Text { text: "本地接口凭据只用于本机会话，不写入诊断与截图。"; wrap: word-wrap; color: #7a857e; }
                     AboutSlint { }
                 }
@@ -771,13 +771,13 @@ export component AppTray inherits SystemTrayIcon {
     in property <string> status;
     in property <bool> sharing;
     in property <bool> busy;
-    icon: tray-image; tooltip: "RDPPlus · " + status; visible: true;
+    icon: tray-image; tooltip: "VeloDesk · " + status; visible: true;
     callback show-main(); callback stop-sharing(); callback quit-app();
     clicked => { root.show-main(); }
     Menu {
         MenuItem { title: root.status; enabled: false; }
         MenuItem { title: "打开工作台"; activated => { root.show-main(); } }
         MenuItem { title: "停止远程协助"; enabled: root.sharing && !root.busy; activated => { root.stop-sharing(); } }
-        MenuItem { title: "退出 RDPPlus"; activated => { root.quit-app(); } }
+        MenuItem { title: "退出 VeloDesk"; activated => { root.quit-app(); } }
     }
 }

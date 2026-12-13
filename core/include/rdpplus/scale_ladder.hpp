@@ -11,11 +11,11 @@ namespace rdpplus {
 class ScaleLadder {
  public:
   static constexpr int levels=3;
-  static constexpr int percent[levels]={100,80,65};
+  static constexpr int percent[levels]={100,88,78};
   static constexpr double bits_per_pixel=0.04;
-  static constexpr int64_t down_after_ms=3000,up_after_ms=2000;
+  static constexpr int64_t down_after_ms=5000,up_after_ms=1500;
   ScaleLadder(int base_width,int base_height,int fps,int ceiling_bps):w_(base_width),h_(base_height),ceiling_(ceiling_bps) {
-    down_fps_=std::min(15.0,double(fps));
+    down_fps_=std::min(12.0,double(fps));
     // Never ask for more than the session is configured for, nor than the ceiling could carry.
     up_fps_=std::min<double>(30.0,fps);
   }

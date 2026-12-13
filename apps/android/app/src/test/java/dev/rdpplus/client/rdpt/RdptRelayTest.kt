@@ -149,12 +149,16 @@ class RdptRelayTest {
                 assertTrue(waitFor(3000) { link2.peer != null && !link2.relayed })
                 assertEquals("loopback", link2.pathKind())
                 assertEquals(0, link2.pathChanges)
-                // Direct goes quiet for 2.0 s (> 1.5 s): stays locked on direct, never jumps to relay.
+                // Direct goes quiet; after 2.5 s with a paired relay, switches once and locks there.
                 host.directOff = true
-                Thread.sleep(2000)
-                assertFalse(link2.relayed)
-                assertEquals(0, link2.pathChanges)
-                synchronized(changes) { assertTrue(changes.isEmpty()) }
+                assertTrue(waitFor(3500) { link2.relayed })
+                assertEquals("relay4", link2.pathKind())
+                assertEquals(1, link2.pathChanges)
+                host.directOff = false
+                Thread.sleep(800)
+                assertTrue(link2.relayed)
+                assertEquals(1, link2.pathChanges)
+                synchronized(changes) { assertEquals(listOf("relay4"), changes) }
             }
             link2.close()
             assertTrue(relay.forwarded > 0)

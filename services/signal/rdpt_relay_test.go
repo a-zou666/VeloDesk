@@ -197,7 +197,7 @@ func TestRelayPairsAndForwards(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("STUN datagram did not reach TURN")
 	}
-	if pairs, forwarded, _ := relay.stats(); pairs != 1 || forwarded != 4 {
+	if pairs, forwarded, _, _ := relay.stats(); pairs != 1 || forwarded != 4 {
 		t.Fatalf("stats pairs=%d forwarded=%d", pairs, forwarded)
 	}
 }
@@ -231,7 +231,7 @@ func TestRelayLimitsAndExpiry(t *testing.T) {
 	if r := bind(100, "busy", 2200); r[2] != relayBound {
 		t.Fatalf("expired pairs were not swept: %x", r)
 	}
-	if pairs, _, _ := relay.stats(); pairs != 1 {
+	if pairs, _, _, _ := relay.stats(); pairs != 1 {
 		t.Fatalf("pairs after sweep %d", pairs)
 	}
 	// Per-end token bucket: a flood beyond the burst is dropped.
@@ -249,10 +249,10 @@ func TestRelayLimitsAndExpiry(t *testing.T) {
 	relay.bind(server, sinkAddr, relayBindPacket(relayRoleClient, token, 1, clientUser, "pw-"+clientUser))
 	packet := make([]byte, 1200)
 	packet[0] = envelopeMagic
-	for i := 0; i < 2000; i++ {
+	for i := 0; i < 3000; i++ {
 		relay.forward(hostAddr, packet)
 	}
-	_, forwarded, dropped := relay.stats()
+	_, forwarded, dropped, _ := relay.stats()
 	if forwarded > relayBurstBytes/1200+2 || dropped == 0 {
 		t.Fatalf("bucket forwarded=%d dropped=%d", forwarded, dropped)
 	}

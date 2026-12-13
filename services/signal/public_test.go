@@ -6,10 +6,44 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestDiagLogEndpoint(t *testing.T) {
+	token := secret()
+	dir := t.TempDir()
+	hub := &publicHub{config: publicConfig{EnrollmentToken: token}, stateDir: dir, rooms: make(map[string]*publicRoom)}
+	request := func(method, path, bearer, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		rec := httptest.NewRecorder()
+		hub.handler().ServeHTTP(rec, req)
+		return rec
+	}
+	if out := request(http.MethodPost, "/v1/diag-log", "", `{"source":"desktop","device":"device-1","lines":["failed 203.0.113.7 via 2001:db8::1"]}`); out.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized POST: %d", out.Code)
+	}
+	if out := request(http.MethodPost, "/v1/diag-log", token, `{"source":"desktop","device":"device-1","lines":["failed 203.0.113.7 via 2001:db8::1"]}`); out.Code != http.StatusNoContent {
+		t.Fatalf("authorized POST: %d %s", out.Code, out.Body.String())
+	}
+	out := request(http.MethodGet, "/v1/diag-log?lines=10", token, "")
+	if out.Code != http.StatusOK {
+		t.Fatalf("GET: %d %s", out.Code, out.Body.String())
+	}
+	if strings.Contains(out.Body.String(), "203.0.113.7") || strings.Contains(out.Body.String(), "2001:db8::1") || !strings.Contains(out.Body.String(), "x.x.x.x") || !strings.Contains(out.Body.String(), "x:x") {
+		t.Fatalf("unexpected scrubbed log: %s", out.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "diag-logs", "diag-"+time.Now().Format("20060102")+".log")); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestSDPAuthentication(t *testing.T) {
 	context := strings.Repeat("A", 43)

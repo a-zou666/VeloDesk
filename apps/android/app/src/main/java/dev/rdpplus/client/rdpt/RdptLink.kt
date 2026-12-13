@@ -15,7 +15,7 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     /** Second-network STUN before [attachSecond]; blocking, on the caller's thread. */
     companion object {
         const val FAILOVER_MS = 1500L
-        const val DIRECT_PREFER_MS = 600L
+        const val DIRECT_PREFER_MS = 250L
         fun stunOn(s: DatagramSocket, servers: List<Pair<String, Int>>, timeoutMs: Long): List<RdptControl.Candidate> {
             val random = java.security.SecureRandom()
             val txns = ArrayList<ByteArray>()
@@ -56,6 +56,7 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     }
     private val socket = DatagramSocket(null as java.net.SocketAddress?).apply {
         bind(InetSocketAddress(0)); soTimeout = 4
+        try { trafficClass = 0x88 } catch (_: Exception) {}
         try { receiveBufferSize = 4 shl 20 } catch (_: Exception) {}
     }
     val port: Int get() = socket.localPort
@@ -171,8 +172,13 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
             return stunFound.toList()
         }
     }
-    fun setRemote(candidates: List<RdptControl.Candidate>, probeMs: Long = 5000) {
-        remote = candidates.mapNotNull { c -> try { InetSocketAddress(InetAddress.getByName(c.ip), c.port) } catch (_: Exception) { null } }
+    fun setRemote(candidates: List<RdptControl.Candidate>, probeMs: Long = 5000, allowIpv6Direct: Boolean = false) {
+        val resolved = candidates.mapNotNull { c -> try { InetSocketAddress(InetAddress.getByName(c.ip), c.port) } catch (_: Exception) { null } }
+        remote = if (!allowIpv6Direct && relays.isNotEmpty()) {
+            resolved.filter { it.address is java.net.Inet4Address && (it.address.isSiteLocalAddress || it.address.isLoopbackAddress) }
+        } else if (!allowIpv6Direct && resolved.any { it.address is java.net.Inet4Address }) {
+            resolved.filter { it.address !is java.net.Inet6Address }
+        } else resolved
         val now = nowMs()
         probeUntil = now + probeMs
         directPreferUntil = if (remote.isNotEmpty()) now + directPreferMs else 0L
@@ -193,6 +199,7 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     @Volatile var relayPeerBound = false; private set
     @Volatile var relayRefused = 0; private set
     @Volatile var pathChanges = 0; private set
+    @Volatile private var relayFallbackLocked = false
     private var peerHeardMs = 0L
     private var feedbackNow = false
     private var directPreferMs = DIRECT_PREFER_MS
@@ -215,7 +222,6 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     private fun sendBinds(now: Long) {
         val all = relays
         if (all.isEmpty() || relayRefused != 0 || now < nextBindMs) return
-        if (peer != null && !relayed) return  // direct path locked: no relay refresh needed
         if (!relayBound && bindUnanswered >= 25) return  // relay absent or UDP blocked: give up after ~5 s
         bindUnanswered++; binds++
         for (to in relayActive?.let { listOf(it) } ?: all) {
@@ -255,6 +261,20 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
             } catch (_: Exception) { if (!running) break }
             while (true) { val (d, from) = secondQueue.poll() ?: break; handle(d, d.size, from, viaSecond = true) }
             val now = nowMs()
+            val currentPeer = peer
+            if (currentPeer != null && currentPeer !in relays && !relayFallbackLocked && relayBound && relayPeerBound && now - peerHeardMs > 2500) {
+                val relay = relayActive ?: relays.firstOrNull()
+                if (relay != null) {
+                    peer = relay
+                    relayFallbackLocked = true
+                    pathChanges++
+                    peerHeardMs = now
+                    peerCounter = 0
+                    delay.reset(); queueMs = 0
+                    feedbackNow = true
+                    events.pathChanged(pathKind())
+                }
+            }
             val target = peer
             if (second != null && now >= nextSecondPing) {
                 val sp = secondPeer
@@ -333,7 +353,7 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
         } else if (current != from) {
             val onRelay = current in relays
             // Single-path lock: never switch between direct and relay mid-session; only follow same-kind NAT rebinding.
-            take = (fromRelay == onRelay) && (opened.counter > peerCounter)
+            take = opened.counter > peerCounter && (if (onRelay || relayFallbackLocked) fromRelay else !fromRelay)
         }
         if (take) {
             if (current != null) { pathChanges++; delay.reset(); queueMs = 0 }

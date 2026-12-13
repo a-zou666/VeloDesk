@@ -27,12 +27,12 @@ class QueueDelay {
   void reset() { base_.clear(); window_start_ = 0; window_min_ = 0; last_ = 0; started_ = false; }
  private:
   void close(int64_t now_ms) {
-    while (!base_.empty() && base_.front().first < now_ms - 15000) base_.pop_front();
+    while (!base_.empty() && base_.front().first < now_ms - 8000) base_.pop_front();
     while (!base_.empty() && base_.back().second >= window_min_) base_.pop_back();
     base_.push_back({window_start_, window_min_});
     last_ = window_min_ - base_.front().second;
   }
-  std::deque<std::pair<int64_t, int64_t>> base_;  // monotone minimum over 15 s
+  std::deque<std::pair<int64_t, int64_t>> base_;  // monotone minimum over 8 s
   int64_t window_start_ = 0, window_min_ = 0, last_ = 0;
   bool started_ = false;
 };
@@ -50,6 +50,7 @@ class RateController {
   // Reset path-specific delay/policer state when switching network paths (direct <-> relay/cell).
   void on_path_change() {
     queue_ = 0; min_rtt_ = 1e9;
+    good_rate_ = 0; congested_since_ = 0;
     policer_cap_ = 0; policer_cap_until_ = 0; policer_high_loss_since_ = 0; policer_cooldown_until_ = 0;
     policer_probe_misses_ = 0;
     probe_down_active_ = false; wait_loss_sum_ = 0; wait_loss_n_ = 0; probe_loss_sum_ = 0; probe_loss_n_ = 0;
@@ -64,14 +65,30 @@ class RateController {
     if (policer_cap_ > 0 && now_us >= policer_cap_until_) policer_cap_ = 0;
     const double effective_max = policer_cap_ > 0 ? std::min(max_, policer_cap_) : max_;
     const double high = std::clamp(0.5 * std::min(min_rtt_, 400.0) + 25.0, 35.0, 90.0);
-    const bool recent_cut = now_us - last_cut_ < 5000000;
+    const bool heavy_loss = loss_ > 0.3 && instant_loss > 0.3;
+    if (queue_ < 15 && instant_loss < 0.05) {
+      if (good_rate_ <= 0) good_rate_ = rate_;
+      else if (rate_ > good_rate_) good_rate_ += 0.25 * (rate_ - good_rate_);
+      congested_since_ = 0;
+    } else if (queue_ > high || heavy_loss) {
+      if (congested_since_ == 0) congested_since_ = now_us;
+      else if (now_us - congested_since_ >= 5000000) {
+        good_rate_ *= 0.92;
+        congested_since_ = now_us;
+      }
+    }
+    const bool recent_cut = now_us - last_cut_ < 8000000;
     if (queue_ > high && now_us - last_cut_ > int64_t(std::max(250.0, rtt_ * 1.5) * 1000)) {
       probe_down_active_ = false;
       policer_high_loss_since_ = 0;
       wait_loss_sum_ = 0; wait_loss_n_ = 0;
       // Drain what is queued: drop below the rate that built the queue.
-      rate_ = std::max(min_, rate_ * (queue_ > 2 * high ? 0.7 : 0.85));
-      last_cut_ = now_us; hold_until_ = now_us + 800000; state_ = "queue"; ++cuts_;
+      rate_ = std::max(min_, rate_ * (queue_ > 2 * high ? 0.72 : 0.82));
+      last_cut_ = now_us; hold_until_ = now_us + 500000; state_ = "queue"; ++cuts_;
+      return;
+    }
+    if (queue_ >= 0.55 * high && queue_ <= high) {
+      state_ = "hold";
       return;
     }
     if (probe_down_active_) {
@@ -106,13 +123,13 @@ class RateController {
       }
       return;
     }
-    const int64_t heavy_gap = (instant_loss > 0.5 && queue_ < 15) ? 300000 : 400000;
-    if (loss_ > 0.3 && instant_loss > 0.3 && now_us - last_cut_ > heavy_gap) {
+    const int64_t heavy_gap = (instant_loss > 0.5 && queue_ < 15) ? 350000 : 450000;
+    if (heavy_loss && now_us - last_cut_ > heavy_gap) {
       policer_high_loss_since_ = 0;
       wait_loss_sum_ = 0; wait_loss_n_ = 0;
-      const double cut = (instant_loss > 0.5 && queue_ < 15) ? 0.65
-                       : instant_loss > 0.5 ? 0.70
-                       : instant_loss > 0.4 ? 0.80 : 0.90;
+      const double cut = (instant_loss > 0.5 && queue_ < 15) ? 0.72
+                       : instant_loss > 0.5 ? 0.80
+                       : instant_loss > 0.4 ? 0.88 : 0.92;
       rate_ = std::max(min_, rate_ * cut);
       last_cut_ = now_us; hold_until_ = now_us + 800000; state_ = "heavy_loss"; ++cuts_;
       return;
@@ -131,8 +148,8 @@ class RateController {
         probe_down_pre_loss_ = wait_loss_n_ > 0 ? (wait_loss_sum_ / double(wait_loss_n_)) : instant_loss;
         wait_loss_sum_ = 0; wait_loss_n_ = 0;
         probe_loss_sum_ = 0; probe_loss_n_ = 0;
-        rate_ = std::max(min_, rate_ * 0.70);
-        probe_down_until_ = now_us + 1200000;
+        rate_ = std::max(min_, rate_ * 0.78);
+        probe_down_until_ = now_us + 900000;
         state_ = "policer_probe";
         return;
       }
@@ -143,10 +160,17 @@ class RateController {
       policer_probe_misses_ = 0;
       wait_loss_sum_ = 0; wait_loss_n_ = 0;
     }
-    if (queue_ < 12 && now_us >= hold_until_ && (instant_loss < 0.105 || now_us < policer_cooldown_until_)) {
-      rate_ = std::min(effective_max, rate_ * (recent_cut ? 1.01 : 1.04));
+    if (queue_ < 12 && now_us >= hold_until_ && instant_loss < 0.04 &&
+        (instant_loss < 0.105 || now_us < policer_cooldown_until_) &&
+        good_rate_ > 0 && rate_ < good_rate_ * 0.82) {
+      rate_ = std::min(effective_max, std::min(good_rate_ * 0.82, rate_ * 1.055));
+      state_ = "recover";
+      return;
+    }
+    if (queue_ < 0.55 * high && now_us >= hold_until_ && (instant_loss < 0.105 || now_us < policer_cooldown_until_)) {
+      rate_ = std::min(effective_max, rate_ * (recent_cut ? 1.008 : 1.018));
       state_ = rate_ >= effective_max ? (policer_cap_ > 0 ? "policer_cap" : "max") : "probe";
-    } else if (now_us >= hold_until_) {
+    } else if ((queue_ >= 0.55 * high && queue_ <= high) || now_us >= hold_until_) {
       state_ = "hold";
     }
   }
@@ -156,13 +180,14 @@ class RateController {
   const char* state() const { return state_; }
   uint32_t cuts() const { return cuts_; }
  private:
-  double rate_, min_, max_;
+  double rate_, min_, max_, good_rate_ = 0;
   double rtt_ = 60, min_rtt_ = 1e9, queue_ = 0, loss_ = 0;
   double policer_cap_ = 0, probe_down_pre_rate_ = 0, probe_down_pre_loss_ = 0;
   double wait_loss_sum_ = 0, probe_loss_sum_ = 0;
   int wait_loss_n_ = 0, probe_loss_n_ = 0, policer_probe_misses_ = 0;
   int64_t last_update_ = INT64_MIN / 2, last_cut_ = INT64_MIN / 2, hold_until_ = 0;
   int64_t policer_cap_until_ = 0, policer_high_loss_since_ = 0, policer_cooldown_until_ = 0, probe_down_until_ = 0;
+  int64_t congested_since_ = 0;
   bool probe_down_active_ = false;
   const char* state_ = "start";
   uint32_t cuts_ = 0;

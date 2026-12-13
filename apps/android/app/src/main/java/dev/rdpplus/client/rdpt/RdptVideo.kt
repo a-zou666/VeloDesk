@@ -7,7 +7,6 @@ import dev.rdpplus.client.ConnectionDiagnostics
 import org.webrtc.EglBase
 import org.webrtc.VideoFrame
 import java.net.Inet4Address
-import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 
@@ -34,12 +33,11 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
         /** Always on: the old "rdptMode" setting is gone and a stored value from an old install is ignored. */
         @Suppress("UNUSED_PARAMETER")
         fun enabled(context: Context) = true
-        /** Settings "Wi-Fi + 移动数据双通道": 0 on, 1 off (default off to avoid hot-switching jitter). */
-        fun dualEnabled(context: Context) = context.getSharedPreferences("connection", Context.MODE_PRIVATE).getInt("rdptDual", 1) == 0
-        /** Settings "连接线路": 0 auto (prefer direct, lock single path), 1 direct only, 2 relay only. */
+        /** Dual-network hot switching is disabled. */
+        fun dualEnabled(context: Context) = false
+        /** Settings "连接线路": 0 automatic; legacy direct-only and relay-only values both use relay-only. */
         fun pathMode(context: Context): PathMode = when (context.getSharedPreferences("connection", Context.MODE_PRIVATE).getInt("rdptPathMode", 0)) {
-            1 -> PathMode.DIRECT_ONLY
-            2 -> PathMode.RELAY_ONLY
+            1, 2 -> PathMode.RELAY_ONLY
             else -> PathMode.AUTO
         }
     }
@@ -64,6 +62,8 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
     private var startedAt = 0L
     private var activeAt = 0L
     private var lastStats: LongArray? = null
+    private var anomalyStats: LongArray? = null
+    private var lastAnomalyMs = 0L
     private val recoveryTimes = ArrayDeque<Long>()
     private val watchdog = object : Runnable {
         override fun run() {
@@ -74,6 +74,7 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
                 State.PROBING -> if (now - startedAt > 5000) stop("no_path", true)
                 State.STARTING -> if (now - startedAt > 9000) stop("no_video", true)
                 State.ACTIVE -> {
+                    link?.let { checkWeakNetwork(it, now) }
                     val idle = now - lastFrameMs
                     val stallMs = if (suspectAt != 0L) now - suspectAt else idle
                     if (idle > RdptPolicy.SUSPECT_MS) markSuspect("stall", idle)
@@ -100,7 +101,7 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
         main.postDelayed(watchdog, 250)
         Thread({
             val local = if (mode == PathMode.RELAY_ONLY) emptyList() else localCandidates(l.port)
-            val stun = if (mode == PathMode.RELAY_ONLY) emptyList() else l.stun(turnUrls.mapNotNull { RdptControl.stunServer(it) }.distinct(), 600)
+            val stun = if (mode == PathMode.RELAY_ONLY || useRelay) emptyList() else l.stun(turnUrls.mapNotNull { RdptControl.stunServer(it) }.distinct(), 600)
             val all = (local + stun).distinct().take(RdptControl.MAX_CANDIDATES)
             main.post {
                 if (stopped) return@post
@@ -124,7 +125,7 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
                 state = State.PROBING
                 diagnostics.event("RDPT_ANSWER candidates=${cands.size} relay=${if (RdptControl.answerRelay(text)) 1 else 0} rfi=${if (RdptControl.answerRfi(text)) 1 else 0}")
                 link?.setRfiEnabled(RdptControl.answerRfi(text))
-                link?.setRemote(if (mode == PathMode.RELAY_ONLY) emptyList() else cands)
+                link?.setRemote(if (mode == PathMode.RELAY_ONLY) emptyList() else cands, allowIpv6Direct = mode == PathMode.DIRECT_ONLY)
             }
             "rdpt-rfi" -> {
                 val on = text.trim().endsWith(" 1")
@@ -170,8 +171,26 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
     }
     /** Current path kind (lan4, ipv6, wan4, relay4...), for the session's line badge. */
     fun path(): String = link?.pathKind() ?: path
+    private fun checkWeakNetwork(l: RdptLink, now: Long) {
+        if (state != State.ACTIVE) return
+        val stats = longArrayOf(now, l.bytes, l.packets, l.lostPackets)
+        val previous = anomalyStats
+        if (previous != null && now - previous[0] < 250L) return
+        anomalyStats = stats
+        val elapsed = if (previous != null) (now - previous[0]) / 1000.0 else 0.0
+        val received = if (previous != null) (stats[2] - previous[2]).coerceAtLeast(0) else 0L
+        val lost = if (previous != null) (stats[3] - previous[3]).coerceAtLeast(0) else 0L
+        val recentLoss = if (received + lost > 0) lost.toDouble() / (received + lost) else 0.0
+        val recentMbps = if (previous != null && elapsed > 0) (stats[1] - previous[1]).coerceAtLeast(0) * 8.0 / elapsed / 1_000_000.0 else 0.0
+        if ((l.rttMs >= 180 || l.queueMs >= 100 || recentLoss >= 0.10 || recentMbps in 0.01..0.8) && now - lastAnomalyMs >= 5000L) {
+            diagnostics.glitch(String.format(java.util.Locale.US, "ANOMALY_WEAK_NET path=%s rtt_ms=%d queue_ms=%d loss_pct=%.1f mbps=%.2f",
+                l.pathKind(), l.rttMs.toInt(), l.queueMs, recentLoss * 100.0, recentMbps))
+            lastAnomalyMs = now
+        }
+    }
     fun sample(): String {
         val l = link ?: return "RDPT_SAMPLE none"
+        checkWeakNetwork(l, android.os.SystemClock.elapsedRealtime())
         val relayState = relayState()
         val secondState = if (l.secondAlive) "${l.secondKind()}/${l.secondRttMs.toInt()}ms/${l.secondPackets}" else "-"
         return "RDPT_SAMPLE path=${l.pathKind()} relay=$relayState second=$secondState changes=${l.pathChanges} rtt_ms=${l.rttMs.toInt()} packets=${l.packets} lost=${l.lostPackets} recovered=${l.recovered} dropped=${l.dropped} queue_ms=${l.queueMs} frames=$frames decoder=${decoder?.name ?: "-"}"
@@ -298,9 +317,9 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
         if (addresses.isEmpty()) try {
             for (nif in NetworkInterface.getNetworkInterfaces()) if (nif.isUp && !nif.isLoopback) addresses.addAll(nif.inetAddresses.toList())
         } catch (_: Exception) {}
-        val usable = addresses.filter { !it.isLoopbackAddress && !it.isLinkLocalAddress && !it.isAnyLocalAddress && !it.isMulticastAddress }
-        val v4 = usable.filterIsInstance<Inet4Address>().take(4)
-        val v6 = usable.filterIsInstance<Inet6Address>().take(4)
-        return (v4 + v6).mapNotNull { a -> a.hostAddress?.substringBefore('%')?.let { RdptControl.Candidate(it, port) } }
+        val v4 = addresses.filterIsInstance<Inet4Address>()
+            .filter { it.isSiteLocalAddress && !it.isLoopbackAddress && !it.isLinkLocalAddress && !it.isAnyLocalAddress && !it.isMulticastAddress }
+            .take(4)
+        return v4.mapNotNull { a -> a.hostAddress?.substringBefore('%')?.let { RdptControl.Candidate(it, port) } }
     }
 }

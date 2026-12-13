@@ -405,10 +405,8 @@ class DashboardActivity : Activity() {
             addView(heading("控制偏好"))
             addView(preferenceSpinner("Win 键替代", WinSubstitute.labels, "winSubstitute", WinSubstitute.explanation))
             addView(preferenceSpinner("触控滚动方式", TouchpadScroll.Mode.values().map { it.label }.toTypedArray(), "scrollMode"))
-            addView(preferenceSpinner("连接线路", arrayOf("自动（直连优先，锁定单线）", "仅直连（IPv6 / 局域网 / 公网）", "仅服务器中转"), "rdptPathMode",
-                "建连时选定一条线路后全程锁定，中途不再来回切换。", defaultIndex = 0))
-            addView(preferenceSpinner("Wi-Fi + 移动数据双通道", arrayOf("开启（多耗流量）", "关闭（推荐）"), "rdptDual",
-                "连着 Wi-Fi 时同时开启移动数据辅助（默认关闭，仅在 Wi-Fi 频繁断流时开启）。", defaultIndex = 1))
+            addView(preferenceSpinner("连接线路", arrayOf("自动（局域网直连 / 公网抗丢包中转，推荐）", "全程抗丢包中转（最稳）"), "rdptPathMode",
+                "同局域网自动直连，公网一律走抗丢包中转，全程锁死单线不乱切换。", defaultIndex = 0))
             addView(button("会话显示设置（全屏、旋转、画面铺满）") { SessionDisplaySettings.show(this@DashboardActivity) })
         }
         val about = card().apply {

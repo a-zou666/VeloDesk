@@ -2,7 +2,7 @@ package dev.rdpplus.client.rdpt
 
 /** Reorder-tolerant loss accounting; identical to rdpplus::rdpt::LossWindow. */
 internal class LossWindow {
-    companion object { const val REORDER = 16L; private const val SLOTS = 4096 }
+    companion object { const val REORDER = 8L; private const val SLOTS = 4096 }
     private val slots = LongArray(SLOTS) { -1 }
     private var hi = -1L
     private var final = -1L

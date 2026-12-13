@@ -91,7 +91,8 @@ if ($Windows) {
     Copy-Item -LiteralPath deps/webrtc/NOTICE -Destination output/windows/WebRTC-NOTICE.txt
     Get-Content -LiteralPath deps/nvcodec/nvEncodeAPI.h -TotalCount 26 | Set-Content -Encoding utf8 output/windows/NVENC-NOTICE.txt
     Invoke-Checked { python tools/collect_signal_licenses.py --output output/windows/Signal-NOTICE.txt }
-    . ./tools/overnight/rust-env.ps1
+    . ./tools/rust-env.ps1
+    $env:CARGO_TARGET_DIR = Join-Path $projectRoot '.cache/rust-target'
     Push-Location apps/windows-rust
     try {
       Invoke-Checked {cargo build --locked --offline --release --bin rdpplus}

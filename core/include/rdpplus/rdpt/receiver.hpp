@@ -9,10 +9,10 @@
 
 namespace rdpplus::rdpt {
 // Loss accounting that tolerates reordering: a sequence number is judged lost only once the
-// highest received number is 16 past it, so a late packet is never counted as a loss.
+// highest received number is 8 past it, so a late packet is never counted as a loss.
 class LossWindow {
  public:
-  static constexpr int64_t reorder = 16;
+  static constexpr int64_t reorder = 8;
   LossWindow() { slots_.fill(-1); }
   void add(uint32_t raw) {
     const int64_t seq = unwrap(raw);

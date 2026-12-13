@@ -10,7 +10,7 @@
 
 namespace rdpplus::rdpt {
 // Loss seen by the receiver, from FEEDBACK counts. A 300 ms window feeds a fast-attack /
-// slow-decay EWMA and a peak that halves every 2.5 s, so protection ramps quickly and stays
+// slow-decay EWMA and a peak that halves every 1 s, so protection ramps quickly and stays
 // steady between bursts of a crowded cell.
 class LossEstimator {
  public:
@@ -26,7 +26,7 @@ class LossEstimator {
       if (sample >= peak(now_us)) { peak_ = sample; peak_at_ = now_us; }
     }
   }
-  double peak(int64_t now_us) const { return peak_ > 0 ? peak_ * std::exp2(-double(now_us - peak_at_) / 2.5e6) : 0; }
+  double peak(int64_t now_us) const { return peak_ > 0 ? peak_ * std::exp2(-double(now_us - peak_at_) / 1.0e6) : 0; }
   double loss(int64_t now_us) const { return std::max(loss_, peak(now_us)); }
   // Instantaneous 300 ms window loss without slow peak hold, used by Probe-Down policer checks.
   double raw_loss(int64_t now_us) const {
@@ -51,7 +51,7 @@ struct SenderConfig {
   bool fec = true;            // proactive parity with every frame
   bool repair = true;         // answer NACKs with fresh parity
   double fixed_rate = -1;     // >= 0: constant parity share instead of the adaptive one (comparison runs)
-  double alpha = 1.6, base = 0.02;
+  double alpha = 1.45, base = 0.02;
   double deadline_ms = 100;   // a frame later than this is a visible stutter
   int64_t repair_horizon_us = 250000;  // the receiver gives a frame up this long after it started
 };
@@ -93,9 +93,9 @@ class Sender {
     // When a repair cannot make the deadline, the proactive parity has to cover the loss alone.
     const double df = rtt_ms_ <= dl * 0.4 ? 1.0 : rtt_ms_ >= dl * 0.9 ? 1.8 : 1.0 + 0.8 * (rtt_ms_ - dl * 0.4) / (dl * 0.5);
     const double b = est_.burst();
-    const double bf = b >= 1.8 ? 1.0 + 0.20 * std::min(b - 1.0, 2.0) : 1.0;
-    const double r = std::min(cfg_.alpha * l * df * bf + cfg_.base, 0.45);
-    return key ? std::min(r * 1.4, 0.58) : r;
+    const double bf = b >= 1.8 ? 1.0 + 0.25 * std::min(b - 1.0, 2.2) : 1.0;
+    const double r = std::min(cfg_.alpha * l * df * bf + cfg_.base, 0.42);
+    return key ? std::min(r * 1.4, 0.60) : r;
   }
 
   std::vector<std::vector<uint8_t>> on_frame(int64_t now_us, uint32_t frame_id, std::vector<uint8_t> data, bool key, bool recovery = false) {

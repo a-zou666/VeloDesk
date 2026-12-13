@@ -140,9 +140,9 @@ int main() {
     for(int64_t t=1000;t<=20000;t+=1000)f.observe(0,{},150,t);CHECK(f.plan(8000000).delta_rate==0);
     CHECK(f.plan(8000000).overhead<=FecPolicy::max_overhead);
   }
-  CHECK(path_cap(true).fps==60&&path_cap(true).bps==10000000);
+  CHECK(path_cap(true).fps==60&&path_cap(true).bps==16000000);
   CHECK(path_cap(false).fps==240&&path_cap(false).bps==0);
-  CHECK(capped_bitrate(24000000,path_cap(true).bps)==10000000);
+  CHECK(capped_bitrate(24000000,path_cap(true).bps)==16000000);
   CHECK(capped_bitrate(4000000,path_cap(true).bps)==4000000);
   CHECK(capped_bitrate(24000000,path_cap(false).bps)==24000000);
   CHECK(valid_clipboard(std::vector<uint8_t>{}));

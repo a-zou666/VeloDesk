@@ -94,6 +94,9 @@ class UdpLink {
     BOOL report = FALSE; DWORD bytes = 0; WSAIoctl(socket_, SIO_UDP_CONNRESET, &report, sizeof(report), nullptr, 0, &bytes, nullptr, nullptr);
     sockaddr_in6 any{}; any.sin6_family = AF_INET6; any.sin6_addr = in6addr_any;
     if (bind(socket_, reinterpret_cast<sockaddr*>(&any), sizeof(any)) != 0) { closesocket(socket_); socket_ = INVALID_SOCKET; return false; }
+    int tos = 0x88;
+    setsockopt(socket_, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&tos), sizeof(tos));
+    setsockopt(socket_, IPPROTO_IPV6, IPV6_TCLASS, reinterpret_cast<const char*>(&tos), sizeof(tos));
     sockaddr_in6 bound{}; int len = sizeof(bound);
     getsockname(socket_, reinterpret_cast<sockaddr*>(&bound), &len);
     port_ = ntohs(bound.sin6_port);
@@ -114,7 +117,7 @@ class UdpLink {
   uint16_t port() const { return port_; }
 
   // Addresses of the up interfaces with this socket's port; loopback only on request (tests).
-  std::vector<Candidate> local_candidates(bool loopback = false) const {
+  std::vector<Candidate> local_candidates(bool loopback = false, bool allow_ipv6_direct = false) const {
     std::vector<Candidate> out;
     if (loopback) { out.push_back({"127.0.0.1", port_}); return out; }
     ULONG size = 16384; std::vector<uint8_t> buffer(size);
@@ -147,7 +150,8 @@ class UdpLink {
       }
     }
     for (size_t i = 0; i < v4.size() && out.size() < 6; ++i) out.push_back(v4[i]);
-    for (size_t i = 0; i < v6.size() && out.size() < 9; ++i) out.push_back(v6[i]);
+    if (allow_ipv6_direct || v4.empty())
+      for (size_t i = 0; i < v6.size() && out.size() < 9; ++i) out.push_back(v6[i]);
     return out;
   }
 
@@ -187,10 +191,19 @@ class UdpLink {
   }
 
   // Starts connectivity checks to the other side's candidates for probe_ms.
-  void set_remote(const std::vector<Candidate>& candidates, int probe_ms = 8000) {
+  void set_remote(const std::vector<Candidate>& candidates, int probe_ms = 8000, bool allow_ipv6_direct = false) {
     std::lock_guard lock(peer_mutex_);
     remote_.clear();
-    for (const auto& c : candidates) if (auto a = to_sockaddr(c)) remote_.push_back(*a);
+    const bool relay_lan_only = !allow_ipv6_direct && !relays_.empty();
+    const bool has_v4 = std::any_of(candidates.begin(), candidates.end(), [](const Candidate& c) {
+      in_addr address{}; return inet_pton(AF_INET, c.ip.c_str(), &address) == 1;
+    });
+    const bool keep_ipv6 = allow_ipv6_direct || (!has_v4 && relays_.empty());
+    for (const auto& c : candidates) {
+      const auto kind = address_class(c.ip);
+      if (relay_lan_only && kind != "lan4" && kind != "loopback") continue;
+      if (auto a = to_sockaddr(c); a && (keep_ipv6 || v4_mapped(a->sin6_addr))) remote_.push_back(*a);
+    }
     const int64_t now = link_now_us();
     probe_until_us_ = now + int64_t(probe_ms) * 1000;
     direct_prefer_until_us_ = remote_.empty() ? 0 : (now + direct_prefer_us_);
@@ -318,11 +331,12 @@ class UdpLink {
         if (!locked_) { peer_ = from; locked_ = true; peer_counter_ = 0; }  // only the second network gets through
         else if (is_host && is_feedback) {
           const bool newer = !have_feedback_ || int32_t(c->seq - last_feedback_seq_) > 0 || (c->seq == last_feedback_seq_ && head->counter > alt_feedback_counter_);
-          if (newer) {
+          if (newer && (!relay_fallback_locked_ || from_relay)) {
             have_feedback_ = true; last_feedback_seq_ = c->seq; alt_feedback_counter_ = head->counter;
             if (!same_address(peer_, from)) { peer_ = from; ++path_changes_; }
           }
-        } else if ((!is_host || !have_feedback_) && !same_address(peer_, from) && now - peer_heard_us_ > failover_us) {
+        } else if ((!is_host || !have_feedback_) && !same_address(peer_, from) &&
+                   (!relay_fallback_locked_ || from_relay) && now - peer_heard_us_ > failover_us) {
           peer_ = from; ++path_changes_;  // main network silent
         }
         from_peer = same_address(peer_, from);
@@ -332,7 +346,8 @@ class UdpLink {
         const int64_t now = link_now_us();
         if (is_host && is_feedback) {
           const bool newer = !have_feedback_ || int32_t(c->seq - last_feedback_seq_) > 0 || (c->seq == last_feedback_seq_ && head->counter > peer_feedback_counter_);
-          if (newer) {
+          if (newer && (!relay_fallback_locked_ || from_relay) &&
+              (!locked_ || is_relay(peer_) == from_relay)) {
             have_feedback_ = true; last_feedback_seq_ = c->seq; peer_feedback_counter_ = head->counter;
             if (!locked_ || !same_address(peer_, from)) {
               if (locked_) ++path_changes_;
@@ -354,7 +369,7 @@ class UdpLink {
           } else if (!same_address(peer_, from)) {
             const bool on_relay = is_relay(peer_);
             // Single-path lock: never switch between direct and relay mid-session; only follow same-kind NAT rebinding.
-            take = (from_relay == on_relay) && (head->counter > peer_counter_);
+            take = (from_relay == on_relay) && (!relay_fallback_locked_ || from_relay) && (head->counter > peer_counter_);
           }
           if (take) {
             if (locked_) ++path_changes_;
@@ -396,14 +411,14 @@ class UdpLink {
     {
       std::lock_guard lock(peer_mutex_);
       if (relays_.empty() || relay_refused_ || now < next_bind_us_) return;
-      if (locked_ && !is_relay(peer_)) return;  // direct path locked: no relay refresh needed
       // A relay that never answers (not deployed, UDP blocked) is given up after ~6 s.
       if (!relay_bound_ && bind_unanswered_ >= 30) return;
       ++bind_unanswered_; ++binds_;
       std::vector<sockaddr_in6> to = relay_active_ ? std::vector<sockaddr_in6>{*relay_active_} : relays_;
       for (const auto& a : to) out.push_back({encode_relay_bind(relay_role_, relay_token_, ++bind_nonce_, relay_user_, relay_pass_), a});
       // Fast until both ends are in; then a refresh that keeps the NAT mapping and the relay slot alive.
-      next_bind_us_ = now + (relay_bound_ && (relay_peer_bound_ || binds_ > 50) ? 5000000 : 200000);
+      next_bind_us_ = now + (locked_ && !is_relay(peer_) ? 5000000
+                           : relay_bound_ && (relay_peer_bound_ || binds_ > 50) ? 5000000 : 200000);
     }
     for (auto& [d, a] : out) raw_send(d.data(), d.size(), a);
   }
@@ -426,7 +441,20 @@ class UdpLink {
       const int64_t now = link_now_us();
       const double dt = double(now - last) / 1e6; last = now;
       const uint32_t rate = pacing_bps_.load();
-      tokens = std::min(24000.0, tokens + (rate ? rate / 8.0 * 1.25 : 1e12) * dt);
+      const double bucket_capacity = rate ? std::clamp(rate / 8.0 * 0.006, 4500.0, 12000.0) : 24000.0;
+      tokens = std::min(bucket_capacity, tokens + (rate ? rate / 8.0 * 1.08 : 1e12) * dt);
+      {
+        std::lock_guard lock(peer_mutex_);
+        if (locked_ && !is_relay(peer_) && !relay_fallback_locked_ &&
+            now - peer_heard_us_ > 2500000 && relay_bound_ && relay_peer_bound_ &&
+            (relay_active_ || !relays_.empty())) {
+          peer_ = relay_active_ ? *relay_active_ : relays_.front();
+          relay_fallback_locked_ = true;
+          ++path_changes_;
+          peer_heard_us_ = now;
+          peer_counter_ = 0;
+        }
+      }
       if (now >= next_ping) {
         std::vector<sockaddr_in6> targets;
         const bool probing = !locked_;
@@ -507,7 +535,7 @@ class UdpLink {
   int loss_permille_ = 0, loss_burst_ = 1;
   static constexpr int64_t failover_us = 1500000;
   int64_t peer_heard_us_ = 0;
-  int64_t direct_prefer_us_ = 600000, direct_prefer_until_us_ = 0;
+  int64_t direct_prefer_us_ = 250000, direct_prefer_until_us_ = 0;
   bool have_feedback_ = false;
   uint32_t last_feedback_seq_ = 0;
   uint64_t peer_feedback_counter_ = 0, alt_feedback_counter_ = 0;
@@ -520,6 +548,7 @@ class UdpLink {
   uint64_t bind_nonce_ = 0;
   int64_t next_bind_us_ = 0;
   int bind_unanswered_ = 0, binds_ = 0;
+  bool relay_fallback_locked_ = false;
   std::atomic<bool> relay_bound_{false}, relay_peer_bound_{false}, block_direct_{false}, block_relay_{false};
   std::atomic<int> relay_refused_{0};
   ReplayWindow replay_alt_;

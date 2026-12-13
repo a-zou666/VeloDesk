@@ -48,7 +48,7 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
     private fun loop() {
         val info = MediaCodec.BufferInfo()
         while (running) {
-            val frame = try { queue.poll(4, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { null }
+            val frame = try { queue.poll(1, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { null }
             try {
                 if (frame != null) feed(frame)
                 drain(info)

@@ -203,7 +203,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     paused_ = rates.bitrate.get_sum_bps() == 0;
     if (!transform_ || paused_) return;
     const uint32_t target = std::max(100000u, allowed);
-    const uint32_t eff_fps = std::clamp<uint32_t>(uint32_t(std::clamp(rates.framerate_fps, 1.0, double(init_fps_))), 1u, init_fps_);
+    const uint32_t eff_fps = std::clamp<uint32_t>(uint32_t(std::clamp(rates.framerate_fps, 1.0, double(init_fps_))), 8u, init_fps_);
     fps_ = eff_fps;
     // MFT paces per-frame bits by init_fps_; scale its mean bitrate so reduced fps gets full target/eff_fps bits.
     const uint32_t scaled_bps = uint32_t(std::clamp<uint64_t>(uint64_t(target) * init_fps_ / eff_fps, 100000ULL, 50000000ULL));
@@ -277,6 +277,8 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     set_bool(CODECAPI_AVEncCommonLowLatency, true);
     set_u32(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
 
+    const std::array<DWORD, 3> hardware_profiles{eAVEncH264VProfile_High, eAVEncH264VProfile_Main, eAVEncH264VProfile_Base};
+    const std::array<DWORD, 1> software_profiles{eAVEncH264VProfile_Base};
     bool out_ok = false;
     for (DWORD i = 0; !out_ok; ++i) {
       Microsoft::WRL::ComPtr<IMFMediaType> avail;
@@ -288,22 +290,29 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
         avail->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         MFSetAttributeSize(avail.Get(), MF_MT_FRAME_SIZE, codec_.width, codec_.height);
         MFSetAttributeRatio(avail.Get(), MF_MT_FRAME_RATE, init_fps_, 1);
-        avail->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
-        if (SUCCEEDED(transform_->SetOutputType(out_id_, avail.Get(), 0))) out_ok = true;
+        const DWORD* profiles = hardware_ ? hardware_profiles.data() : software_profiles.data();
+        const size_t profile_count = hardware_ ? hardware_profiles.size() : software_profiles.size();
+        for (size_t profile = 0; profile < profile_count && !out_ok; ++profile) {
+          if (SUCCEEDED(avail->SetUINT32(MF_MT_MPEG2_PROFILE, profiles[profile])) &&
+              SUCCEEDED(transform_->SetOutputType(out_id_, avail.Get(), 0))) out_ok = true;
+        }
       }
     }
     if (!out_ok) {
       Microsoft::WRL::ComPtr<IMFMediaType> out_type;
+      const DWORD* profiles = hardware_ ? hardware_profiles.data() : software_profiles.data();
+      const size_t profile_count = hardware_ ? hardware_profiles.size() : software_profiles.size();
       if (SUCCEEDED(MFCreateMediaType(&out_type)) &&
           SUCCEEDED(out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video)) &&
           SUCCEEDED(out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264)) &&
           SUCCEEDED(out_type->SetUINT32(MF_MT_AVG_BITRATE, applied_mft_bps_)) &&
           SUCCEEDED(out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive)) &&
           SUCCEEDED(MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, codec_.width, codec_.height)) &&
-          SUCCEEDED(MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, init_fps_, 1)) &&
-          SUCCEEDED(out_type->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base)) &&
-          SUCCEEDED(transform_->SetOutputType(out_id_, out_type.Get(), 0))) {
-        out_ok = true;
+          SUCCEEDED(MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, init_fps_, 1))) {
+        for (size_t profile = 0; profile < profile_count && !out_ok; ++profile) {
+          if (SUCCEEDED(out_type->SetUINT32(MF_MT_MPEG2_PROFILE, profiles[profile])) &&
+              SUCCEEDED(transform_->SetOutputType(out_id_, out_type.Get(), 0))) out_ok = true;
+        }
       }
     }
     if (!out_ok) return false;
@@ -345,7 +354,8 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     set_u32(CODECAPI_AVEncCommonMeanBitRate, applied_mft_bps_);
     set_u32(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
     set_u32(CODECAPI_AVEncMPVGOPSize, 300);
-    set_u32(CODECAPI_AVEncCommonQualityVsSpeed, 0);
+    set_u32(CODECAPI_AVEncCommonQualityVsSpeed, 50);
+    set_u32(CODECAPI_AVEncVideoMaxQP, 40);
 
     if (FAILED(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)) ||
         FAILED(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))) {
@@ -465,6 +475,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
       in_id_ = 0;
       out_id_ = 0;
     }
+    hardware_ = true;
     bool started = configure_common_types_and_start();
     if (!started && d3d_aware) {
       if (setup_d3d11_manager(act)) {
