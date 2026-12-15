@@ -5,7 +5,7 @@
   <p><em>Ultra-low-latency, loss-resilient, self-hosted remote desktop powered by custom RS-FEC UDP transport, hardware H.264, and Surface-native multi-touch.</em></p>
 
   <p>
-    <a href="https://github.com/a-zou666/VeloDesk/releases/latest">
+    <a href="https://github.com/a-zou666/VeloDesk/releases">
       <img src="https://img.shields.io/github/v/release/a-zou666/VeloDesk?include_prereleases&style=flat-square&color=10b981&label=Release" alt="Latest Release" />
     </a>
     <a href="LICENSE">
@@ -109,7 +109,7 @@ flowchart LR
 
 ## 快速下载与使用
 
-前往 [**Releases 页面**](https://github.com/a-zou666/VeloDesk/releases/latest) 直接下载预编译安装包：
+前往 [**Releases 页面**](https://github.com/a-zou666/VeloDesk/releases) 直接下载预编译安装包：
 
 当前预发布版本为 **Windows 0.5.8-alpha / Android 0.4.9**。本版本提供 Windows x64 与 ARM64，Android APK，以及 Linux x86-64 与 ARM64 中转服务端。详细测试范围、已知限制和安装包 SHA-256 见 Release 附件及 [`docs/release-0.5.8-alpha.md`](docs/release-0.5.8-alpha.md)。
 
