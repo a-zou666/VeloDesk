@@ -44,7 +44,7 @@ class RdptRelayTest {
     }
 
     /** Minimal relay with the rules of services/signal/rdpt_relay.go. */
-    private class TestRelay(val password: String) : AutoCloseable {
+    internal class TestRelay(val password: String) : AutoCloseable {
         val socket = DatagramSocket(0, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 20 }
         val ends = arrayOfNulls<InetSocketAddress>(2)
         @Volatile var running = true
@@ -75,13 +75,14 @@ class RdptRelayTest {
     }
 
     /** A host stand-in: binds as host, pings the client over the relay and (optionally) directly. */
-    private class FakeHost(val key: ByteArray, val relay: InetSocketAddress, val token: ByteArray) : AutoCloseable {
+    internal class FakeHost(val key: ByteArray, val relay: InetSocketAddress, val token: ByteArray) : AutoCloseable {
         val socket = DatagramSocket(0, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 5 }
         val crypto = RdptCrypto(key)
         var counter = 0L
         @Volatile var direct: InetSocketAddress? = null
         @Volatile var running = true
         @Volatile var directOff = false
+        @Volatile var replyToProbes = true
         val thread = Thread {
             var nonce = 0L; var next = 0L
             val b = ByteArray(2048)
@@ -97,7 +98,15 @@ class RdptRelayTest {
                     if (d != null && !directOff) { val s2 = crypto.seal(RdptCrypto.TO_CLIENT, ++counter, ping); socket.send(DatagramPacket(s2, s2.size, d)) }
                     next = now + 20
                 }
-                try { socket.receive(DatagramPacket(b, b.size)) } catch (_: Exception) {}
+                val p = DatagramPacket(b, b.size)
+                try { socket.receive(p) } catch (_: SocketTimeoutException) { continue }
+                if (p.socketAddress != relay || !replyToProbes || RdptRelay.isControl(b, p.length)) continue
+                val plain = crypto.open(b, p.length)?.plain ?: continue
+                if (RdptWire.type(plain, plain.size) == RdptWire.PING) {
+                    plain[3] = RdptWire.PONG.toByte()
+                    val pong = crypto.seal(RdptCrypto.TO_CLIENT, ++counter, plain)
+                    socket.send(DatagramPacket(pong, pong.size, relay))
+                }
             }
         }.apply { isDaemon = true; start() }
         override fun close() { running = false; thread.join(500); socket.close() }
@@ -123,15 +132,19 @@ class RdptRelayTest {
             })
             link.setRelay(listOf(RdptControl.Candidate("127.0.0.1", relay.port)), token, "u:r:client", "pw")
             link.start()
-            link.setRemote(emptyList())
             FakeHost(key, relayAddr, token).use { _ ->
+                // Relay binds and pings begin before the data-channel answer. They must not
+                // select a route until the candidate policy has been published.
+                Thread.sleep(300)
+                assertNull("unnegotiated relay traffic must not lock the path", link.peer)
+                link.setRemote(emptyList())
                 assertTrue(waitFor(3000) { link.peer != null })
                 assertEquals("relay4", lockedPath)
                 assertTrue(link.relayed && link.relayBound)
             }
             link.close()
 
-            // 2) Direct-prefer & single-path lock: prefers direct at handshake, stays locked on direct even during outage.
+            // 2) Direct-prefer & single-path lock: keep direct until the relay works in both directions.
             val token2 = token.copyOf().also { it[0] = 0 }
             val changes = ArrayList<String>()
             val link2 = RdptLink(key, 8, object : RdptLink.Events {
@@ -149,8 +162,12 @@ class RdptRelayTest {
                 assertTrue(waitFor(3000) { link2.peer != null && !link2.relayed })
                 assertEquals("loopback", link2.pathKind())
                 assertEquals(0, link2.pathChanges)
-                // Direct goes quiet; after 2.5 s with a paired relay, switches once and locks there.
+                // Registration and unsolicited inbound pings do not prove a relay round trip.
+                host.replyToProbes = false
                 host.directOff = true
+                Thread.sleep(1800)
+                assertFalse(link2.relayed)
+                host.replyToProbes = true
                 assertTrue(waitFor(3500) { link2.relayed })
                 assertEquals("relay4", link2.pathKind())
                 assertEquals(1, link2.pathChanges)

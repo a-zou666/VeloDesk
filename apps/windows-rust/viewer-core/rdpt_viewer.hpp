@@ -4,8 +4,8 @@
 // tests already use, decoding with the viewer's Media Foundation H264 decoder (mf_decoder.hpp).
 //   begin() -> offer (key, session, candidates, relay) -> answer -> probing -> "rdpt-start"
 //   -> first decoded frame -> "rdpt-active" (the host pauses WebRTC video).
-// Any failure stops it with a reason; the owner (viewer.cpp) decides about retries, there is no WebRTC
-// video to fall back to. While active, a stall or silence under 15 s is only "suspect" (suspect()).
+// The owner (viewer.cpp) can stage WebRTC when suspect() turns true. Keep decoding
+// through the handover so a recovered RDPT stream can cancel the switch.
 // Threading: begin/control/tick/stop run on the caller's (signaling) thread only. Inside: the
 // link's receive thread reassembles frames, a feedback thread reports every 10-30 ms, a decode
 // thread owns the decoder and hands decoded frames to hooks.frame.
@@ -25,7 +25,7 @@
 
 class RdptViewer final : public webrtc::DecodedImageCallback {
  public:
-  struct Relay { std::vector<rdpplus::rdpt::Candidate> entries; std::string username, password; };
+  struct Relay { std::vector<rdpplus::rdpt::Candidate> entries; std::string username, password; bool only = false; };
   struct Hooks {
     std::function<bool(const std::string&)> send;              // control text on the RDPT channel
     std::function<void(const webrtc::VideoFrame&)> frame;      // decode thread
@@ -48,16 +48,21 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
   bool use_relay() const { return !relay_.entries.empty() && !relay_.username.empty(); }
   void begin() {
     started_ms_ = ms();
+    if (relay_.only && !use_relay()) { stop("no_relay", false); return; }
     if (!link_.open([this](const uint8_t* p, size_t n) { on_packet(p, n); })) { stop("socket", true); return; }
     if (use_relay()) link_.set_relay(relay_.entries, token_, rdpplus::rdpt::relay_client, relay_.username, relay_.password);
     running_ = true;
     gatherer_ = std::thread([this] {
-      auto cands = link_.local_candidates(loopback_only_);
+      std::vector<rdpplus::rdpt::Candidate> cands;
+      if (!relay_.only) cands = link_.local_candidates(loopback_only_, true);
       const size_t local = cands.size();
       size_t stun = 0;
-      if (!loopback_only_ && !use_relay())
-        for (const auto& c : link_.stun(stun_, 600))
+      // Gather public IPv4 while the standby relay binds. Automatic mode also offers direct IPv6.
+      if (!loopback_only_ && !relay_.only) {
+        for (const auto& c : link_.stun(stun_, use_relay() ? 250 : 600)) {
           if (std::find(cands.begin(), cands.end(), c) == cands.end() && cands.size() < rdpplus::rdpt::max_candidates) { cands.push_back(c); ++stun; }
+        }
+      }
       local_cands_ = local; stun_cands_ = stun;
       rdpplus::rdpt::Offer o;
       o.key = key_; o.session = session_; o.candidates = cands; o.rfi = true;
@@ -85,7 +90,8 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
       }
       hooks_.event("RDPT_ANSWER candidates=" + std::to_string(cands->size()) + " relay=" + (rdpplus::rdpt::answer_relay(text) ? "1" : "0") +
                    " rfi=" + (rdpplus::rdpt::answer_rfi(text) ? "1" : "0"));
-      link_.set_remote(*cands);
+      if (relay_.only && !rdpplus::rdpt::answer_relay(text)) { stop("no_relay", true); return; }
+      link_.set_remote(relay_.only ? std::vector<rdpplus::rdpt::Candidate>{} : *cands, 8000, !relay_.only);
     } else if (kind == "rdpt-rfi") {
       const bool on = text.size() >= 2 && text.substr(text.size() - 2) == " 1";
       { std::lock_guard lock(rx_mutex_); receiver_.set_rfi_enabled(on); }
@@ -158,7 +164,7 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
         }
       }
       // Packets are back but nothing decodes: the reference chain is gone, ask for a key frame.
-      if (suspect_ && quiet < 1000 && frame_age > 2500 && now - last_key_ask_ms_ >= 1000) {
+      if (quiet < 1000 && frame_age > 1200 && now - last_key_ask_ms_ >= 1250) {
         last_key_ask_ms_ = now;
         { std::lock_guard lock(decode_mutex_); decode_queue_.clear(); waiting_key_ = true; }
         key_wanted_ = true;
@@ -248,6 +254,8 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
     std::lock_guard lock(decode_mutex_);
     for (auto& f : frames) {
       if (waiting_key_ && !f.key) continue;
+      // A new IDR supersedes every undecoded frame, even at queue capacity.
+      if (f.key) decode_queue_.clear();
       waiting_key_ = false;
       decode_queue_.push_back(std::move(f));
     }

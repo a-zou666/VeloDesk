@@ -152,10 +152,10 @@ class RemoteUi(private val activity: Activity) {
         }
         homeContent.addView(QingluLandscapeView(activity, showMoon = true, cornerRadiusDp = 14),
             LinearLayout.LayoutParams(-1, dp(74)).apply { bottomMargin = dp(16) })
-        homeContent.addView(CinnabarSealView(activity, 48),
+        homeContent.addView(VeloDeskLogo(activity, 48),
             LinearLayout.LayoutParams(dp(48), dp(48)).apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(12) })
         homeContent.addView(TextView(activity).apply {
-            text = "RDPPlus · 青绿远控"; textSize = 22f; setTextColor(UiTheme.ink)
+            text = "VeloDesk · 青绿远控"; textSize = 22f; setTextColor(UiTheme.ink)
             typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
             gravity = Gravity.CENTER
             includeFontPadding = false

@@ -25,6 +25,76 @@
 using namespace rdpplus::rdpt;
 #include "rdpt_test_relay.hpp"
 
+static void admission_tests() {
+  EncoderProgress progress;
+  for (int i = 0; i < 20; ++i) CHECK(!progress.stalled(i * 50000));
+  CHECK(progress.stalled(1000000)); // continual input but no callback
+  progress.output();
+  CHECK(!progress.stalled(1050000));
+  CHECK(!progress.stalled(1550000));
+  CHECK(!progress.stalled(5000000)); // capture and pacing pauses do not count
+  for (int i = 1; i <= 10; ++i) {
+    progress.output();
+    CHECK(!progress.stalled(5000000 + i * 500000));
+  }
+  using Gate = rdpt_host_detail::FrameAdmission;
+  using Decision = Gate::Decision;
+  Gate gate;
+  CHECK(Gate::delay_us(16000, 250000) == 512000);
+  CHECK(gate.check(0, Gate::delay_us(4000, 250000), 10) == Decision::wait);
+  CHECK(gate.check(125000, Gate::delay_us(4000, 4000000), 60) == Decision::encode);
+  // A large but progressing key frame must finish without a flush.
+  for (int i = 0; i < 9; ++i) CHECK(gate.check(200000 + i * 100000, 900000 - i * 100000, 15) == Decision::wait);
+  CHECK(gate.check(1100000, 0, 15) == Decision::encode);
+  CHECK(gate.check(1200000, 1500000, 15) == Decision::wait);
+  CHECK(gate.check(1450000, 1200000, 15) == Decision::resync);
+  CHECK(gate.check(1500000, 1500000, 15) == Decision::wait);
+  CHECK(gate.check(1850000, 1150000, 15) == Decision::wait);
+  CHECK(gate.check(1900000, 15000, 15) == Decision::encode);
+
+  rdpt_host_detail::IdleDesktop idle;
+  auto a = webrtc::I420Buffer::Create(128, 72);
+  auto b = webrtc::I420Buffer::Create(128, 72, 144, 72, 72);
+  webrtc::I420Buffer::SetBlack(a.get());
+  webrtc::I420Buffer::SetBlack(b.get());
+  idle.accepted(a, 0);
+  CHECK(!idle.skip(a, 100000));  // allow refinement
+  CHECK(idle.skip(a, 300000));
+  CHECK(idle.skip(b, 499999));  // identical pixels, different stride
+  CHECK(!idle.skip(b, 500000)); // keep the decoder and watchdog alive
+  ++b->MutableDataV()[35 * b->StrideV() + 63];
+  CHECK(!idle.skip(b, 400000)); // a one-pixel colour change is still visible
+}
+
+static void resolution_budget_tests() {
+  constexpr double clarity_bpp = 0.028;
+  const auto healthy = rdpt_host_detail::adapt_resolution(1280, 720, 4000000, 60, clarity_bpp);
+  CHECK(healthy.first == 1280 && healthy.second == 720);
+  CHECK(rdpt_host_detail::clarity_bpp_for_queue(clarity_bpp, 0) == clarity_bpp);
+  const double queued_bpp = rdpt_host_detail::clarity_bpp_for_queue(clarity_bpp, 160);
+  CHECK(queued_bpp > clarity_bpp);
+  const auto queued = rdpt_host_detail::adapt_resolution(1280, 720, 2500000, 60, queued_bpp);
+  CHECK(queued.first < 1280 && queued.second < 720);
+  CHECK(rdpt_host_detail::clarity_bpp_for_queue(clarity_bpp, 1000) == clarity_bpp * 4.0);
+
+  const auto weak = rdpt_host_detail::adapt_resolution(1280, 720, 180000, 10, clarity_bpp);
+  CHECK(weak.first < 1280 && weak.second < 720);
+  CHECK((weak.first & 1) == 0 && (weak.second & 1) == 0);
+  CHECK(double(weak.first) * weak.second * clarity_bpp * 10 <= 180000);
+
+  const auto recovered = rdpt_host_detail::adapt_resolution(1280, 720, 1200000, 30, clarity_bpp);
+  CHECK(recovered.first >= weak.first && recovered.second >= weak.second);
+}
+
+static void direct_candidate_tests() {
+  const std::vector<Candidate> mapped = {
+      {"198.51.100.7", 41000}, {"2001:db8::7", 41000}, {"198.51.100.7", 41000}};
+  const auto paths = rdpt_host_detail::direct_candidates(mapped);
+  CHECK(paths.size() == 2);
+  CHECK(paths[0].ip == "198.51.100.7");
+  CHECK(paths[1].ip == "2001:db8::7");
+}
+
 class Source : public webrtc::VideoSourceInterface<webrtc::VideoFrame> {
  public:
   void AddOrUpdateSink(webrtc::VideoSinkInterface<webrtc::VideoFrame>* sink, const webrtc::VideoSinkWants& wants) override { broadcaster_.AddOrUpdateSink(sink, wants); }
@@ -90,17 +160,57 @@ static std::string relay_only_phase() {
     }
   }
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  const auto total = [&] { std::lock_guard lock(mutex); return delivered; };
+  const int moving = total();
+  // Reproduce a video session entering a backed-up path, then a static
+  // desktop. Use real feedback counts so empty heartbeats cannot force cuts.
+  auto phase = [&](int duration_ms, int delay_ms, bool still) {
+    const int64_t end = link_now_us() + duration_ms * 1000;
+    int frame = 0;
+    while (link_now_us() < end) {
+      source.push(still ? 0 : ++frame);
+      Feedback fb;
+      { std::lock_guard lock(mutex); delivered += int(receiver.poll(link_now_us()).size()); fb = receiver.feedback(link_now_us()); }
+      fb.delay_ms = uint16_t(delay_ms);
+      client.send_now(encode_feedback(fb));
+      std::this_thread::sleep_for(std::chrono::milliseconds(16));
+      CHECK(!host.failed());
+    }
+  };
+  phase(3600, 460, false);
+  const uint32_t low = host.rate_bps();
+  const int after_pressure = total();
+  phase(2500, 0, false);
+  const uint32_t recovery = host.rate_bps();
+  const int recovered = total() - after_pressure;
+  phase(700, 0, true);
+  const int settled = total();
+  phase(1700, 0, true);
+  const int keepalives = total() - settled;
+  const int before_move = total();
+  phase(650, 0, false);
+  const int resumed = total() - before_move;
+  std::printf("RDPT_HOST_PRESSURE low_kbps=%u recovery_kbps=%u recovered=%d idle_frames=%d resumed=%d\n",
+              low / 1000, recovery / 1000, recovered, keepalives, resumed);
+  CHECK(low < 1200000);
+  CHECK(recovery > low);
+  CHECK(recovered >= 12);
+  CHECK(keepalives >= 1 && keepalives <= 7);
+  CHECK(resumed >= 4);
   host.stop(); client.stop();
   char line[200];
-  std::snprintf(line, sizeof line, "RDPT_HOST_RELAY relay-only answer_cands=0 path=relay4 delivered=%d/120 relayed_datagrams=%d firewall=%s\n", delivered, relay.forwarded(), firewall_rule_state().c_str());
+  std::snprintf(line, sizeof line, "RDPT_HOST_RELAY relay-only answer_cands=0 path=relay4 delivered=%d/120 relayed_datagrams=%d firewall=%s\n", moving, relay.forwarded(), firewall_rule_state().c_str());
   std::fputs(line, stdout);
-  CHECK(delivered >= 100);
+  CHECK(moving >= 100);
   const auto fw = firewall_rule_state();
   CHECK(fw == "allowed" || fw == "missing" || fw == "off" || fw == "unknown");
   return line;
 }
 
 int main(int argc, char** argv) {
+  admission_tests();
+  resolution_budget_tests();
+  direct_candidate_tests();
   const char* enc_pref = std::getenv("RDPPLUS_RDPT_ENCODER");
   const bool force_mf = enc_pref && (std::string(enc_pref) == "mf" || std::string(enc_pref) == "software");
   const bool expect_rfi = !force_mf && NvEncoder::available();

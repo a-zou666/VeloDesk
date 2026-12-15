@@ -24,13 +24,20 @@ if(BUILD_TESTING)
   target_include_directories(virtual_av_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
   list(APPEND host_targets virtual_av_tests)
 endif()
+if(EXISTS "${WEBRTC_ROOT}/release/webrtc.lib")
+  set(WEBRTC_LIB "${WEBRTC_ROOT}/release/webrtc.lib")
+elseif(EXISTS "${WEBRTC_ROOT}/lib/webrtc.lib")
+  set(WEBRTC_LIB "${WEBRTC_ROOT}/lib/webrtc.lib")
+else()
+  message(FATAL_ERROR "Cannot find webrtc.lib under ${WEBRTC_ROOT}")
+endif()
 foreach(host_target IN LISTS host_targets)
 target_include_directories(${host_target} PRIVATE
   "${WEBRTC_ROOT}/include" "${WEBRTC_ROOT}/include/third_party/abseil-cpp"
   "${WEBRTC_ROOT}/include/third_party/libyuv/include")
 target_compile_definitions(${host_target} PRIVATE WEBRTC_WIN NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 target_compile_options(${host_target} PRIVATE /bigobj /utf-8 /Zc:__cplusplus)
-target_link_libraries(${host_target} PRIVATE rdpplus_core "${WEBRTC_ROOT}/release/webrtc.lib"
+target_link_libraries(${host_target} PRIVATE rdpplus_core "${WEBRTC_LIB}"
   winhttp bcrypt crypt32 secur32 ws2_32 iphlpapi winmm dmoguids wmcodecdspuuid
   msdmo strmiids ole32 oleaut32 uuid d3d11 dxgi dxguid gdi32 user32 advapi32 shcore
   dwmapi avrt mfplat mfuuid mmdevapi setupapi propsys version)

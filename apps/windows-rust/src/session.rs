@@ -104,6 +104,24 @@ fn queue_viewer_log(
     let _ = tx.try_send(line);
 }
 
+fn network_summary(rtt: f64, fps: f64) -> String {
+    let rtt = if rtt.is_finite() && rtt >= 0. {
+        format!("RTT {:.0}ms", rtt)
+    } else {
+        "RTT 未测量".to_owned()
+    };
+    let fps = if fps.is_finite() && fps >= 0. {
+        format!("{:.0} FPS", fps)
+    } else {
+        "FPS 未测量".to_owned()
+    };
+    format!("{rtt} · {fps}")
+}
+
+fn terminal_video_fallback_error(reason: &str) -> bool {
+    reason.contains("备用视频线路未能恢复")
+}
+
 pub struct Panel {
     ui: SessionWindow,
     timer: Timer,
@@ -289,6 +307,7 @@ impl Panel {
         let logger = start_viewer_logger();
         queue_viewer_log(&logger, "VIEWER_SESSION_OPEN", "connecting", "unknown", 0, None, None, false, 0, "session_open");
         let ui = SessionWindow::new().map_err(|e| e.to_string())?;
+        ui.set_brand_image(crate::icon());
         ui.set_device_name(name.into());
         ui.set_view_only(view_only);
         // One catalog for every surface (services/signal/desktop/quality-tiers.json); a stored
@@ -576,7 +595,7 @@ impl Panel {
         let timer_logger = logger;
         let mut phase = Phase::Connecting;
         let mut last_state = None::<u32>;
-        let mut last_path = "unknown";
+        let mut last_path = "unknown".to_owned();
         let mut last_rtt = None::<f64>;
         let mut last_fps = None::<f64>;
         let mut last_health = 0i32;
@@ -641,6 +660,14 @@ impl Panel {
                             u.set_retry_text(error.clone().into());
                         }
                     }
+                    3 if terminal_video_fallback_error(&error) => {
+                        // The viewer already tried RDPT and completed its bounded host-resume
+                        // handshake. Rebuilding the same strict session cannot make an older
+                        // host understand rdpt-fallback, so leave this as a clear manual retry.
+                        r.cancel();
+                        u.set_failed(true);
+                        u.set_retry_text(error.clone().into());
+                    }
                     3 => match r.failed(now, &error) {
                         // A session that had been working is rebuilt automatically; only the
                         // small pill shows meanwhile, the picture keeps its last frame.
@@ -671,7 +698,7 @@ impl Panel {
                         4 => ("VIEWER_DISCONNECTED", "remote_ended"),
                         _ => ("VIEWER_CONNECTING", "connecting"),
                     };
-                    queue_viewer_log(&timer_logger, event, match phase { Phase::Connecting => "connecting", Phase::Connected => "connected", Phase::Reconnecting => "reconnecting", Phase::Failed => "failed", Phase::Ended => "ended" }, last_path, last_health, last_rtt, last_fps, false, timer_retry.borrow().attempt(), reason);
+                    queue_viewer_log(&timer_logger, event, match phase { Phase::Connecting => "connecting", Phase::Connected => "connected", Phase::Reconnecting => "reconnecting", Phase::Failed => "failed", Phase::Ended => "ended" }, &last_path, last_health, last_rtt, last_fps, false, timer_retry.borrow().attempt(), reason);
                     last_state = Some(s);
                 }
                 if s == 3 || s == 4 {
@@ -702,28 +729,10 @@ impl Panel {
                 last_rtt = Some(stats.rtt);
                 last_fps = Some(stats.fps);
                 u.set_path(stats.path.clone().into());
-                u.set_network(if stats.rtt < 0. {
-                    "尚未取得 RTT".into()
-                } else {
-                    format!(
-                        "{} · RTT {:.0}ms · {:.0} FPS · {}{}",
-                        stats.path,
-                        stats.rtt,
-                        stats.fps,
-                        if stats.rtt < 80. {
-                            "网络流畅"
-                        } else if stats.rtt < 160. {
-                            "网络一般"
-                        } else {
-                            "网络较慢"
-                        },
-                        if stats.relayed { " · 经服务器中转，已自动限制为 60 帧以保稳定" } else { "" }
-                    )
-                    .into()
-                });
-                if path != last_path {
+                u.set_network(network_summary(stats.rtt, stats.fps).into());
+                if !stats.path.is_empty() && !stats.path.contains("恢复中") && path != last_path {
                     queue_viewer_log(&timer_logger, "VIEWER_PATH_CHANGED", match phase { Phase::Connecting => "connecting", Phase::Connected => "connected", Phase::Reconnecting => "reconnecting", Phase::Failed => "failed", Phase::Ended => "ended" }, path, last_health, last_rtt, last_fps, false, timer_retry.borrow().attempt(), "path_changed");
-                    last_path = path;
+                    last_path = path.to_owned();
                 }
             }
             {
@@ -773,14 +782,14 @@ impl Panel {
             let phase_label = match phase { Phase::Connecting => "connecting", Phase::Connected => "connected", Phase::Reconnecting => "reconnecting", Phase::Failed => "failed", Phase::Ended => "ended" };
             if network_health != last_health {
                 if network_health == 1 || network_health == 2 {
-                    queue_viewer_log(&timer_logger, "ANOMALY_VIEWER_HEALTH", phase_label, last_path, network_health, last_rtt, last_fps, frozen, timer_retry.borrow().attempt(), if network_health == 2 { "congested_frozen_or_reconnecting" } else { "unstable" });
+                    queue_viewer_log(&timer_logger, "ANOMALY_VIEWER_HEALTH", phase_label, &last_path, network_health, last_rtt, last_fps, frozen, timer_retry.borrow().attempt(), if network_health == 2 { "congested_frozen_or_reconnecting" } else { "unstable" });
                 } else if last_health == 1 || last_health == 2 {
-                    queue_viewer_log(&timer_logger, "RECOVERED_VIEWER_HEALTH", phase_label, last_path, network_health, last_rtt, last_fps, frozen, timer_retry.borrow().attempt(), "health_recovered");
+                    queue_viewer_log(&timer_logger, "RECOVERED_VIEWER_HEALTH", phase_label, &last_path, network_health, last_rtt, last_fps, frozen, timer_retry.borrow().attempt(), "health_recovered");
                 }
                 last_health = network_health;
             }
             if now >= next_health_sample {
-                queue_viewer_log(&timer_logger, "VIEWER_SAMPLE", phase_label, last_path, network_health, last_rtt, last_fps, frozen, timer_retry.borrow().attempt(), "periodic");
+                queue_viewer_log(&timer_logger, "VIEWER_SAMPLE", phase_label, &last_path, network_health, last_rtt, last_fps, frozen, timer_retry.borrow().attempt(), "periodic");
                 next_health_sample = now + Duration::from_secs(10);
             }
             if u.get_reconnect_visible() != reconnect {
@@ -860,6 +869,19 @@ impl Drop for Panel {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resumed_video_fallback_failure_is_not_retried_as_a_new_strict_session() {
+        assert!(super::terminal_video_fallback_error("抗丢包线路持续异常，备用视频线路未能恢复，请检查网络后手动重试。"));
+        assert!(!super::terminal_video_fallback_error("网络连接已断开"));
+    }
+
+    #[test]
+    fn network_summary_reports_only_measured_values() {
+        assert_eq!(super::network_summary(24.4, 59.6), "RTT 24ms · 60 FPS");
+        assert_eq!(super::network_summary(-1.0, 0.0), "RTT 未测量 · 0 FPS");
+        assert_eq!(super::network_summary(f64::NAN, f64::INFINITY), "RTT 未测量 · FPS 未测量");
+    }
+
     #[test]
     fn input_wire_layout() {
         let b = super::viewer::wire(5, &[0x5b, 1, 1, 0]);

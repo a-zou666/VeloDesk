@@ -105,7 +105,7 @@ class ConnectionDiagnostics(private val device: String, private val network: Str
         if (isIpv6(sdp)) ipv6++
     }
     @Synchronized fun snapshot(): String = buildString {
-        appendLine("RDPPlus $version 连接诊断")
+        appendLine("VeloDesk $version 连接诊断")
         appendLine(device); appendLine("网络：$network")
         appendLine("本机候选：" + candidates.entries.joinToString { "${it.key}=${it.value}" } + ", ipv6=$ipv6")
         if(media.isNotEmpty())appendLine(media)

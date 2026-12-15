@@ -1,4 +1,5 @@
 """Extract a pinned Microsoft C++ toolchain locally; no machine-wide installation."""
+import argparse
 import concurrent.futures
 import hashlib
 import json
@@ -11,7 +12,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main():
-    lock=json.loads((ROOT/'tools/msvc-packages.lock.json').read_text(encoding='utf-8'))
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--arch', choices=['x64', 'arm64'], default='x64')
+    args = parser.parse_args()
+    lock_name = 'tools/msvc-arm64-packages.lock.json' if args.arch == 'arm64' else 'tools/msvc-packages.lock.json'
+    lock=json.loads((ROOT/lock_name).read_text(encoding='utf-8'))
     destination=ROOT/'deps/msvc'
     for package in lock['packages']:
         for asset in package['payloads']:

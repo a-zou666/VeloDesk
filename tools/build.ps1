@@ -1,4 +1,4 @@
-param([switch]$Android, [switch]$Windows, [switch]$CoreOnly, [switch]$Offline, [string]$InnoCompiler)
+param([switch]$Android, [switch]$Windows, [switch]$CoreOnly, [switch]$Offline, [string]$InnoCompiler, [ValidateSet('x64','arm64')][string]$Arch = 'x64')
 $ErrorActionPreference = 'Stop'
 # When the build's error output is captured by a caller (tools\autobuild.ps1), progress that cargo,
 # Gradle and others print on stderr reaches the caller as PowerShell error records and stops it.
@@ -19,13 +19,18 @@ if ($Windows -or $Android) {
     $androidVersionMatch = [regex]::Match((Get-Content -LiteralPath apps/android/app/build.gradle -Raw -Encoding utf8), '(?m)^\s*versionName\s+([''"])([^''"\r\n]+)\1\s*$')
     if (-not $androidVersionMatch.Success) { throw 'Cannot read versionName from apps/android/app/build.gradle' }
     $androidVersion = $androidVersionMatch.Groups[2].Value -replace '-alpha$', ''
-    $androidDebugApk = "output/android/RDPPlus-${androidVersion}-debug.apk"
-    $androidReleaseApk = "output/android/RDPPlus-${androidVersion}.apk"
+    $androidDebugApk = "output/android/VeloDesk-Android-${androidVersion}-debug.apk"
+    $androidReleaseApk = "output/android/VeloDesk-Android-${androidVersion}.apk"
     $windowsVersion = (Get-Content -LiteralPath apps/windows-rust/VERSION -Raw -Encoding utf8).Trim()
     if ($windowsVersion -notmatch '^\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?$') {throw 'Invalid Windows VERSION source'}
-    $windowsSetup = "output/RDPPlus-Windows-${windowsVersion}-Setup.exe"
-    $windowsPortable = "output/RDPPlus-Windows-${windowsVersion}-portable.zip"
+    $windowsSetup = if ($Arch -eq 'arm64') { "output/VeloDesk-Windows-${windowsVersion}-arm64-Setup.exe" } else { "output/VeloDesk-Windows-${windowsVersion}-Setup.exe" }
+    $windowsPortable = if ($Arch -eq 'arm64') { "output/VeloDesk-Windows-${windowsVersion}-arm64-portable.zip" } else { "output/VeloDesk-Windows-${windowsVersion}-portable.zip" }
+    $windowsOutDir = if ($Arch -eq 'arm64') { 'output/windows-arm64' } else { 'output/windows' }
+    $nativeBuildDir = if ($Arch -eq 'arm64') { 'build/native-arm64' } else { 'build/native' }
+    $webRtcRoot = if ($Arch -eq 'arm64') { Join-Path $projectRoot 'deps\webrtc-arm64' } else { Join-Path $projectRoot 'deps\webrtc' }
+    $rustTarget = if ($Arch -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
 }
+$installArtifacts = [System.Collections.Generic.List[object]]::new()
 $env:TEMP = Join-Path $projectRoot 'tmp'
 $env:TMP = $env:TEMP
 $env:GOCACHE = Join-Path $projectRoot '.cache\go-build'
@@ -40,39 +45,55 @@ if ($Windows) {
         Invoke-WebRequest 'https://raw.githubusercontent.com/FFmpeg/nv-codec-headers/n12.1.14.0/include/ffnvcodec/nvEncodeAPI.h' -OutFile $nvHeader
     }
     if ((Get-FileHash -LiteralPath $nvHeader -Algorithm SHA256).Hash -ne 'DBDAA8BCBC2B9325BD24BC68B36170A8432411518040E8D4C8421608CF217425') { throw 'NVENC header hash mismatch' }
-    if (-not $Offline) {Invoke-Checked { python -u tools/bootstrap_webrtc.py }}
-    $archive = Join-Path $projectRoot 'deps\libwebrtc-win-x64.7z'
-    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne '4BFCF703406E74BED4ABC11FA2F738FB9F4BE6F02267770B10B542861FC353C9') { throw 'WebRTC archive hash mismatch' }
-    $webRtcRoot = Join-Path $projectRoot 'deps\webrtc'
+    if (-not $Offline) {Invoke-Checked { python -u tools/bootstrap_webrtc.py --arch $Arch }}
+    if ($Arch -eq 'arm64') {
+        $archive = Join-Path $projectRoot 'deps\libwebrtc-win-arm64.zip'
+        $expectedWebRtcHash = '8536883a1b533f3fced4a69d588dfc34773b242df8437879b59599be073041c3'
+    } else {
+        $archive = Join-Path $projectRoot 'deps\libwebrtc-win-x64.7z'
+        $expectedWebRtcHash = '4bfcf703406e74bed4abc11fa2f738fb9f4be6f02267770b10b542861fc353c9'
+    }
+    if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expectedWebRtcHash.ToUpperInvariant()) { throw 'WebRTC archive hash mismatch' }
     $stamp = Join-Path $webRtcRoot '.rdpplus-archive-sha256'
-    if (-not (Test-Path -LiteralPath $stamp) -or (Get-Content -LiteralPath $stamp -Raw).Trim() -ne '4bfcf703406e74bed4abc11fa2f738fb9f4be6f02267770b10b542861fc353c9') {
+    if (-not (Test-Path -LiteralPath $stamp) -or (Get-Content -LiteralPath $stamp -Raw).Trim() -ne $expectedWebRtcHash) {
         New-Item -ItemType Directory -Force -Path $webRtcRoot | Out-Null
-        Invoke-Checked { tar -xf $archive -C $webRtcRoot }
-        Set-Content -LiteralPath $stamp -Value '4bfcf703406e74bed4abc11fa2f738fb9f4be6f02267770b10b542861fc353c9'
+        if ($Arch -eq 'arm64') {
+            Invoke-Checked { tar --strip-components=1 -xf $archive -C $webRtcRoot }
+        } else {
+            Invoke-Checked { tar -xf $archive -C $webRtcRoot }
+        }
+        Set-Content -LiteralPath $stamp -Value $expectedWebRtcHash
     }
 }
 if ($CoreOnly -or $Windows) {
-    if (-not (Test-Path -LiteralPath 'deps/msvc/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/cl.exe')) {
-        Invoke-Checked { python -u tools/bootstrap_msvc.py }
+    $expectedCl = if ($Arch -eq 'arm64') { 'deps/msvc/VC/Tools/MSVC/14.44.35207/bin/Hostx64/arm64/cl.exe' } else { 'deps/msvc/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/cl.exe' }
+    if (-not (Test-Path -LiteralPath $expectedCl)) {
+        Invoke-Checked { python -u tools/bootstrap_msvc.py --arch $Arch }
     }
-    . ./tools/native-env.ps1
+    . ./tools/native-env.ps1 -Arch $Arch
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     $vs = & $vswhere -latest -products '*' -property installationPath
     $cmake = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
     $ninja = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
     $ctest = Join-Path (Split-Path $cmake) 'ctest.exe'
     $hostFlag = if ($Windows) { 'ON' } else { 'OFF' }
-    Invoke-Checked { & $cmake -S . -B build/native -G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" -DCMAKE_BUILD_TYPE=Release "-DRDPPLUS_BUILD_HOST=$hostFlag" "-DWEBRTC_ROOT=$projectRoot/deps/webrtc" }
-    Invoke-Checked { & $cmake --build build/native }
-    Invoke-Checked { & $ctest --test-dir build/native --output-on-failure }
+    $cmakeArgs = @('-S', '.', '-B', $nativeBuildDir, '-G', 'Ninja', "-DCMAKE_MAKE_PROGRAM=$ninja", '-DCMAKE_BUILD_TYPE=Release', "-DRDPPLUS_BUILD_HOST=$hostFlag", "-DWEBRTC_ROOT=$webRtcRoot")
+    if ($Arch -eq 'arm64') {
+        $cmakeArgs += @('-DCMAKE_SYSTEM_NAME=Windows', '-DCMAKE_SYSTEM_PROCESSOR=ARM64', '-DCMAKE_C_COMPILER=cl.exe', '-DCMAKE_CXX_COMPILER=cl.exe', '-DCMAKE_TRY_COMPILE_CONFIGURATION=Release', '-DBUILD_TESTING=OFF')
+    }
+    Invoke-Checked { & $cmake @cmakeArgs }
+    Invoke-Checked { & $cmake --build $nativeBuildDir }
+    if ($Arch -eq 'x64') {
+        Invoke-Checked { & $ctest --test-dir $nativeBuildDir --output-on-failure }
+    }
     Push-Location services/signal
     try { Invoke-Checked { go test ./... } } finally { Pop-Location }
 }
 if ($Windows) {
-    New-Item -ItemType Directory -Force -Path output/windows | Out-Null
-    Copy-Item -LiteralPath build/native/apps/windows-host/rdpplus-host.exe -Destination output/windows/
+    New-Item -ItemType Directory -Force -Path $windowsOutDir | Out-Null
+    Copy-Item -LiteralPath "$nativeBuildDir/apps/windows-host/rdpplus-host.exe" -Destination "$windowsOutDir/"
     # Installer only: the SYSTEM helper needs an administrator-controlled install directory.
-    Copy-Item -LiteralPath build/native/apps/windows-host/rdpplus-service.exe -Destination output/windows/
+    Copy-Item -LiteralPath "$nativeBuildDir/apps/windows-host/rdpplus-service.exe" -Destination "$windowsOutDir/"
     $desktopServerAsset = Join-Path $projectRoot 'services/signal/desktop/default-server.json'
     $localDesktopConfig = Join-Path $projectRoot 'default-server.local.json'
     $savedDesktopServer = $null
@@ -80,36 +101,62 @@ if ($Windows) {
         $savedDesktopServer = [System.IO.File]::ReadAllBytes($desktopServerAsset)
         Copy-Item -LiteralPath $localDesktopConfig -Destination $desktopServerAsset -Force
     }
+    $oldGoOs = $env:GOOS; $oldGoArch = $env:GOARCH; $oldCgo = $env:CGO_ENABLED
     Push-Location services/signal
-    try { Invoke-Checked { go build -trimpath "-ldflags=-s -w -X main.version=$windowsVersion" -o ../../output/windows/rdpplus-signal.exe . } } finally {
+    try {
+        if ($Arch -eq 'arm64') {
+            $env:GOOS = 'windows'; $env:GOARCH = 'arm64'; $env:CGO_ENABLED = '0'
+        }
+        Invoke-Checked { go build -trimpath "-ldflags=-s -w -X main.version=$windowsVersion" -o "../../$windowsOutDir/rdpplus-signal.exe" . }
+    } finally {
+        $env:GOOS = $oldGoOs; $env:GOARCH = $oldGoArch; $env:CGO_ENABLED = $oldCgo
         Pop-Location
         if ($null -ne $savedDesktopServer) {
             [System.IO.File]::WriteAllBytes($desktopServerAsset, $savedDesktopServer)
         }
     }
-    Copy-Item -LiteralPath tools/start-host.ps1 -Destination output/windows/
-    Copy-Item -LiteralPath deps/webrtc/NOTICE -Destination output/windows/WebRTC-NOTICE.txt
-    Get-Content -LiteralPath deps/nvcodec/nvEncodeAPI.h -TotalCount 26 | Set-Content -Encoding utf8 output/windows/NVENC-NOTICE.txt
-    Invoke-Checked { python tools/collect_signal_licenses.py --output output/windows/Signal-NOTICE.txt }
-    . ./tools/rust-env.ps1
+    Copy-Item -LiteralPath tools/start-host.ps1 -Destination "$windowsOutDir/"
+    Copy-Item -LiteralPath (Join-Path $webRtcRoot 'NOTICE') -Destination "$windowsOutDir/WebRTC-NOTICE.txt"
+    Get-Content -LiteralPath deps/nvcodec/nvEncodeAPI.h -TotalCount 26 | Set-Content -Encoding utf8 "$windowsOutDir/NVENC-NOTICE.txt"
+    Invoke-Checked { python tools/collect_signal_licenses.py --output "$windowsOutDir/Signal-NOTICE.txt" }
+    . ./tools/rust-env.ps1 -Arch $Arch
     $env:CARGO_TARGET_DIR = Join-Path $projectRoot '.cache/rust-target'
+    # Remove the machine-specific checkout path from Rust and MSVC source locations embedded in the viewer.
+    $pathMap = "$projectRoot=."
+    $env:RUSTFLAGS = (@($env:RUSTFLAGS, "--remap-path-prefix=$pathMap") | Where-Object { $_ }) -join ' '
+    $env:CXXFLAGS = (@($env:CXXFLAGS, '/experimental:deterministic', "/pathmap:$pathMap") | Where-Object { $_ }) -join ' '
     Push-Location apps/windows-rust
     try {
-      Invoke-Checked {cargo build --locked --offline --release --bin rdpplus}
-      Invoke-Checked {cargo test --locked --offline --release --bin rdpplus}
+      $cargoArgs = @('build', '--locked')
+      if ($Offline -or ($Arch -eq 'x64')) { $cargoArgs += '--offline' }
+      $cargoArgs += @('--release', '--target', $rustTarget, '--bin', 'rdpplus')
+      Invoke-Checked { & cargo @cargoArgs }
+      if ($Arch -eq 'x64') {
+          Invoke-Checked { cargo test --locked --offline --release --bin rdpplus }
+      }
     } finally {Pop-Location}
-    Copy-Item -LiteralPath .cache/rust-target/x86_64-pc-windows-msvc/release/rdpplus.exe -Destination output/windows/RDPPlus.exe
-    Invoke-Checked {python tools/verify-r1b.py}
-    # Layout screenshots for review (synthetic fixtures only); a capture problem does not fail the build.
-    & powershell -NoProfile -ExecutionPolicy Bypass -File tools/ui-shots.ps1
-    if ($LASTEXITCODE -ne 0) { Write-Warning "UI screenshots failed ($LASTEXITCODE)" }
-    $global:LASTEXITCODE = 0
-    Invoke-Checked {python tools/collect-rust-licenses.py --output output/windows/Rust-NOTICE.txt}
+    Copy-Item -LiteralPath ".cache/rust-target/$rustTarget/release/rdpplus.exe" -Destination "$windowsOutDir/RDPPlus.exe"
+    if ($Arch -eq 'x64') {
+        Invoke-Checked {python tools/verify-r1b.py}
+        # Layout screenshots for review (synthetic fixtures only); a capture problem does not fail the build.
+        & powershell -NoProfile -ExecutionPolicy Bypass -File tools/ui-shots.ps1
+        if ($LASTEXITCODE -ne 0) { Write-Warning "UI screenshots failed ($LASTEXITCODE)" }
+        $global:LASTEXITCODE = 0
+    }
+    Invoke-Checked {python tools/collect-rust-licenses.py --output "$windowsOutDir/Rust-NOTICE.txt" --target $rustTarget}
     # Explicit inputs exclude runtime session directories and pairing secrets.
-    Compress-Archive -LiteralPath output/windows/RDPPlus.exe,output/windows/rdpplus-host.exe,output/windows/rdpplus-signal.exe,output/windows/start-host.ps1,output/windows/WebRTC-NOTICE.txt,output/windows/Signal-NOTICE.txt,output/windows/NVENC-NOTICE.txt,output/windows/Rust-NOTICE.txt -DestinationPath $windowsPortable -Force
-    Copy-Item -LiteralPath $windowsPortable -Destination output/portable.zip
+    Compress-Archive -LiteralPath "$windowsOutDir/RDPPlus.exe","$windowsOutDir/rdpplus-host.exe","$windowsOutDir/rdpplus-signal.exe","$windowsOutDir/start-host.ps1","$windowsOutDir/WebRTC-NOTICE.txt","$windowsOutDir/Signal-NOTICE.txt","$windowsOutDir/NVENC-NOTICE.txt","$windowsOutDir/Rust-NOTICE.txt" -DestinationPath $windowsPortable -Force
+    if ($Arch -eq 'x64') {
+        Copy-Item -LiteralPath $windowsPortable -Destination output/portable.zip
+    }
     if (-not $InnoCompiler) {$InnoCompiler=(Get-Command ISCC -ErrorAction Stop).Source}
-    Invoke-Checked { & $InnoCompiler apps/windows-host/installer.iss }
+    Invoke-Checked { & $InnoCompiler "/DArch=$Arch" apps/windows-host/installer.iss }
+    if (-not (Test-Path -LiteralPath $windowsSetup -PathType Leaf)) { throw "Missing Windows installer $windowsSetup" }
+    Write-Host "Windows $Arch installer  $windowsSetup"
+    foreach ($package in @(@{ Path = $windowsSetup; Kind = 'installer' }, @{ Path = $windowsPortable; Kind = 'portable' })) {
+        if (-not (Test-Path -LiteralPath $package.Path -PathType Leaf)) { throw "Windows $($package.Kind) package was not produced: $($package.Path)" }
+        $installArtifacts.Add([pscustomobject]@{ platform = 'Windows'; version = $windowsVersion; architecture = $Arch; packageType = $package.Kind; file = $package.Path.Replace('\', '/'); sizeBytes = (Get-Item -LiteralPath $package.Path).Length; sha256 = (Get-FileHash -LiteralPath $package.Path -Algorithm SHA256).Hash.ToLowerInvariant() })
+    }
 }
 if ($Android) {
     if ((Get-FileHash -LiteralPath 'deps/android/zxing-core-3.5.3.jar' -Algorithm SHA256).Hash -ne '8D8064C1636FDAEF7189DD9055C7D59950A8940A12F2293956446EC3C109FD82') { throw 'ZXing dependency hash mismatch' }
@@ -137,6 +184,9 @@ if ($Android) {
     New-Item -ItemType Directory -Force -Path output/android | Out-Null
     Copy-Item -LiteralPath apps/android/app/build/outputs/apk/debug/app-debug.apk -Destination $androidDebugApk
     Copy-Item -LiteralPath apps/android/app/build/outputs/apk/release/app-release.apk -Destination $androidReleaseApk
+    Write-Host "Android release APK  $androidReleaseApk"
+    if (-not (Test-Path -LiteralPath $androidReleaseApk -PathType Leaf)) { throw "Android release package was not produced: $androidReleaseApk" }
+    $installArtifacts.Add([pscustomobject]@{ platform = 'Android'; version = $androidVersion; architecture = 'universal'; packageType = 'release-apk'; file = $androidReleaseApk.Replace('\', '/'); sizeBytes = (Get-Item -LiteralPath $androidReleaseApk).Length; sha256 = (Get-FileHash -LiteralPath $androidReleaseApk -Algorithm SHA256).Hash.ToLowerInvariant() })
     # Layout screenshots on the headless test emulator (debug-only preview screen); a problem only warns.
     if (-not $env:RDPPLUS_SKIP_ANDROID_SHOTS) {
         & powershell -NoProfile -ExecutionPolicy Bypass -File tools/android-ui-shots.ps1 -Apk $androidDebugApk
@@ -145,6 +195,19 @@ if ($Android) {
     }
 }
 if ($Windows -or $Android) {
-    $artifacts = @($androidReleaseApk, $windowsSetup, $windowsPortable) | Where-Object { Test-Path -LiteralPath $_ }
-    Get-FileHash -LiteralPath $artifacts -Algorithm SHA256 | Select-Object Path,Hash | ConvertTo-Json | Set-Content -Encoding utf8 output/SHA256.json
+    if ($installArtifacts.Count -eq 0) { throw 'No install packages were produced for the selected build targets' }
+    $manifest = [pscustomobject]@{ product = 'VeloDesk'; generatedAtUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'); packages = @($installArtifacts) }
+    $manifest | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 output/SHA256.json
+    $instructions = [System.Collections.Generic.List[string]]::new()
+    $instructions.Add('# VeloDesk manual installation packages')
+    $instructions.Add('')
+    $instructions.Add('Install only the package matching your device. SHA-256 hashes are recorded in SHA256.json.')
+    $instructions.Add('')
+    foreach ($package in $installArtifacts) {
+        $instructions.Add("- $($package.platform) $($package.architecture) $($package.packageType): $($package.file)")
+    }
+    $instructions.Add('')
+    $instructions.Add('Windows setup installs VeloDesk. Android users can open the release APK on the device and approve installation when Android prompts.')
+    $instructions | Set-Content -Encoding utf8 output/INSTALL-MANUALLY.txt
+    Get-Content output/INSTALL-MANUALLY.txt
 }

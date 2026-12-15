@@ -29,6 +29,8 @@ component HudAction inherits Rectangle {
 }
 
 export component SessionWindow inherits Window {
+    in property <image> brand-image;
+    icon: root.brand-image;
  title: "VeloDesk · " + root.device-name;
  background: #0c1211;
  default-font-family: "Microsoft YaHei UI";

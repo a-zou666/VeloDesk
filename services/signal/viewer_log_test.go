@@ -99,3 +99,61 @@ func TestViewerPrefs(t *testing.T) {
 		t.Fatal("recent timestamp not assigned")
 	}
 }
+func TestDiagnosticEventSelection(t *testing.T) {
+	for _, tag := range []string{"RDPT_ACTIVE", "RDPT_STOP", "RDPT_PATH_CHANGE", "RDPT_RECOVERED", "RDPT_FALLBACK_READY", "RDPT_RETRY", "ANOMALY_WEAK_NET"} {
+		if !diagnosticEvent("3456ms " + tag + " path=relay4") {
+			t.Errorf("missing event %s", tag)
+		}
+	}
+	for _, line := range []string{"3456ms RDPT_SAMPLE path=relay4", "3456ms RDPT_OFFER", "3456ms OTHER reason=RDPT_STOP"} {
+		if diagnosticEvent(line) {
+			t.Errorf("unexpected event %q", line)
+		}
+	}
+}
+
+func TestDiagnosticLogRotatesAtFileLimit(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 4, 10, 0, 0, 0, time.UTC)
+	path := filepath.Join(dir, "diag-logs", "diag-20261104.log")
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	old := strings.Repeat("x", diagLogFileMax)
+	if err := os.WriteFile(path, []byte(old), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendDiagLog(dir, "desktop", "device", []string{"RDPT_RECOVERED path=relay4"}, now); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) > diagLogFileMax || !strings.Contains(string(data), "RDPT_RECOVERED") || strings.Contains(string(data), "xxx") {
+		t.Fatalf("daily diagnostics were not bounded and rotated: bytes=%d", len(data))
+	}
+}
+
+func TestDiagnosticLogPrunesOldestBeforeTotalLimit(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 8, 10, 0, 0, 0, time.UTC)
+	logDir := filepath.Join(dir, "diag-logs")
+	if err := os.MkdirAll(logDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	oldest := filepath.Join(logDir, "diag-20261030.log")
+	if err := os.WriteFile(oldest, []byte(strings.Repeat("x", diagLogTotalMax)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendDiagLog(dir, "desktop", "device", []string{"RDPT_STOP path=relay4"}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(oldest); !os.IsNotExist(err) {
+		t.Fatalf("oldest log should be pruned, stat err=%v", err)
+	}
+	got, err := readDiagLogTail(dir, 10, now)
+	if err != nil || !strings.Contains(got, "RDPT_STOP") {
+		t.Fatalf("new diagnostics unavailable after quota prune: %q %v", got, err)
+	}
+}

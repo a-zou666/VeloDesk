@@ -48,7 +48,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
     private val bufferWatch = BufferWatch()
     private val videoStallWatch=VideoStallWatch()
     private val reconnectShown=AtomicBoolean(false)
-    /** The only automatic session marker: a small non-blocking pill. Desktop video is RDPT-only, so a picture stall is an RDPT stall. */
+    /** The only automatic session marker: a small non-blocking pill. */
     private fun markReconnecting(active:Boolean) {
         if(reconnectShown.getAndSet(active)!=active)reconnecting(active,RDPT_RECOVERING)
     }
@@ -56,9 +56,8 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         override fun run() {
             if(closed.get())return
             val now=android.os.SystemClock.elapsedRealtime()
-            // Only the pill follows decoder output (RDPT frames). The old "no decoder output -> restart WebRTC
-            // media" recovery is gone: the host keeps WebRTC video paused, so that silence is normal, and RDPT
-            // recovers itself (RdptVideo, retry policy below).
+            // Follow displayed video from either carrier. RDPT owns its recovery until
+            // RemoteSession explicitly resumes WebRTC desktop video.
             markReconnecting(videoStallWatch.reconnecting(now))
             main.postDelayed(this,100)
         }
@@ -310,9 +309,8 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
     private val sinkFrames = java.util.concurrent.atomic.AtomicLong()
     private val tracePeer=java.util.concurrent.atomic.AtomicLong()
     private val traceFirstSink=AtomicBoolean()
-    // RDPT (rdpt/RdptVideo.kt) is the only carrier of desktop video: the host pauses WebRTC video
-    // ("rdpt-strict") and WebRTC frames are never shown, so a late one cannot flash an older picture
-    // and the last RDPT frame stays on screen while RDPT recovers.
+    // RDPT is preferred. If its path fails, the host can resume WebRTC video and the viewer moves
+    // media to TURN/TCP while retaining the last rendered RDPT frame until the replacement arrives.
     private var rdpt: RdptVideo? = null
     private var rdptChannel: DataChannel? = null
     private var rdptPermitted = false
@@ -321,13 +319,59 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
     private var rdptEverActive = false
     private var rdptActiveSince = 0L
     private var rdptGaveUp = false
+    private var rdptFallbackActive = false
+    private var rdptFallbackSwitchPending = false
+    private var rdptFallbackSwitchAttempted = false
+    private var webrtcDesktopVideo = false
+    private var fallbackStaged = false
+    private val fallbackProbeTcp = Runnable {
+        if (!webrtcFallbackFrameSeen.get()) requestRdptFallbackSwitch()
+    }
+    private val webrtcFallbackFrameSeen = AtomicBoolean()
     private val rdptRetry = Runnable { startRdpt() }
     private val rdptOpenTimeout = Runnable { if(!closed.get()&&!open(rdptChannel)&&!rdptEverActive)rdptGiveUp("channel") }
-    private val renderSink = VideoSink { _ -> }   // WebRTC desktop frames are dropped; camera/mic uplink are not sinks
+    private val rdptFallbackTimeout = Runnable {
+        if (!closed.get() && rdptFallbackActive && !webrtcFallbackFrameSeen.get()) fallbackFailed("fallback_timeout")
+    }
+    private val renderSink = VideoSink { _ -> }   // The host keeps WebRTC desktop video paused while RDPT owns it.
+    private val fallbackFrameQueued = AtomicBoolean()
+    private val webrtcFallbackSink = VideoSink { frame ->
+        // Only the first decoded replacement frame may retire RDPT. Serialize the decision
+        // with timeout/cancel on the main thread, and keep the callback's texture alive.
+        if (webrtcFallbackFrameSeen.get()) present(frame)
+        else if (fallbackFrameQueued.compareAndSet(false, true)) {
+            frame.retain()
+            if (!main.post {
+                try {
+                    if (!closed.get() && !rdptGaveUp && rdptFallbackActive && webrtcDesktopVideo) {
+                        if (fallbackStaged && rdpt?.recoveredDuringHandover() == true) {
+                            cancelFallback()
+                        } else {
+                            webrtcFallbackFrameSeen.set(true)
+                            present(frame)
+                            main.removeCallbacks(rdptFallbackTimeout)
+                            main.removeCallbacks(fallbackProbeTcp)
+                            rdptFallbackSwitchPending = false
+                            if (fallbackStaged && !sendRdptControl("rdpt-fallback commit")) {
+                                rdptGiveUp("channel")
+                                return@post
+                            }
+                            rdpt?.stop("fallback_confirmed", false)
+                            diagnostics.event("RDPT_FALLBACK_FRAME media=${mediaPath.mode} switch=${restartMode ?: "idle"}")
+                        }
+                    }
+                } finally {
+                    frame.release()
+                    fallbackFrameQueued.set(false)
+                }
+            }) {
+                frame.release()
+                fallbackFrameQueued.set(false)
+            }
+        }
+    }
     private companion object {
         const val RDPT_RECOVERING = "抗丢包线路恢复中…"
-        /** Debug switch for the old WebRTC video statistics, media-path loss switching and buffer resets. */
-        const val WEBRTC_DESKTOP_VIDEO = false
     }
     private fun present(frame: VideoFrame) {
         if(closed.get())return
@@ -373,7 +417,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
                 }
                 // WebRTC video is paused by the host: its fps/loss/jitter-buffer numbers are meaningless and must
                 // not drive TCP switching (choosePath) or buffer resets.
-                if(!WEBRTC_DESKTOP_VIDEO) { previousVideo=null;return@post }
+                if(!webrtcFallbackFrameSeen.get()) { previousVideo=null;return@post }
                 if (video!=null) {
                     fun value(s:RTCStats?,name:String)=(s?.members?.get(name) as? Number)?.toDouble()
                     val old=previousVideo;val dt=if(old!=null)(video.timestampUs-old.timestampUs)/1e6 else 0.0
@@ -596,7 +640,11 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
                     when(val incoming=receiver.track()) {
                         is AudioTrack -> { audioTrack=incoming;incoming.setEnabled(audioEnabled);diagnostics.event("AUDIO_TRACK") }
                         is VideoTrack -> {
-                            if(track !== incoming) { track?.removeSink(renderSink);track=incoming;incoming.addSink(renderSink) }
+                            if(track !== incoming) {
+                                track?.removeSink(renderSink);track?.removeSink(webrtcFallbackSink)
+                                track=incoming
+                                incoming.addSink(if(webrtcDesktopVideo) webrtcFallbackSink else renderSink)
+                            }
                             diagnostics.event("VIDEO_TRACK")
                         }
                     }
@@ -816,7 +864,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         if (restartMode != null || !open(backupInput)) return
         when (action) {
             MediaPath.Action.TO_TCP -> { report("网络受限，正在切换到 TCP 线路…"); switchMedia("tcp", "loss") }
-            MediaPath.Action.TO_UDP -> switchMedia("udp", "retry")
+            MediaPath.Action.TO_UDP -> if (!rdptFallbackActive) switchMedia("udp", "retry")
             MediaPath.Action.NONE -> {}
         }
     }
@@ -994,7 +1042,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         try { oldAtx?.sender?.setTrack(null, false) } catch (_: Exception) {}
         track=null;audioTrack=null;pendingVideo=null;pendingAudio=null;pendingConnected=false
         mediaEvent("MEDIA_SINK_DETACH_BEGIN peer=$mediaPeerId")
-        oldVideo?.removeSink(renderSink)
+        oldVideo?.removeSink(renderSink);oldVideo?.removeSink(webrtcFallbackSink)
         oldAudio?.setEnabled(false)
         mediaEvent("MEDIA_SINK_DETACH_END peer=$mediaPeerId")
         val old = mediaPeer
@@ -1005,7 +1053,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         stressAwaitingDisplay=stressEnabled
         videoStallWatch.receiverStarted(android.os.SystemClock.elapsedRealtime())
         mediaEvent("MEDIA_SINK_ATTACH_BEGIN peer=$traceId")
-        track=nextVideo;nextVideo.addSink(renderSink)
+        track=nextVideo;nextVideo.addSink(if(webrtcDesktopVideo) webrtcFallbackSink else renderSink)
         audioTrack=nextAudio;nextAudio?.setEnabled(audioEnabled)
         mediaEvent("MEDIA_SINK_ATTACH_END peer=$traceId")
         previousVideo = null; trendBase = null; recentBase = null; bufferWatch.reset()
@@ -1021,6 +1069,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         mediaSwitchCount++
         mediaEvent("MEDIA_SWITCHED $mode peer=$traceId switches=$mediaSwitchCount")
         report(if (mode == "tcp") "已切换到 TCP 线路" else "已切回 UDP 线路")
+        resumeDeferredRdptFallbackSwitch()
     }
     private fun restartFailed(reason: String) {
         checkMainThread()
@@ -1038,6 +1087,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         // A failing reset must not be retried on every 500 ms stats tick.
         bufferWatch.failed(android.os.SystemClock.elapsedRealtime())
         if(failedPeer != null)disposeMediaPeer(failedPeer,failedId,"pending")
+        resumeDeferredRdptFallbackSwitch()
         // Without media the backup keeps input alive; keep trying to bring media back.
         val carrier = mediaPeer ?: peer
         val state = carrier?.iceConnectionState()
@@ -1095,7 +1145,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
             } catch (e: Exception) { diagnostics.event("SIGNAL_ERROR ${e.javaClass.simpleName}");connectionException(e) }
         }
     }
-    /** Host capability 64: desktop video over RDPT, the self-built UDP transport. There is no WebRTC video fallback. */
+    /** Host capability 64 enables RDPT, with an explicit host-resume handshake for WebRTC fallback. */
     fun enableRdptCapability() {
         if(closed.get()||rdptPermitted)return
         rdptPermitted=true
@@ -1106,7 +1156,10 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
                     diagnostics.event("RDPT_CHANNEL_STATE ${dc.state()}")
                     when(dc.state()) {
                         DataChannel.State.OPEN -> startRdpt()
-                        DataChannel.State.CLOSED -> { val r=rdpt; if(r!=null)r.stop("channel_closed",false) else rdptGiveUp("channel_closed") }
+                        DataChannel.State.CLOSED -> {
+                            if (webrtcDesktopVideo) diagnostics.event("RDPT_CHANNEL_CLOSED media=webrtc")
+                            else { val r=rdpt; if(r!=null)r.stop("channel_closed",false) else rdptGiveUp("channel_closed") }
+                        }
                         else -> {}
                     }
                 } }}
@@ -1114,7 +1167,15 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
                     if(buffer.binary||buffer.data.remaining()>8192)return
                     val bytes=ByteArray(buffer.data.remaining());buffer.data.get(bytes)
                     val text=String(bytes,Charsets.UTF_8)
-                    main.post{ if(!closed.get())rdpt?.control(text) }
+                    main.post {
+                        if (closed.get()) return@post
+                        when (text) {
+                            "rdpt-fallback-ready" -> rdptFallbackReady(false)
+                            "rdpt-fallback-ready staged" -> rdptFallbackReady(true)
+                            "rdpt-fallback-rejected" -> if (rdptFallbackActive && !webrtcFallbackFrameSeen.get()) fallbackFailed("fallback_rejected")
+                            else -> rdpt?.control(text)
+                        }
+                    }
                 }
             })
             // The channel can turn OPEN before the observer is registered (the SCTP transport is already up),
@@ -1135,19 +1196,27 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         if(closed.get()||rdptGaveUp)return
         rdptGaveUp=true
         main.removeCallbacks(rdptRetry)
+        main.removeCallbacks(rdptOpenTimeout)
+        main.removeCallbacks(rdptFallbackTimeout)
+        main.removeCallbacks(fallbackProbeTcp)
+        rdptFallbackSwitchPending = false
+        val ended = rdpt; rdpt = null; rdptActiveSince = 0L
+        ended?.stop(reason, true)
         diagnostics.event("RDPT_GIVE_UP reason=$reason ever_active=$rdptEverActive failures=$rdptFailures attempts=$rdptAttempt")
         failure(RdptPolicy.message(reason))
     }
     private fun startRdpt() {
-        if(closed.get()||rdptGaveUp||rdpt!=null)return
+        if(closed.get()||rdptGaveUp||rdptFallbackActive||rdpt!=null)return
         main.removeCallbacks(rdptRetry)
+        main.removeCallbacks(rdptOpenTimeout)
         if(!open(rdptChannel)){rdptGiveUp("channel");return}
         rdptAttempt++
         diagnostics.event("RDPT_BEGIN attempt=$rdptAttempt failures=$rdptFailures ever_active=$rdptEverActive")
         rdpt=RdptVideo(appContext,egl.eglBaseContext,diagnostics,main,ice?.urls?:emptyList(),
             send={ text -> val dc=rdptChannel; dc!=null&&open(dc)&&dc.send(DataChannel.Buffer(java.nio.ByteBuffer.wrap(text.toByteArray(Charsets.UTF_8)),false)) },
             relay=ice?.let { i -> RdptVideo.Relay(i.rdptRelay.mapNotNull { dev.rdpplus.client.rdpt.RdptRelay.parseEntry(it) },i.username,i.password) },
-            present={ frame -> present(frame) },
+            present={ frame -> if (!webrtcFallbackFrameSeen.get()) present(frame) },
+            prepareFallback={ reason -> fallbackRdpt(reason, true) },
             changed={ active, reason -> rdptChanged(active,reason) },
             forceRelayOnly=pairing?.relayOnly == true)
         rdpt?.begin()
@@ -1156,6 +1225,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
     private fun rdptChanged(active:Boolean,reason:String) {
         val now=android.os.SystemClock.elapsedRealtime()
         if(active) {
+            if (closed.get() || rdptGaveUp || webrtcFallbackFrameSeen.get()) return
             if(rdptActiveSince==0L){rdptActiveSince=now;rdptEverActive=true}
             return
         }
@@ -1165,12 +1235,91 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         if(rdptActiveSince!=0L&&now-rdptActiveSince>=RdptPolicy.STABLE_MS)rdptFailures=0
         rdptActiveSince=0L
         if(reason=="channel_closed"){rdptGiveUp(reason);return}
+        if (rdptFallbackActive) return
         rdptFailures++
+        if (RdptPolicy.shouldFallbackToWebrtc(rdptEverActive, rdptFailures, reason)) {
+            fallbackRdpt(reason)
+            return
+        }
         val delay=RdptPolicy.nextDelayMs(rdptEverActive,rdptFailures,reason)
         if(delay==null){rdptGiveUp(reason);return}
         diagnostics.event("RDPT_RETRY in_ms=$delay attempt=${rdptAttempt+1} failures=$rdptFailures reason=$reason ever_active=$rdptEverActive")
         if(!rdptEverActive)report("抗丢包线路建立中，正在重试…")
         main.postDelayed(rdptRetry,delay)
+    }
+    private fun sendRdptControl(text: String): Boolean {
+        val dc = rdptChannel ?: return false
+        return open(dc) && dc.send(DataChannel.Buffer(java.nio.ByteBuffer.wrap(text.toByteArray(Charsets.UTF_8)), false))
+    }
+    private fun cancelFallback() {
+        if (!sendRdptControl("rdpt-fallback cancel")) { rdptGiveUp("channel"); return }
+        main.removeCallbacks(rdptFallbackTimeout)
+        main.removeCallbacks(fallbackProbeTcp)
+        rdptFallbackActive = false
+        rdptFallbackSwitchPending = false
+        rdptFallbackSwitchAttempted = false
+        fallbackStaged = false
+        if (webrtcDesktopVideo) {
+            webrtcDesktopVideo = false
+            track?.removeSink(webrtcFallbackSink)
+            track?.addSink(renderSink)
+        }
+        rdpt?.cancelHandover()
+        diagnostics.event("RDPT_FALLBACK_CANCEL reason=rdpt_recovered")
+    }
+    private fun fallbackFailed(reason: String) {
+        if (rdpt?.recoveredDuringHandover() == true) cancelFallback() else rdptGiveUp(reason)
+    }
+    private fun fallbackRdpt(reason: String, prepare: Boolean = false) {
+        if (closed.get() || rdptFallbackActive) return
+        rdptFallbackActive = true
+        main.removeCallbacks(rdptRetry)
+        main.removeCallbacks(rdptOpenTimeout)
+        diagnostics.event("RDPT_FALLBACK_BEGIN reason=$reason failures=$rdptFailures")
+        val sent = sendRdptControl(if (prepare) "rdpt-fallback prepare" else "rdpt-fallback")
+        if (!sent) { rdptGiveUp("channel"); return }
+        report("抗丢包线路持续异常，正在启用备用视频线路…")
+        // A route change already in progress has its own 15 second deadline. Give that
+        // transaction time to settle before declaring the fallback itself unavailable.
+        val timeoutMs = RdptPolicy.FALLBACK_TIMEOUT_MS + if (!prepare && restartMode != null) 15_000L else 0L
+        diagnostics.event("RDPT_FALLBACK_WAIT timeout_ms=$timeoutMs media_switch=${restartMode ?: "idle"}")
+        main.postDelayed(rdptFallbackTimeout, timeoutMs)
+    }
+    private fun rdptFallbackReady(staged: Boolean) {
+        if (closed.get() || !rdptFallbackActive || rdptGaveUp || webrtcDesktopVideo) return
+        fallbackStaged = staged
+        if (staged && rdpt?.recoveredDuringHandover() == true) { cancelFallback(); return }
+        webrtcDesktopVideo = true
+        diagnostics.event("RDPT_FALLBACK_READY staged=$staged")
+        track?.removeSink(renderSink)
+        track?.addSink(webrtcFallbackSink)
+        // A working WebRTC carrier may already be ready. Only negotiate another PC if
+        // it cannot deliver a frame promptly or subsequent media stats warrant it.
+        main.postDelayed(fallbackProbeTcp, 700L)
+    }
+    private fun requestRdptFallbackSwitch() {
+        if (closed.get() || !rdptFallbackActive || !webrtcDesktopVideo || rdptFallbackSwitchAttempted || webrtcFallbackFrameSeen.get()) return
+        if (mediaPath.mode == "tcp") {
+            rdptFallbackSwitchPending = false
+            diagnostics.event("RDPT_FALLBACK_MEDIA_ALREADY_TCP")
+            return
+        }
+        if (restartMode != null) {
+            rdptFallbackSwitchPending = true
+            diagnostics.event("RDPT_FALLBACK_SWITCH_DEFERRED media_switch=$restartMode")
+            return
+        }
+        if (!open(backupSignal) && !open(signal)) {
+            diagnostics.event("RDPT_FALLBACK_PRIMARY reason=signal_unavailable")
+            return
+        }
+        rdptFallbackSwitchPending = false
+        rdptFallbackSwitchAttempted = true
+        diagnostics.event("RDPT_FALLBACK_SWITCH_BEGIN from=${mediaPath.mode} to=tcp")
+        switchMedia("tcp", "rdpt_fallback", true)
+    }
+    private fun resumeDeferredRdptFallbackSwitch() {
+        if (rdptFallbackSwitchPending) main.post { requestRdptFallbackSwitch() }
     }
     /** True once RDPT is showing frames. */
     fun rdptActive()=rdptActiveSince!=0L
@@ -1265,7 +1414,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         main.removeCallbacks(backupRetry)
         main.removeCallbacks(restartTimeout)
         main.removeCallbacks(videoStallTick)
-        main.removeCallbacks(rdptRetry);main.removeCallbacks(rdptOpenTimeout)
+        main.removeCallbacks(rdptRetry);main.removeCallbacks(rdptOpenTimeout);main.removeCallbacks(rdptFallbackTimeout);main.removeCallbacks(fallbackProbeTcp)
         main.removeCallbacks(stressTick)
         stressEnabled=false
         iceGrace.clear()
@@ -1293,7 +1442,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         track=null;audioTrack=null;pendingVideo=null;pendingAudio=null
         pendingMedia=null;mediaPeer=null;pendingConnected=false;restartMode=null;mediaRequests.clear()
         mediaEvent("MEDIA_SINK_DETACH_BEGIN peer=$mediaPeerId role=close")
-        oldVideo?.removeSink(renderSink)
+        oldVideo?.removeSink(renderSink);oldVideo?.removeSink(webrtcFallbackSink)
         oldAudio?.setEnabled(false)
         mediaEvent("MEDIA_SINK_DETACH_END peer=$mediaPeerId role=close")
         if(pending != null)disposeMediaPeer(pending,pendingId,"pending")

@@ -191,7 +191,7 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
     // the image; then a 10 FPS keepalive bounds keyframe recovery while idle.
     const auto refine=std::chrono::milliseconds(300),keepalive=std::chrono::milliseconds(100);
     webrtc::scoped_refptr<D3DFrame> last;clock::time_point last_change{},last_sent{},next{};
-    auto lost_since=clock::time_point{};int applied_level=0;
+    auto lost_since=clock::time_point{};auto convert_since=clock::time_point{};bool convert_pending=false;int64_t pending_capture_us=0;int applied_level=0;
     auto emit=[&](const webrtc::scoped_refptr<D3DFrame>& frame,int64_t captured_us){
       broadcaster_.OnFrame(webrtc::VideoFrame::Builder().set_video_frame_buffer(frame).set_timestamp_us(captured_us).set_rotation(webrtc::kVideoRotation_0).build());
       // Keep a fixed cadence while frames flow; restart it after an idle gap.
@@ -199,22 +199,36 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
       frames++;last_sent=clock::now();next+=interval;if(next<last_sent)next=last_sent+interval;
     };
     while(!stopping_){
-      if(last)std::this_thread::sleep_until(next);
-      if(int level=scale_step(gpu.width,gpu.height);level!=applied_level){
+      if(last&&!convert_pending)std::this_thread::sleep_until(next);
+      // Retain the copied desktop and output slot across retries, including the
+      // last update before the desktop goes idle. Resize only between frames.
+      if(int level=convert_pending?applied_level:scale_step(gpu.width,gpu.height);level!=applied_level){
         // Only the encoded size changes; geometry_ stays the full capture size.
         if(gpu.resize(rp::ScaleLadder::width(gpu.width,level),rp::ScaleLadder::width(gpu.height,level))){
           applied_level=level;
           // Re-send the current image at the new size so an idle desktop does not keep the old one.
-          if(last)if(auto frame=gpu.convert()){last=frame;emit(frame,webrtc::TimeMicros());}
+          if(last){
+            convert_pending=true;convert_since=clock::now();pending_capture_us=webrtc::TimeMicros();
+          }
         }else{std::cout<<"SCALE resize_failed level="<<level<<'\n';ladder_->hold(applied_level);}
       }
       auto now=clock::now();
+      if(convert_pending){
+        if(auto frame=gpu.convert(std::chrono::milliseconds(2))){
+          last=frame;last_change=clock::now();emit(frame,pending_capture_us);
+          convert_pending=false;convert_since={};lost_since={};
+        }else if(gpu.failed()||now-convert_since>std::chrono::seconds(2)){
+          std::cout<<"CAPTURE cpu reason=conversion_failed\n";return false;
+        }else{
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        continue;
+      }
       auto due=!last?now+std::chrono::milliseconds(50):now-last_change<refine?now:last_sent+keepalive;
       auto wait=std::clamp<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(due-now).count(),0,50);
       auto result=gpu.acquire(UINT(wait));
       if(result==GpuDesktop::Result::changed||(bench&&last&&result!=GpuDesktop::Result::lost&&result!=GpuDesktop::Result::error)){
-        const int64_t captured=webrtc::TimeMicros();lost_since={};
-        if(auto frame=gpu.convert()){last=frame;last_change=clock::now();emit(frame,captured);}
+        convert_since=clock::now();convert_pending=true;pending_capture_us=webrtc::TimeMicros();
         continue;
       }
       if(result==GpuDesktop::Result::lost||result==GpuDesktop::Result::error){
@@ -857,7 +871,11 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   bool apply_quality(const webrtc::scoped_refptr<webrtc::PeerConnectionInterface>& pc,const webrtc::scoped_refptr<webrtc::RtpSenderInterface>& sender,int startup=0,bool key=false){
     auto params=sender->GetParameters();auto quality=desktop_->quality();
     webrtc::BitrateSettings bitrate;bitrate.start_bitrate_bps=startup?startup:rp::start_bitrate(quality);bitrate.max_bitrate_bps=quality.bitrate;if(rp::min_bitrate_bps>0)bitrate.min_bitrate_bps=std::min(rp::min_bitrate_bps,quality.bitrate);pc->SetBitrate(bitrate);
-    for(auto& encoding:params.encodings){encoding.max_bitrate_bps=quality.bitrate;encoding.max_framerate=quality.fps;encoding.request_key_frame=rdpt_strict_?false:key;if(rdpt_strict_)encoding.active=false;}
+    for(auto& encoding:params.encodings){
+      encoding.max_bitrate_bps=quality.bitrate;encoding.max_framerate=quality.fps;
+      encoding.request_key_frame=!pause_webrtc_video()&&key;
+      if(rdpt_strict_||rdpt_video_)encoding.active=!pause_webrtc_video();
+    }
     params.degradation_preference=webrtc::DegradationPreference::MAINTAIN_RESOLUTION;
     auto error=sender->SetParameters(params);if(!error.ok())std::cerr<<"Video parameters: "<<error.message()<<'\n';
     return error.ok();
@@ -939,12 +957,12 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     if(pending_ && pending_->parameters_ready.exchange(false)) {
       if(!apply_quality(pending_->pc,pending_->video,pending_->startup))fail("media_start_parameters_failed");
       // A media connection made later in a strict session starts with its video sender paused (set_video_active runs again at MEDIA_ACTIVE).
-      else if(rdpt_strict_)set_video_active(pending_->video,false);
+      else if(pause_webrtc_video())set_video_active(pending_->video,false);
     }
     if(media_ && media_->key_requested) {
       media_->key_requested=false;
       if(!apply_quality(media_->pc,media_->video,media_->startup,true))fail("media_keyframe_failed");
-      else if(rdpt_strict_)set_video_active(media_->video,false);
+      else if(pause_webrtc_video())set_video_active(media_->video,false);
       std::cout<<"MEDIA_IDR_REQUEST receiver request="<<(media_->request?std::to_string(*media_->request):"legacy")<<'\n';
     }
     if(!pending_||!pending_->connected)return;
@@ -972,7 +990,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     }
     std::cout<<"MEDIA_ACTIVE "<<(media_->tcp?"tcp":"udp")<<'\n';
     // RDPT keeps carrying video across WebRTC path changes; the new link stays paused.
-    if(rdpt_video_||rdpt_strict_)set_video_active(media_->video,false);
+    if(pause_webrtc_video())set_video_active(media_->video,false);
   }
   bool set_video_active(const webrtc::scoped_refptr<webrtc::RtpSenderInterface>& s,bool active){
     if(!s)return false;
@@ -980,8 +998,24 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     auto r=s->SetParameters(params);if(!r.ok())std::cerr<<"Video pause: "<<r.message()<<'\n';return r.ok();
   }
   void rdpt_send(const std::string& text){if(open(rdpt_channel_))rdpt_channel_->Send(webrtc::DataBuffer(text));}
+  bool pause_webrtc_video() const { return (rdpt_strict_||rdpt_video_)&&!fallback_deadline_; }
+  bool set_fallback_video(bool active){
+    bool ok=set_video_active(media_?media_->video:sender_,active);
+    // A pending peer without negotiated encodings will inherit the state in apply_quality.
+    if(pending_&&!pending_->video->GetParameters().encodings.empty())
+      ok=set_video_active(pending_->video,active)&&ok;
+    return ok;
+  }
+  void cancel_fallback(const char* reason){
+    if(!fallback_deadline_)return;
+    fallback_deadline_=0;
+    if(!set_fallback_video(false))fail("fallback_pause_failed");
+    std::cout<<"RDPT_FALLBACK cancelled="<<reason<<'\n';
+  }
   void stop_rdpt(const std::string& reason,bool tell){
     if(!rdpt_)return;
+    // A terminal encoder failure during handover must leave the resumed sender running.
+    if(fallback_deadline_){fallback_deadline_=0;rdpt_strict_=false;}
     // Strict sessions have no WebRTC video to measure: a rebuilt attempt starts near the last RDPT rate, not at the 3 Mbps floor.
     if(rdpt_strict_&&rdpt_->streaming())stable_start_->store(int(uint64_t(rdpt_->rate_bps())*4/5));
     rdpt_->stop();rdpt_.reset();rdpt_start_wanted_=false;
@@ -997,6 +1031,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     for(auto& text:inbox){
       const auto kind=rp::rdpt::control_kind(text);
       if(kind=="rdpt-offer"){
+        cancel_fallback("reoffer");
         stop_rdpt("reoffer",false);
         auto offer=rp::rdpt::decode_offer(text);
         if(!offer||failed){rdpt_send("rdpt-reject invalid_offer");std::cout<<"RDPT_REJECT invalid_offer\n";continue;}
@@ -1004,7 +1039,8 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
         std::vector<std::pair<std::string,uint16_t>> stun;
         for(const auto& url:ice_.urls)if(auto s=rp::rdpt::stun_server_from_url(url);s&&std::find(stun.begin(),stun.end(),*s)==stun.end())stun.push_back(*s);
         const auto max_bps=uint32_t(std::max(1000000,quality.bitrate));
-        const auto start=std::min<uint32_t>(max_bps,uint32_t(std::max(3000000,stable_start_->load())));
+        const auto recovered_start=uint32_t(std::max(0,stable_start_->load()));
+        const auto start=rp::rdpt::rdpt_start_rate_bps(max_bps,recovered_start);
         RdptRelaySetup relay;relay.only=ice_.relay_only;
         if(offer->relay&&!ice_.username.empty()){
           // Only relays on this host's own TURN server/port: a client cannot point the host elsewhere.
@@ -1022,14 +1058,46 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
         if(!rdpt_strict_){rdpt_strict_=true;set_video_active(media_?media_->video:sender_,false);if(pending_)set_video_active(pending_->video,false);path_fps=240;path_bps=0;std::cout<<"RDPT_STRICT webrtc_video=paused\n";}
       }else if(kind=="rdpt-active"){
         if(rdpt_&&rdpt_->streaming()&&!rdpt_video_){
-          rdpt_video_=true;set_video_active(media_?media_->video:sender_,false);path_fps=240;path_bps=0;
+          rdpt_video_=true;if(pause_webrtc_video())set_video_active(media_?media_->video:sender_,false);path_fps=240;path_bps=0;
           std::cout<<"RDPT_ACTIVE webrtc_video=paused path="<<rdpt_->peer()<<'\n';
         }
       }else if(kind=="rdpt-second"){
         if(auto cands=rp::rdpt::decode_second(text);cands&&rdpt_){rdpt_->second_network(*cands);std::cout<<"RDPT_SECOND candidates="<<cands->size()<<'\n';}
+      }else if(text=="rdpt-fallback prepare"&&rdpt_&&rdpt_->streaming()){
+        // Only an upgraded viewer sends prepare. Keep RDPT alive until its WebRTC
+        // decoder confirms a frame. A lost commit cannot leave two encoders running.
+        if(!fallback_deadline_)fallback_deadline_=now_ms()+12000;
+        if(set_fallback_video(true)){
+          rdpt_send("rdpt-fallback-ready staged");
+          std::cout<<"RDPT_FALLBACK prepared\n";
+        }else{
+          cancel_fallback("sender");
+          rdpt_send("rdpt-fallback-rejected");
+        }
+      }else if(text=="rdpt-fallback cancel"){
+        cancel_fallback("recovered");
+      }else if(text=="rdpt-fallback commit"){
+        if(fallback_deadline_){
+          fallback_deadline_=0;
+          // Do not request a second key frame after the first decoded frame.
+          stop_rdpt("fallback_confirmed",false);
+          rdpt_strict_=false;
+          std::cout<<"RDPT_FALLBACK committed\n";
+        }
+      }else if(text=="rdpt-fallback"||text=="rdpt-fallback prepare"){
+        rdpt_strict_=false;
+        if(rdpt_)stop_rdpt("client_fallback",false);
+        const auto active=set_fallback_video(true);
+        path_fps=240;path_bps=0;
+        rdpt_send(active?"rdpt-fallback-ready":"rdpt-fallback-rejected");
+        std::cout<<"RDPT_FALLBACK video="<<(active?"ready":"unavailable")<<'\n';
       }else if(kind=="rdpt-stop"){
         stop_rdpt("client_"+rdpt_reason(text.size()>10?text.substr(10):""),false);
       }
+    }
+    if(fallback_deadline_&&now_ms()>=fallback_deadline_){
+      cancel_fallback("timeout");
+      rdpt_send("rdpt-fallback-rejected");
     }
     if(!rdpt_)return;
     if(auto answer=rdpt_->take_answer())rdpt_send(*answer);
@@ -1061,6 +1129,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   std::vector<std::string> rdpt_inbox_;
   std::unique_ptr<RdptHost> rdpt_;
   bool require_rdpt_=false,rdpt_video_=false,rdpt_start_wanted_=false,rdpt_strict_=false;
+  int64_t fallback_deadline_=0;
   std::mutex signal_mutex_;std::vector<std::pair<webrtc::scoped_refptr<webrtc::DataChannelInterface>,std::string>> signals_,replies_;
   int64_t media_lost_at_=0,rate_logged_=0,welcomed_at_=0;
   std::mutex input_mutex_,answer_mutex_;std::string answer_;

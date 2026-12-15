@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,23 @@ const (
 )
 
 var diagLogMu sync.Mutex
+
+// Mirror transitions, not periodic samples. A stop alone does not distinguish
+// a recovered stall, a new attempt, a path change and a video fallback.
+func diagnosticEvent(line string) bool {
+	for _, field := range strings.Fields(line) {
+		switch field {
+		case "RDPT_ACTIVE", "RDPT_STOP", "RDPT_SUSPECT", "RDPT_RECOVERED", "RDPT_PATH_CHANGE",
+			"RDPT_RETRY", "RDPT_GIVE_UP", "RDPT_SEVERE_NET",
+			"RDPT_FALLBACK_BEGIN", "RDPT_FALLBACK_READY", "RDPT_FALLBACK_PRIMARY", "RDPT_FALLBACK_FRAME":
+			return true
+		}
+		if strings.HasPrefix(field, "ANOMALY_") {
+			return true
+		}
+	}
+	return false
+}
 
 var (
 	ipv4Pattern = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b`)
@@ -53,65 +71,36 @@ func safeDiagLabel(value string, max int) string {
 	return string(runes)
 }
 
-func pruneDiagLogs(directory, keep string, now time.Time) error {
-	entries, err := os.ReadDir(directory)
+// Reserve today's post-write size before pruning. Waiting until the current
+// directory size exceeds the cap would lock out all new data at exactly 16 MiB.
+func pruneDiagLogs(directory, keep string, now time.Time, nextSize int64) error {
+	entries, err := os.ReadDir(directory) // sorted by name, oldest date first
 	if err != nil {
 		return err
 	}
-	names := make([]string, 0, len(entries))
+	var older []os.FileInfo
+	total := nextSize
 	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasPrefix(entry.Name(), "diag-") && strings.HasSuffix(entry.Name(), ".log") {
-			names = append(names, entry.Name())
+		name := entry.Name()
+		if entry.IsDir() || name == keep || !strings.HasPrefix(name, "diag-") || !strings.HasSuffix(name, ".log") {
+			continue
 		}
-	}
-	sort.Strings(names)
-	var total int64
-	sizes := map[string]int64{}
-	cutoff := now.AddDate(0, 0, -diagLogDays).Format("20060102")
-	for _, name := range names {
-		info, e := os.Stat(filepath.Join(directory, name))
-		if e != nil {
-			return e
-		}
-		sizes[name] = info.Size()
-		total += info.Size()
-	}
-	remove := func(name string) error {
-		if err := os.Remove(filepath.Join(directory, name)); err != nil {
+		info, err := entry.Info()
+		if err != nil {
 			return err
 		}
-		total -= sizes[name]
-		delete(sizes, name)
-		for i, candidate := range names {
-			if candidate == name {
-				names = append(names[:i], names[i+1:]...)
-				break
-			}
-		}
-		return nil
+		total += info.Size()
+		older = append(older, info)
 	}
-	for _, name := range append([]string(nil), names...) {
-		date := strings.TrimSuffix(strings.TrimPrefix(name, "diag-"), ".log")
-		if name != keep && date < cutoff {
-			if err := remove(name); err != nil {
-				return err
-			}
-		}
-	}
-	for len(names) > diagLogDays || total > diagLogTotalMax {
-		oldest := ""
-		for _, name := range names {
-			if name != keep {
-				oldest = name
-				break
-			}
-		}
-		if oldest == "" {
+	cutoff := "diag-" + now.AddDate(0, 0, 1-diagLogDays).Format("20060102") + ".log"
+	for i, info := range older {
+		if info.Name() >= cutoff && len(older)-i < diagLogDays && total <= diagLogTotalMax {
 			break
 		}
-		if err := remove(oldest); err != nil {
+		if err := os.Remove(filepath.Join(directory, info.Name())); err != nil {
 			return err
 		}
+		total -= info.Size()
 	}
 	return nil
 }
@@ -131,14 +120,6 @@ func appendDiagLog(dir, source, device string, lines []string, now time.Time) er
 	}
 	file := "diag-" + now.Format("20060102") + ".log"
 	path := filepath.Join(directory, file)
-	if err := pruneDiagLogs(directory, file, now); err != nil {
-		return err
-	}
-	if info, err := os.Stat(path); err == nil && info.Size() >= diagLogFileMax {
-		return nil
-	} else if err != nil && !os.IsNotExist(err) {
-		return err
-	}
 	source, device = safeDiagLabel(source, 32), safeDiagLabel(device, 48)
 	var b strings.Builder
 	for _, line := range lines {
@@ -159,25 +140,34 @@ func appendDiagLog(dir, source, device string, lines []string, now time.Time) er
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if info != nil && info.Size()+int64(b.Len()) > diagLogFileMax {
-		return nil
+	nextSize := int64(b.Len())
+	if info != nil {
+		nextSize += info.Size()
 	}
-	var total int64
-	entries, err := os.ReadDir(directory)
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasPrefix(entry.Name(), "diag-") && strings.HasSuffix(entry.Name(), ".log") {
-			st, e := os.Stat(filepath.Join(directory, entry.Name()))
-			if e != nil {
-				return e
-			}
-			total += st.Size()
+	// Preserve the newest complete rows. Leave space for more uploads so
+	// we do not have to compact on every request once the daily file fills.
+	if nextSize > diagLogFileMax {
+		old, err := os.ReadFile(path)
+		if err != nil {
+			return err
 		}
+		cut := len(old) - min(3*diagLogFileMax/4, diagLogFileMax-b.Len())
+		if i := bytes.IndexByte(old[cut:], '\n'); i >= 0 {
+			old = old[cut+i+1:]
+		} else {
+			old = nil
+		}
+		data := append(old, b.String()...)
+		if err := pruneDiagLogs(directory, file, now, int64(len(data))); err != nil {
+			return err
+		}
+		if err := os.WriteFile(path+".new", data, 0644); err != nil {
+			return err
+		}
+		return replacePrivateFile(path+".new", path)
 	}
-	if total+int64(b.Len()) > diagLogTotalMax {
-		return nil
+	if err := pruneDiagLogs(directory, file, now, nextSize); err != nil {
+		return err
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
 	if err != nil {
@@ -194,6 +184,8 @@ func appendDiagLog(dir, source, device string, lines []string, now time.Time) er
 }
 
 func readDiagLogTail(dir string, maxLines int, now time.Time) (string, error) {
+	diagLogMu.Lock()
+	defer diagLogMu.Unlock()
 	if maxLines < 1 {
 		maxLines = 1
 	}
@@ -208,7 +200,7 @@ func readDiagLogTail(dir string, maxLines int, now time.Time) (string, error) {
 		}
 		return "", err
 	}
-	cutoff := now.AddDate(0, 0, -diagLogDays).Format("20060102")
+	cutoff := now.AddDate(0, 0, 1-diagLogDays).Format("20060102")
 	names := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		if !entry.IsDir() && strings.HasPrefix(entry.Name(), "diag-") && strings.HasSuffix(entry.Name(), ".log") {

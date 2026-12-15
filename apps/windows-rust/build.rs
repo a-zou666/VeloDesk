@@ -9,9 +9,9 @@ fn main() {
     assert_eq!(version.trim(), env::var("CARGO_PKG_VERSION").unwrap());
     println!("cargo:rustc-env=RDPPLUS_VERSION={}", version.trim());
     println!("cargo:rerun-if-changed=VERSION");
-    println!("cargo:rerun-if-changed=../windows-host/RDPPlus.ico");
+    println!("cargo:rerun-if-changed=VeloDesk.ico");
     let icon = root
-        .join("../windows-host/RDPPlus.ico")
+        .join("VeloDesk.ico")
         .canonicalize()
         .unwrap()
         .display()
@@ -20,8 +20,30 @@ fn main() {
         .replace("//?/", "");
     let canonical = root.join("../..").canonicalize().unwrap();
     let repository = PathBuf::from(canonical.to_string_lossy().trim_start_matches("\\\\?\\"));
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| "x86_64".to_string());
+    let is_arm64 = target_arch == "aarch64";
+    let cl_rel = if is_arm64 {
+        "deps/msvc/VC/Tools/MSVC/14.44.35207/bin/Hostx64/arm64/cl.exe"
+    } else {
+        "deps/msvc/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/cl.exe"
+    };
+    let webrtc_root = if is_arm64 {
+        repository.join("deps/webrtc-arm64")
+    } else {
+        repository.join("deps/webrtc")
+    };
+    let webrtc_lib_dir = if webrtc_root.join("release/webrtc.lib").exists() {
+        webrtc_root.join("release")
+    } else {
+        webrtc_root.join("lib")
+    };
+    let msvc_lib_dir = if is_arm64 {
+        repository.join("deps/msvc/VC/Tools/MSVC/14.44.35207/lib/arm64")
+    } else {
+        repository.join("deps/msvc/VC/Tools/MSVC/14.44.35207/lib/x64")
+    };
     cc::Build::new()
-        .compiler(repository.join("deps/msvc/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/cl.exe"))
+        .compiler(repository.join(cl_rel))
         .cpp(true)
         .static_crt(true)
         .warnings(false)
@@ -35,21 +57,19 @@ fn main() {
         .define("WIN32_LEAN_AND_MEAN", None)
         .define("_CRT_SECURE_NO_WARNINGS", None)
         .include(repository.join("core/include"))
-        .include(repository.join("deps/webrtc/include"))
-        .include(repository.join("deps/webrtc/include/third_party/abseil-cpp"))
-        .include(repository.join("deps/webrtc/include/third_party/libyuv/include"))
+        .include(webrtc_root.join("include"))
+        .include(webrtc_root.join("include/third_party/abseil-cpp"))
+        .include(webrtc_root.join("include/third_party/libyuv/include"))
         .file(root.join("viewer-core/viewer.cpp"))
         .compile("rdpplus_viewer");
     println!(
         "cargo:rustc-link-search=native={}",
-        repository.join("deps/webrtc/release").display()
+        webrtc_lib_dir.display()
     );
     println!("cargo:rustc-link-lib=static=webrtc");
     println!(
         "cargo:rustc-link-search=native={}",
-        repository
-            .join("deps/msvc/VC/Tools/MSVC/14.44.35207/lib/x64")
-            .display()
+        msvc_lib_dir.display()
     );
     for library in [
         "winhttp",
@@ -89,6 +109,7 @@ fn main() {
         "viewer-core/json.hpp",
         "viewer-core/mf_decoder.hpp",
         "viewer-core/rdpt_viewer.hpp",
+        "viewer-core/rdpt_fallback_policy.hpp",
         "../../core/include/rdpplus/rdpt/udp_link.hpp",
         "../../core/include/rdpplus/rdpt/relay.hpp",
         "../../core/include/rdpplus/rdpt/control.hpp",
@@ -109,7 +130,7 @@ fn main() {
     }
     let rc = out.join("rdpplus.rc");
     let res = out.join("rdpplus.res");
-    fs::write(&rc,format!("1 ICON \"{icon}\"\n1 VERSIONINFO\n FILEVERSION {numeric_version}\n PRODUCTVERSION {numeric_version}\n FILETYPE 1\n BEGIN\n BLOCK \"StringFileInfo\"\n BEGIN\n BLOCK \"040904b0\"\n BEGIN\n VALUE \"FileDescription\", \"RDPPlus\"\n VALUE \"FileVersion\", \"{}\"\n VALUE \"ProductName\", \"RDPPlus\"\n VALUE \"ProductVersion\", \"{}\"\n END\n END\n BLOCK \"VarFileInfo\"\n BEGIN\n VALUE \"Translation\", 0x409, 1200\n END\n END\n",version.trim(),version.trim())).unwrap();
+    fs::write(&rc,format!("1 ICON \"{icon}\"\n1 VERSIONINFO\n FILEVERSION {numeric_version}\n PRODUCTVERSION {numeric_version}\n FILETYPE 1\n BEGIN\n BLOCK \"StringFileInfo\"\n BEGIN\n BLOCK \"040904b0\"\n BEGIN\n VALUE \"FileDescription\", \"VeloDesk\"\n VALUE \"FileVersion\", \"{}\"\n VALUE \"ProductName\", \"VeloDesk\"\n VALUE \"ProductVersion\", \"{}\"\n END\n END\n BLOCK \"VarFileInfo\"\n BEGIN\n VALUE \"Translation\", 0x409, 1200\n END\n END\n",version.trim(),version.trim())).unwrap();
     assert!(
         Command::new("rc.exe")
             .arg("/nologo")

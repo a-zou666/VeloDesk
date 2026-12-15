@@ -1,4 +1,5 @@
 <resources>
+    <string name="app_name">VeloDesk</string>
     <style name="BaseAppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">sans</item>
         <item name="android:colorAccent">#0B7C73</item>

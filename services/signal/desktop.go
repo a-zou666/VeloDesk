@@ -367,7 +367,7 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 		d.lastSeen = time.Now()
 		d.closingAt = time.Time{}
 		sharing := d.host != nil && !d.host.exited() && d.signal != nil && !d.signal.exited()
-		out := map[string]any{"username": p.Username, "sharing": sharing, "device": p.Device, "configured": d.remote != nil, "name": p.Name, "saved": []map[string]string{}, "failure": d.failure, "tray": d.trayManaged, "exiting": d.exiting, "version": version}
+		out := map[string]any{"username": p.Username, "sharing": sharing, "device": p.Device, "configured": d.remote != nil, "server": d.config.Server, "pin": d.config.Pin, "name": p.Name, "saved": []map[string]string{}, "failure": d.failure, "tray": d.trayManaged, "exiting": d.exiting, "version": version}
 		out["logDir"] = d.sessionDir
 		out["canShare"] = p.Token != "" || d.config.EnrollmentToken != ""
 		out["adminSharing"] = sharing && d.adminSharing

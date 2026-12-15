@@ -1,6 +1,19 @@
 #define VersionSource FileOpen("..\windows-rust\VERSION")
 #define AppVersion Trim(FileRead(VersionSource))
+#define NumericVersion Copy(AppVersion, 1, Pos("-", AppVersion + "-") - 1) + ".0"
 #expr FileClose(VersionSource)
+#ifndef Arch
+#define Arch "x64"
+#endif
+#if Arch == "arm64"
+#define WinOutDir "..\..\output\windows-arm64"
+#define InstallerArch "arm64"
+#define OutputName "VeloDesk-Windows-" + AppVersion + "-arm64-Setup"
+#else
+#define WinOutDir "..\..\output\windows"
+#define InstallerArch "x64compatible"
+#define OutputName "VeloDesk-Windows-" + AppVersion + "-Setup"
+#endif
 [Setup]
 #ifdef LifecycleTest
 AppId=RDPPlus.LifecycleFixture
@@ -9,50 +22,67 @@ CreateUninstallRegKey=no
 #else
 AppId={{7EDEB7AC-55D5-419B-940F-66A5BCA051D4}
 #endif
-AppName=RDPPlus
+AppName=VeloDesk
 AppVersion={#AppVersion}
+VersionInfoVersion={#NumericVersion}
+VersionInfoTextVersion={#AppVersion}
+VersionInfoProductName=VeloDesk
+VersionInfoProductTextVersion={#AppVersion}
 ; Per-machine: the SYSTEM helper must only run files that administrators control.
 DefaultDirName={autopf}\RDPPlus
-DefaultGroupName=RDPPlus
+DefaultGroupName=VeloDesk
 PrivilegesRequired=admin
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed={#InstallerArch}
+ArchitecturesInstallIn64BitMode={#InstallerArch}
 OutputDir=..\..\output
-OutputBaseFilename=RDPPlus-Windows-{#AppVersion}-Setup
+OutputBaseFilename={#OutputName}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\windows-rust\VeloDesk.ico
 UninstallDisplayIcon={app}\RDPPlus.exe
 CloseApplications=no
 RestartApplications=no
 
 [Files]
-Source: "..\..\output\windows\rdpplus-signal.exe"; DestName: "rdpplus-shutdown.exe"; Flags: dontcopy
-Source: "..\..\output\windows\RDPPlus.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\output\windows\rdpplus-host.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\output\windows\rdpplus-service.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\output\windows\rdpplus-signal.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\output\windows\start-host.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\output\windows\WebRTC-NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\output\windows\Signal-NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\output\windows\NVENC-NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\output\windows\Rust-NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#WinOutDir}\rdpplus-signal.exe"; DestName: "rdpplus-shutdown.exe"; Flags: dontcopy
+Source: "{#WinOutDir}\RDPPlus.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#WinOutDir}\rdpplus-host.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#WinOutDir}\rdpplus-service.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#WinOutDir}\rdpplus-signal.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#WinOutDir}\start-host.ps1"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#WinOutDir}\WebRTC-NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#WinOutDir}\Signal-NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#WinOutDir}\NVENC-NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#WinOutDir}\Rust-NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion
+
 #ifndef LifecycleTest
-#if FileExists("..\..\deps\virtual-av\NOTICE.txt")
+#if (Arch == "x64") && FileExists("..\..\deps\virtual-av\NOTICE.txt")
 Source: "..\..\deps\virtual-av\NOTICE.txt"; DestDir: "{app}"; DestName: "VirtualAV-NOTICE.txt"; Flags: ignoreversion
 Source: "..\..\deps\virtual-av\obs-virtualcam\*"; DestDir: "{app}\virtual-av\obs-virtualcam"; Flags: onlyifdoesntexist uninsrestartdelete; Tasks: virtualav
 Source: "..\..\deps\virtual-av\vbcable\*"; DestDir: "{app}\virtual-av\vbcable"; Flags: onlyifdoesntexist uninsrestartdelete; Tasks: virtualav
 #endif
 
+#if Arch == "x64"
 [Tasks]
 Name: "virtualav"; Description: "自动安装虚拟麦克风（VB-Cable）与虚拟摄像头（用于远程视频通话）"; GroupDescription: "附加组件："
 #endif
+#endif
+
+#ifndef LifecycleTest
+[InstallDelete]
+; Retire only the original default Start menu group and desktop shortcut.
+Type: files; Name: "{autoprograms}\RDPPlus\RDPPlus.lnk"
+Type: files; Name: "{autoprograms}\RDPPlus\Uninstall RDPPlus.lnk"
+Type: dirifempty; Name: "{autoprograms}\RDPPlus"
+Type: files; Name: "{group}\RDPPlus.lnk"
+Type: files; Name: "{group}\Uninstall RDPPlus.lnk"
+Type: files; Name: "{autodesktop}\RDPPlus.lnk"
 
 [Icons]
-#ifndef LifecycleTest
-Name: "{group}\RDPPlus"; Filename: "{app}\RDPPlus.exe"; WorkingDir: "{app}"
-Name: "{autodesktop}\RDPPlus"; Filename: "{app}\RDPPlus.exe"; WorkingDir: "{app}"
-Name: "{group}\Uninstall RDPPlus"; Filename: "{uninstallexe}"
+Name: "{group}\VeloDesk"; Filename: "{app}\RDPPlus.exe"; WorkingDir: "{app}"
+Name: "{autodesktop}\VeloDesk"; Filename: "{app}\RDPPlus.exe"; WorkingDir: "{app}"
+Name: "{group}\Uninstall VeloDesk"; Filename: "{uninstallexe}"
 #endif
 
 [UninstallRun]
@@ -60,7 +90,7 @@ Filename: "{app}\rdpplus-service.exe"; Parameters: "--uninstall"; Flags: runhidd
 #ifndef LifecycleTest
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""RDPPlus Host"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveHostFirewallRule"
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""RDPPlus Signal"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveSignalFirewallRule"
-#if FileExists("..\..\deps\virtual-av\obs-virtualcam\obs-virtualcam-module64.dll")
+#if (Arch == "x64") && FileExists("..\..\deps\virtual-av\obs-virtualcam\obs-virtualcam-module64.dll")
 Filename: "{sys}\regsvr32.exe"; Parameters: "/u /s ""{app}\virtual-av\obs-virtualcam\obs-virtualcam-module64.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterObsCam64"
 Filename: "{syswow64}\regsvr32.exe"; Parameters: "/u /s ""{app}\virtual-av\obs-virtualcam\obs-virtualcam-module32.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterObsCam32"
 #endif
@@ -68,12 +98,19 @@ Filename: "{syswow64}\regsvr32.exe"; Parameters: "/u /s ""{app}\virtual-av\obs-v
 
 #ifndef LifecycleTest
 [Run]
-Filename: "{app}\RDPPlus.exe"; Description: "安装完成后立即启动 RDPPlus"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\RDPPlus.exe"; Description: "安装完成后立即启动 VeloDesk"; Flags: nowait postinstall skipifsilent runasoriginaluser
 #endif
 
 [Code]
 const
-  StillRunning = 'RDPPlus 仍在运行。请关闭旧窗口或右键托盘图标选择“退出 RDPPlus”，然后重试。';
+  StillRunning = 'VeloDesk 仍在运行。请关闭旧窗口或从托盘菜单退出，然后重试。';
+
+procedure InitializeWizard();
+begin
+  { Inno remembers the old group on upgrade. Keep custom groups intact. }
+  if CompareText(WizardForm.GroupEdit.Text, 'RDPPlus') = 0 then
+    WizardForm.GroupEdit.Text := 'VeloDesk';
+end;
 
 { Per-user state of the installed copy; see TrayApplication.ClientDirectory. }
 function ClientDir(): String;
@@ -163,7 +200,7 @@ begin
     MsgBox('防火墙规则未能添加。远程控制仍可经服务器中转连接，但无法直连，抗丢包传输（RDPT）也只能走中转。可稍后在 Windows 防火墙中允许 rdpplus-host.exe。', mbInformation, MB_OK);
   if not Exec(ExpandConstant('{app}\rdpplus-service.exe'), '--install', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
     MsgBox('管理员控制助手未能注册。普通远程控制不受影响，但无法操作 UAC 提示和锁屏。', mbInformation, MB_OK);
-#if FileExists("..\..\deps\virtual-av\NOTICE.txt")
+#if (Arch == "x64") && FileExists("..\..\deps\virtual-av\NOTICE.txt")
   if WizardIsTaskSelected('virtualav') then begin
     if FileExists(ExpandConstant('{app}\virtual-av\obs-virtualcam\obs-virtualcam-module64.dll')) then begin
       Exec(ExpandConstant('{sys}\regsvr32.exe'), '/s "' + ExpandConstant('{app}\virtual-av\obs-virtualcam\obs-virtualcam-module64.dll') + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
@@ -181,7 +218,7 @@ end;
 
 function InitializeUninstall(): Boolean;
 begin
-  Result := MsgBox('确认卸载 RDPPlus？卸载时会自动关闭正在运行的 RDPPlus，并保留账号和偏好设置。', mbConfirmation, MB_OKCANCEL) = IDOK;
+  Result := MsgBox('确认卸载 VeloDesk？卸载时会自动关闭正在运行的 VeloDesk，并保留账号和偏好设置。', mbConfirmation, MB_OKCANCEL) = IDOK;
   if Result then
     StopRunningRDPPlus(False);
 end;

@@ -42,6 +42,16 @@ inline std::optional<Common> decode_common(const uint8_t* p, size_t n) {
   return Common{Type(p[3]), uint32_t(detail::get(p + 4, 4)), uint32_t(detail::get(p + 8, 4))};
 }
 
+// A paced sender may discard queued frames and send repairs before older shards.
+// LossWindow must see the order on the wire, independent of packet construction.
+// This field is inside the encrypted payload, separate from the AEAD counter.
+inline bool set_shard_sequence(std::vector<uint8_t>& packet, uint32_t sequence) {
+  const auto header = decode_common(packet.data(), packet.size());
+  if (!header || header->type != Type::shard || packet.size() < shard_header_size) return false;
+  for (int i = 0; i < 4; ++i) packet[8 + i] = uint8_t(sequence >> (8 * i));
+  return true;
+}
+
 // How a frame is cut into shards and FEC blocks. Both ends derive it from the frame size alone.
 struct Layout {
   uint16_t shard_len = 0;

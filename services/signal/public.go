@@ -186,7 +186,7 @@ func (h *publicHub) handler() http.Handler {
 				}
 				for _, line := range input.Lines {
 					clean := scrubViewerLine(line)
-					if strings.Contains(clean, "RDPT_STOP") || strings.Contains(clean, "RDPT_SUSPECT") || strings.Contains(clean, "RDPT_PATH_CHANGE") || strings.Contains(clean, "ANOMALY_") {
+					if diagnosticEvent(clean) {
 						log.Printf("DIAG_EVENT source=%s line=%s", safeDiagLabel(input.Source, 32), clean)
 					}
 				}
@@ -444,17 +444,15 @@ func runPublic(file, stateDirectory string) error {
 		if a, e := netip.ParseAddr(c.PublicIPv6); e != nil || !a.Is6() || a.Is4In6() {
 			return errors.New("invalid publicIPv6")
 		}
-		udp6, e := net.ListenPacket("udp6", fmt.Sprintf("[::]:%d", c.TurnPort))
+		udp6, e := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6unspecified, Port: c.TurnPort})
 		if e != nil {
 			return e
 		}
-		if conn, ok := udp6.(*net.UDPConn); ok {
-			if err := conn.SetReadBuffer(16 << 20); err != nil {
-				log.Printf("warning: set TURN UDP6 read buffer: %v", err)
-			}
-			if err := conn.SetWriteBuffer(16 << 20); err != nil {
-				log.Printf("warning: set TURN UDP6 write buffer: %v", err)
-			}
+		if err := udp6.SetReadBuffer(16 << 20); err != nil {
+			log.Printf("warning: set TURN UDP6 read buffer: %v", err)
+		}
+		if err := udp6.SetWriteBuffer(16 << 20); err != nil {
+			log.Printf("warning: set TURN UDP6 write buffer: %v", err)
 		}
 		defer udp6.Close()
 		go serveRelayOnly(udp6, rdpt)

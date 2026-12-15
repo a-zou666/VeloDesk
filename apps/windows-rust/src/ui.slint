@@ -1,4 +1,4 @@
-import { LineEdit, CheckBox, ComboBox, ScrollView, AboutSlint } from "std-widgets.slint";
+import { CheckBox, ComboBox, ScrollView, AboutSlint, Palette } from "std-widgets.slint";
 export struct DeviceRow { id: string, name: string, state: string, online: bool, local: bool, grant: string, detail: string, busy: bool, hidden: bool }
 export struct RecentRow { id: string, name: string, at: string }
 
@@ -42,26 +42,55 @@ export component Action inherits Rectangle {
     Tooltip { text: @markdown("\{!root.enabled ? root.reason : root.text}"); }
 }
 
-component CinnabarSeal inherits Rectangle {
-    in property <length> size: 34px;
-    width: root.size; height: root.size;
-    border-radius: 9px;
-    background: #b84231;
-    Rectangle {
-        x: 2.5px; y: 2.5px;
-        width: parent.width - 5px; height: parent.height - 5px;
-        border-radius: 7px;
-        border-width: 1px;
-        border-color: #f3d9d2;
-        background: transparent;
+component PaperInput inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder-text;
+    in property <InputType> input-type: InputType.text;
+    in property <bool> enabled: true;
+    callback accepted();
+    height: 36px;
+    vertical-stretch: 0;
+    horizontal-stretch: 1;
+    border-radius: 8px;
+    border-width: input.has-focus ? 2px : 1px;
+    border-color: input.has-focus ? #1d6b62 : #cfc3ae;
+    background: root.enabled ? #ffffff : #f1ece1;
+    clip: true;
+    forward-focus: input;
+    TouchArea {
+        mouse-cursor: root.enabled ? MouseCursor.text : MouseCursor.default;
+        clicked => {
+            if root.enabled {
+                input.focus();
+            }
+        }
     }
-    Text {
-        text: "远";
-        color: #fcf9f2;
-        font-weight: 700;
-        font-size: root.size * 0.46;
-        horizontal-alignment: center;
+    if root.text == "" : Text {
+        x: 10px;
+        y: 0px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.placeholder-text;
+        color: #8d9891;
+        font-size: 12.5px;
         vertical-alignment: center;
+        overflow: elide;
+    }
+    input := TextInput {
+        x: 10px;
+        y: 0px;
+        width: parent.width - 20px;
+        height: parent.height;
+        color: root.enabled ? #1e2623 : #7a857e;
+        font-size: 13px;
+        single-line: true;
+        vertical-alignment: center;
+        selection-background-color: #c8ddd4;
+        selection-foreground-color: #1e2623;
+        input-type: root.input-type;
+        text <=> root.text;
+        enabled: root.enabled;
+        accepted => { root.accepted(); }
     }
 }
 
@@ -273,8 +302,8 @@ component QuickConnectCard inherits Card {
         Text { text: "输入对方电脑上显示的 9 位设备码和 6 位验证码"; color: #7a857e; font-size: 12px; wrap: word-wrap; vertical-stretch: 0; }
         HorizontalLayout {
             vertical-stretch: 0; spacing: 10px;
-            VerticalLayout { spacing: 4px; horizontal-stretch: 1.15; Text { text: "设备码"; color: #47544f; font-size: 12px; } LineEdit { min-width: 80px; text <=> root.device-input; placeholder-text: "000 000 000"; } }
-            VerticalLayout { spacing: 4px; horizontal-stretch: 0.85; Text { text: "验证码"; color: #47544f; font-size: 12px; } LineEdit { min-width: 72px; text <=> root.code-input; placeholder-text: "6 位数字"; input-type: InputType.password; accepted => { if root.viewer-ready && root.ready && !root.connect-busy { root.resolve(); } } } }
+            VerticalLayout { spacing: 4px; horizontal-stretch: 1.15; Text { text: "设备码"; color: #47544f; font-size: 12px; } PaperInput { min-width: 80px; text <=> root.device-input; placeholder-text: "000 000 000"; } }
+            VerticalLayout { spacing: 4px; horizontal-stretch: 0.85; Text { text: "验证码"; color: #47544f; font-size: 12px; } PaperInput { min-width: 72px; text <=> root.code-input; placeholder-text: "6 位数字"; input-type: InputType.password; accepted => { if root.viewer-ready && root.ready && !root.connect-busy { root.resolve(); } } } }
         }
         if root.viewer-ready : HorizontalLayout {
             vertical-stretch: 0;
@@ -307,7 +336,10 @@ component QuickConnectCard inherits Card {
 }
 
 export component Workbench inherits Window {
+    init => { Palette.color-scheme = ColorScheme.light; }
     title: "VeloDesk";
+    in property <image> brand-image;
+    icon: root.brand-image;
     default-font-family: "Microsoft YaHei UI";
     default-font-size: 13px;
     background: #f6f1e7;
@@ -371,8 +403,13 @@ export component Workbench inherits Window {
     in-out property <string> username;
     in-out property <string> password;
     in-out property <bool> registering;
+    in property <string> server-url;
+    in-out property <string> server-input;
+    in-out property <string> pin-input;
+    in-out property <string> enrollment-input;
+    in property <bool> server-busy;
     in property <string> modal-text;
-    in property <string> modal-error;
+    in-out property <string> modal-error;
     in property <string> selected-grant;
     in property <[DeviceRow]> grants;
     in property <image> qr-image;
@@ -406,7 +443,7 @@ export component Workbench inherits Window {
                 padding: root.compact ? 10px : 14px; spacing: 8px;
                 HorizontalLayout {
                     vertical-stretch: 0; spacing: 9px; height: 40px;
-                    VerticalLayout { alignment: center; CinnabarSeal { size: root.compact ? 28px : 34px; } }
+                    VerticalLayout { alignment: center; Image { source: root.brand-image; width: root.compact ? 28px : 34px; height: self.width; image-fit: contain; } }
                     VerticalLayout {
                         alignment: center; spacing: 1px;
                         Text { text: "VeloDesk"; font-size: root.compact ? 14px : 16.5px; font-weight: 700; color: #1e2623; }
@@ -458,6 +495,7 @@ export component Workbench inherits Window {
                     VerticalLayout { alignment: center; Rectangle { width: 9px; height: 9px; border-radius: 4.5px; background: root.connected ? #1f8a65 : root.ready ? #b08b4f : #b84231; } }
                     FullText { text: root.status-text; vertical-alignment: center; horizontal-stretch: 1; font-weight: 600; }
                     if root.sharing : Action { text: "停止远程协助"; danger: true; enabled: !root.share-busy; reason: "正在处理"; clicked => { root.command("stop", ""); } }
+                    if !root.ready : Action { text: "配置服务器"; primary: true; clicked => { root.modal = "server"; } }
                     if !root.ready : Action { text: root.refresh-busy ? "读取中…" : "重新读取"; enabled: !root.refresh-busy; reason: "正在读取"; clicked => { root.command("refresh", ""); } }
                     if root.backend-missing && root.can-restart : Action { text: "重启后台服务"; enabled: !root.refresh-busy; reason: "正在启动"; clicked => { root.command("restart-backend", ""); } }
                 }
@@ -655,6 +693,12 @@ export component Workbench inherits Window {
                     VerticalLayout { spacing: root.compact ? 8px : 12px; horizontal-stretch: 1.25;
                         Text { text: "账号与传输偏好"; font-size: 16.5px; font-weight: 700; color: #1e2623; vertical-stretch: 0; }
                         HorizontalLayout { alignment: start; vertical-stretch: 0; Action { text: root.account == "" ? "登录 / 注册" : "账号：" + root.account; clicked => { root.modal = "account"; } } }
+                        Text { text: "服务器"; color: #47544f; font-size: 12px; vertical-stretch: 0; }
+                        HorizontalLayout {
+                            spacing: 8px; alignment: start; vertical-stretch: 0;
+                            FullText { text: root.server-url != "" ? root.server-url : "尚未配置服务器"; color: root.server-url != "" ? #1e2623 : #b84231; vertical-alignment: center; horizontal-stretch: 1; }
+                            Action { text: "配置服务器"; clicked => { root.modal = "server"; } }
+                        }
                         Text { text: "默认画质"; color: #47544f; font-size: 12px; vertical-stretch: 0; }
                         ComboBox { model: root.quality-labels; current-index <=> root.quality-index; enabled: root.ready && !root.prefs-busy; selected => { root.save-prefs(); } }
                         Text { text: "网络类型"; color: #47544f; font-size: 12px; vertical-stretch: 0; }
@@ -676,6 +720,12 @@ export component Workbench inherits Window {
                     padding: 16px; spacing: 14px;
                     Text { text: "账号与传输偏好"; font-size: 16px; font-weight: 700; color: #1e2623; }
                     HorizontalLayout { alignment: start; Action { text: root.account == "" ? "登录 / 注册" : "账号：" + root.account; clicked => { root.modal = "account"; } } }
+                    Text { text: "服务器"; color: #47544f; font-size: 12px; }
+                    HorizontalLayout {
+                        spacing: 8px; alignment: start;
+                        FullText { text: root.server-url != "" ? root.server-url : "尚未配置服务器"; color: root.server-url != "" ? #1e2623 : #b84231; vertical-alignment: center; horizontal-stretch: 1; }
+                        Action { text: "配置服务器"; clicked => { root.modal = "server"; } }
+                    }
                     Text { text: "默认画质"; color: #47544f; font-size: 12px; }
                     ComboBox { model: root.quality-labels; current-index <=> root.quality-index; enabled: root.ready && !root.prefs-busy; selected => { root.save-prefs(); } }
                     Text { text: "网络类型"; color: #47544f; font-size: 12px; }
@@ -702,12 +752,12 @@ export component Workbench inherits Window {
         TouchArea { }
         Card {
             x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
-            width: min(500px, parent.width - 24px); height: min(root.modal == "qr" ? 410px : 340px, parent.height - 16px);
+            width: min(500px, parent.width - 24px); height: min(root.modal == "qr" ? 410px : root.modal == "server" ? 390px : 340px, parent.height - 16px);
             VerticalLayout {
                 padding: 18px; spacing: 10px;
                 HorizontalLayout {
-                    Text { text: root.modal == "about" ? "关于 VeloDesk" : root.modal == "account" ? "账号" : root.modal == "qr" ? "扫描二维码连接" : root.modal == "confirm" ? "确认操作" : root.modal == "saved" ? "管理常用设备" : root.modal == "device" ? "设备详情" : "信任的设备"; color: #1e2623; font-size: 17px; font-weight: 700; horizontal-stretch: 1; }
-                    Action { text: "关闭"; clicked => { root.modal = ""; root.password = ""; } }
+                    Text { text: root.modal == "about" ? "关于 VeloDesk" : root.modal == "account" ? "账号" : root.modal == "server" ? "配置服务器" : root.modal == "qr" ? "扫描二维码连接" : root.modal == "confirm" ? "确认操作" : root.modal == "saved" ? "管理常用设备" : root.modal == "device" ? "设备详情" : "信任的设备"; color: #1e2623; font-size: 17px; font-weight: 700; horizontal-stretch: 1; }
+                    Action { text: "关闭"; clicked => { root.modal = ""; root.password = ""; root.modal-error = ""; } }
                 }
                 if root.modal == "about" : VerticalLayout {
                     spacing: 6px;
@@ -717,12 +767,23 @@ export component Workbench inherits Window {
                 }
                 if root.modal == "account" && root.account == "" : VerticalLayout {
                     spacing: 8px;
-                    LineEdit { text <=> root.username; placeholder-text: "账号"; enabled: !root.account-busy; }
-                    LineEdit { text <=> root.password; placeholder-text: "密码（10–256 个字符）"; input-type: InputType.password; enabled: !root.account-busy; }
+                    PaperInput { text <=> root.username; placeholder-text: "账号"; enabled: !root.account-busy; }
+                    PaperInput { text <=> root.password; placeholder-text: "密码（10–256 个字符）"; input-type: InputType.password; enabled: !root.account-busy; }
                     HorizontalLayout {
                         spacing: 8px;
                         Action { text: root.account-busy ? root.action-label : root.registering ? "注册" : "登录"; primary: true; enabled: !root.account-busy && !root.sharing; reason: root.sharing ? "请先停止远程协助" : "正在处理"; clicked => { root.command(root.registering ? "register" : "login", ""); } }
                         Action { text: root.registering ? "已有账号，去登录" : "创建账号"; enabled: !root.account-busy; reason: "正在处理"; clicked => { root.registering = !root.registering; } }
+                    }
+                }
+                if root.modal == "server" : VerticalLayout {
+                    spacing: 8px;
+                    Text { text: "填写自托管服务器地址与 SHA-256 证书指纹，或直接在地址栏粘贴服务端输出的配置 JSON。"; wrap: word-wrap; color: #47544f; font-size: 12px; }
+                    PaperInput { text <=> root.server-input; placeholder-text: "https://公网IP:25565 或粘贴完整 JSON"; enabled: !root.server-busy; }
+                    PaperInput { text <=> root.pin-input; placeholder-text: "64 位十六进制 SHA-256 证书指纹"; enabled: !root.server-busy; }
+                    PaperInput { text <=> root.enrollment-input; placeholder-text: "注册码（可选，仅免登录共享需要）"; enabled: !root.server-busy; accepted => { if !root.server-busy && !root.sharing { root.command("configure", ""); } } }
+                    HorizontalLayout {
+                        alignment: start;
+                        Action { text: root.server-busy ? "正在保存…" : "保存服务器配置"; primary: true; enabled: !root.server-busy && !root.sharing; reason: root.sharing ? "请先停止远程协助" : "正在保存"; clicked => { root.command("configure", ""); } }
                     }
                 }
                 if root.modal == "account" && root.account != "" : VerticalLayout {

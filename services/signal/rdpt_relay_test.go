@@ -258,6 +258,32 @@ func TestRelayLimitsAndExpiry(t *testing.T) {
 	}
 }
 
+func TestRelayRoomQuotaAllowsReplacingPartialPairAtSameAddress(t *testing.T) {
+	creds := &fakeCreds{}
+	relay := newRdptRelay(creds.check, time.Now)
+	server := newRelayClient(t).conn
+	var tokens [relayPairsPerRoom + 1][16]byte
+	addresses := make([]netip.AddrPort, relayPairsPerRoom)
+	for i := 0; i < relayPairsPerRoom; i++ {
+		tokens[i][0] = byte(i + 1)
+		addresses[i] = mustAddrPort(t, 4000+i)
+		user := "100:quota:host"
+		reply := relay.bind(server, addresses[i], relayBindPacket(relayRoleHost, tokens[i], 1, user, "pw-"+user))
+		if len(reply) != 21 || reply[2] != relayBound {
+			t.Fatalf("initial pair %d was refused: %x", i, reply)
+		}
+	}
+	tokens[relayPairsPerRoom][0] = 99
+	user := "100:quota:host"
+	reply := relay.bind(server, addresses[0], relayBindPacket(relayRoleHost, tokens[relayPairsPerRoom], 1, user, "pw-"+user))
+	if len(reply) != 21 || reply[2] != relayBound {
+		t.Fatalf("replacement attempt at quota was refused: %x", reply)
+	}
+	if got := relay.pairCount.Load(); got != relayPairsPerRoom {
+		t.Fatalf("pair count after replacement = %d, want %d", got, relayPairsPerRoom)
+	}
+}
+
 func mustAddrPort(t *testing.T, port int) netip.AddrPort {
 	a, ok := relayAddr(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
 	if !ok {
@@ -283,5 +309,47 @@ func TestRelayCredentialsUseTurnSecret(t *testing.T) {
 	got := rdptRelayAddresses(hub.config)
 	if len(got) != 2 || got[0] != "203.0.113.10:3478" || got[1] != "[2001:db8::7]:3478" {
 		t.Fatalf("relay addresses %v", got)
+	}
+}
+
+type shortRelayWriter struct{ net.PacketConn }
+
+func (shortRelayWriter) WriteTo(data []byte, _ net.Addr) (int, error) {
+	return len(data) - 1, nil
+}
+
+func TestRelayAccountingAndSlotReuse(t *testing.T) {
+	creds := &fakeCreds{}
+	r := newRdptRelay(creds.check, time.Now)
+	server := newRelayClient(t).conn
+	host, client := mustAddrPort(t, 10001), mustAddrPort(t, 10002)
+	var token [16]byte
+	hostUser, clientUser := "100:roomA:host", "100:roomA:client"
+	// Reusing the same NAT mapping for repeated partial attempts must not
+	// strand empty pairs and exhaust a room's quota before the 30 s sweep.
+	for i := 0; i < 2*relayPairsPerRoom; i++ {
+		token[0] = byte(i)
+		reply := r.bind(server, host, relayBindPacket(relayRoleHost, token, 1, hostUser, "pw-"+hostUser))
+		if len(reply) != 21 || reply[2] != relayBound || r.pairCount.Load() != 1 {
+			t.Fatalf("attempt %d: reply=%x pairs=%d", i, reply, r.pairCount.Load())
+		}
+	}
+	packet := []byte{envelopeMagic, 1, 2}
+	r.forward(host, packet)
+	short := shortRelayWriter{server}
+	r.handle(short, client, relayBindPacket(relayRoleClient, token, 1, clientUser, "pw-"+clientUser))
+	r.forward(host, packet)
+	closed := newRelayClient(t).conn
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	moved := mustAddrPort(t, 10003)
+	r.handle(closed, moved, relayBindPacket(relayRoleClient, token, 2, clientUser, "pw-"+clientUser))
+	r.forward(host, packet)
+	if r.forwarded.Load() != 0 || r.dropped.Load() != 3 || r.unpairedDropped.Load() != 1 ||
+		r.writeFailed.Load() != 2 || r.bindWriteFailed.Load() != 2 || r.rebindings.Load() != 1 || r.bucketDropped.Load() != 0 {
+		t.Fatalf("forwarded=%d dropped=%d unpaired=%d failed=%d bind_failed=%d rebindings=%d bucket=%d",
+			r.forwarded.Load(), r.dropped.Load(), r.unpairedDropped.Load(), r.writeFailed.Load(),
+			r.bindWriteFailed.Load(), r.rebindings.Load(), r.bucketDropped.Load())
 	}
 }

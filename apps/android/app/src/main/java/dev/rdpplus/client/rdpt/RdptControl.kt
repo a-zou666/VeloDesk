@@ -133,7 +133,7 @@ internal object Stun {
 
 /** Receiver-side queueing delay, mirroring QueueDelay in core/include/rdpplus/rdpt/rate.hpp. */
 internal class QueueDelay {
-    private val base = ArrayDeque<LongArray>()  // [window start, window minimum], monotone minimum over 10 s
+    private val base = ArrayDeque<LongArray>()  // [window start, window minimum], monotone minimum over 15 s
     private var windowStart = 0L
     private var windowMin = 0L
     private var last = 0L

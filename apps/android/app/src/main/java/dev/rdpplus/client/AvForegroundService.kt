@@ -181,7 +181,7 @@ class AvForegroundService : Service() {
         }
         return builder
             .setSmallIcon(R.drawable.app_icon)
-            .setContentTitle("RDPPlus 音视频传输中")
+            .setContentTitle("VeloDesk 音视频传输中")
             .setContentText(label)
             .setOngoing(true)
             .build()

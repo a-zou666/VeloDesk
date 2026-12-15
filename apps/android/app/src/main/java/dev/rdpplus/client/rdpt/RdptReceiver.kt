@@ -57,7 +57,9 @@ internal class RdptReceiver(private val session: Long) {
         if (h.session != session) return out
         if (countLoss) loss.add(h.seq)
         if (!started) { started = true; next = h.frame }
-        if (!deliveredAny && droppedFrames == 0L && h.frame < next) next = h.frame
+        // A dependent frame may arrive first and be dropped. The earlier IDR remains usable
+        // until we deliver the first picture, even after discarding those early P frames.
+        if (!deliveredAny && h.key && h.frame < next) next = h.frame
         if (h.frame < next) return out
         var pf = frames[h.frame]
         if (pf == null) {
@@ -65,11 +67,11 @@ internal class RdptReceiver(private val session: Long) {
             if (lay.ks.size != h.blocks || lay.shardLen != h.len) return out
             pf = Pending(h.size, lay, h.key, h.recovery, h.captureMs, nowUs); frames[h.frame] = pf
         }
-        pf.lastUs = nowUs
-        if (pf.done || h.k != pf.layout.ks[h.block]) { deliver(nowUs, out); return out }
+        if (pf.done || h.block !in pf.blocks.indices || h.k != pf.layout.ks[h.block]) { deliver(nowUs, out); return out }
         val b = pf.blocks[h.block]
         val shards = b.shards
         if (!b.done && shards != null && shards[h.index] == null) {
+            pf.lastUs = nowUs
             shards[h.index] = p.copyOfRange(RdptWire.SHARD_HEADER_SIZE, RdptWire.SHARD_HEADER_SIZE + h.len)
             if (++b.count >= h.k) complete(pf, b)
         }
@@ -84,9 +86,11 @@ internal class RdptReceiver(private val session: Long) {
         val c = loss.take()
         val nacks = ArrayList<RdptWire.Nack>()
         val hi = if (frames.isEmpty()) next else frames.lastKey()
+        val settleUs = (rttMs * 250.0).toLong().coerceIn(5_000L, 40_000L)
         for ((id, pf) in frames) {
             if (pf.done || isUseless(pf) || nacks.size >= RdptWire.MAX_NACKS) continue
-            if (nowUs - pf.lastUs < 2000 || (id >= hi && nowUs - pf.lastUs < 5000)) continue
+            val waitUs = if (id < hi) 2000L else if (pf.key && keyNeeded) settleUs else 5000L
+            if (nowUs - pf.lastUs < waitUs) continue
             pf.blocks.forEachIndexed { i, b -> if (!b.done && nacks.size < RdptWire.MAX_NACKS) nacks.add(RdptWire.Nack(id, i, minOf(b.count, 254))) }
         }
         if (!keyNeeded && !recoveryNeeded) {
@@ -119,7 +123,7 @@ internal class RdptReceiver(private val session: Long) {
     private fun effectiveGiveUpUs(): Long =
         if (rfiEnabled && deliveredAny) (rttMs * 1800.0).toLong().coerceIn(80_000L, 180_000L) else GIVE_UP_US
     private fun requestRepair(nowUs: Long) {
-        if (rfiEnabled && deliveredAny) {
+        if (rfiEnabled && deliveredAny && !keyNeeded) {
             recoveryNeeded = true
             if (recoveryRequestedAt == 0L) recoveryRequestedAt = nowUs
         } else {
@@ -129,24 +133,44 @@ internal class RdptReceiver(private val session: Long) {
     private fun deliver(nowUs: Long, out: MutableList<Frame>) {
         val limitUs = effectiveGiveUpUs()
         if (recoveryNeeded && !keyNeeded && recoveryRequestedAt > 0L && nowUs - recoveryRequestedAt > RFI_TIMEOUT_US) {
-            keyNeeded = true
+            requireKey()
         }
         while (true) {
             val pf = frames[next]
+            // Skip the broken chain immediately when a complete replacement is available.
+            // An RFI frame is usable only with the reference we asked the encoder to keep.
+            if ((pf == null || !pf.done || isUseless(pf)) && frames.isNotEmpty() && frames.lastKey() > next) {
+                val ready = frames.entries.firstOrNull { (_, candidate) ->
+                    candidate.done && (candidate.key || (recoveryNeeded && !keyNeeded && candidate.recovery))
+                }
+                if (ready != null) {
+                    droppedFrames += ready.key - next
+                    next = ready.key
+                    frames.headMap(next).clear()
+                    continue
+                }
+            }
             if (pf != null) {
                 if (isUseless(pf)) { droppedFrames++; drop(next); continue }
                 if (pf.done) {
                     if (pf.key || pf.recovery) { keyNeeded = false; recoveryNeeded = false; recoveryRequestedAt = 0L }
                     out.add(Frame(next, pf.key, pf.data!!, pf.captureMs, pf.recovery)); deliveredAny = true; lastDelivered = next; drop(next); continue
                 }
-                if (nowUs - pf.firstUs > limitUs) { requestRepair(nowUs); droppedFrames++; drop(next); continue }
+                // Dependent P frames can arrive while a large first key is still in flight.
+                // They cannot be decoded before this key, so their presence must not cancel
+                // the key-frame progress window. Only a complete replacement can bypass it.
+                val progressing = pf.key && keyNeeded &&
+                    nowUs - pf.firstUs < 1_000_000L && nowUs - pf.lastUs <= limitUs
+                if (!progressing && nowUs - pf.firstUs > limitUs) { requestRepair(nowUs); droppedFrames++; drop(next); continue }
                 return
             }
             val later = frames.higherEntry(next)
-            if (later != null && ((keyNeeded || recoveryNeeded) && later.value.done && !isUseless(later.value))) {
-                droppedFrames++; next++; continue
+            if (later != null && nowUs - later.value.firstUs > limitUs) {
+                requestRepair(nowUs)
+                droppedFrames += later.key - next
+                next = later.key
+                continue
             }
-            if (later != null && nowUs - later.value.firstUs > limitUs) { requestRepair(nowUs); droppedFrames++; next++; continue }
             return
         }
     }

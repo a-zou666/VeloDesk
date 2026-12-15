@@ -61,7 +61,7 @@ class ConnectionDiagnosticsTest {
         for (secret in listOf("2001:db8", "192.0.2.7")) assertFalse(text.contains(secret))
     }
     @Test fun reportsSuppliedPackageVersion() {
-        assertTrue(ConnectionDiagnostics("device", "Wi-Fi", "9.8.7-test").snapshot().startsWith("RDPPlus 9.8.7-test 连接诊断"))
+        assertTrue(ConnectionDiagnostics("device", "Wi-Fi", "9.8.7-test").snapshot().startsWith("VeloDesk 9.8.7-test 连接诊断"))
     }
     @Test fun keepsSixHoursOfTrends() {
         val report = ConnectionDiagnostics("test device", "Wi-Fi")

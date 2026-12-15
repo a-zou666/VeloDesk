@@ -25,6 +25,53 @@
 using namespace rdpplus::rdpt;
 #include "rdpt_test_relay.hpp"
 
+// A loopback STUN endpoint returns a documentation address that cannot be confused
+// with a real adapter. Stop at the offer, before any connectivity checks can begin.
+static void check_discovery(bool relay_only, bool respond) {
+  TestRelay relay("pw");
+  SOCKET stun = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  CHECK(stun != INVALID_SOCKET);
+  sockaddr_in address{}; address.sin_family = AF_INET; address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  CHECK(bind(stun, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+  int size = sizeof(address);
+  CHECK(getsockname(stun, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+  u_long nonblocking = 1; CHECK(ioctlsocket(stun, FIONBIO, &nonblocking) == 0);
+  std::optional<Offer> offer;
+  RdptViewer::Hooks hooks;
+  hooks.send = [&](const std::string& text) { offer = decode_offer(text); return true; };
+  hooks.event = [](const std::string&) {};
+  RdptViewer viewer({{"127.0.0.1", ntohs(address.sin_port)}},
+                    {{{"127.0.0.1", relay.port()}}, "100:room:client", "pw", relay_only}, hooks);
+  viewer.begin();
+  bool requested = false;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (!offer && std::chrono::steady_clock::now() < until) {
+    uint8_t packet[32]{};
+    sockaddr_in client{}; int length = sizeof(client);
+    const int n = recvfrom(stun, reinterpret_cast<char*>(packet), sizeof(packet), 0, reinterpret_cast<sockaddr*>(&client), &length);
+    if (n == SOCKET_ERROR) CHECK(WSAGetLastError() == WSAEWOULDBLOCK);
+    else {
+      CHECK(n == 20 && is_stun(packet, n));
+      requested = true;
+      if (respond) {
+        // Binding success, MAPPED-ADDRESS = 203.0.113.17:4567. Echo the transaction ID.
+        packet[0] = 1; packet[3] = 12;
+        const uint8_t mapped[] = {0, 1, 0, 8, 0, 1, 0x11, 0xd7, 203, 0, 113, 17};
+        std::memcpy(packet + 20, mapped, sizeof(mapped));
+        CHECK(sendto(stun, reinterpret_cast<const char*>(packet), sizeof(packet), 0, reinterpret_cast<sockaddr*>(&client), length) == sizeof(packet));
+      }
+    }
+    viewer.tick();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  viewer.stop("test_end", false);
+  closesocket(stun);
+  CHECK(offer && offer->relay && offer->relays.size() == 1);
+  CHECK(requested == !relay_only);
+  if (relay_only) CHECK(offer->candidates.empty());
+  CHECK(std::count(offer->candidates.begin(), offer->candidates.end(), Candidate{"203.0.113.17", 4567}) == int(!relay_only && respond));
+}
+
 class Source : public webrtc::VideoSourceInterface<webrtc::VideoFrame> {
  public:
   void AddOrUpdateSink(webrtc::VideoSinkInterface<webrtc::VideoFrame>* sink, const webrtc::VideoSinkWants& wants) override { broadcaster_.AddOrUpdateSink(sink, wants); }
@@ -48,7 +95,7 @@ static Result run(bool relay_only, int loss_permille, int stall_steps = 0) {
   RdptViewer::Relay viewer_relay;
   if (relay_only) {
     relay.emplace("pw");
-    viewer_relay = {{{"127.0.0.1", relay->port()}}, "100:room:client", "pw"};
+    viewer_relay = {{{"127.0.0.1", relay->port()}}, "100:room:client", "pw", true};
   }
   std::mutex mutex;
   std::deque<std::string> to_host, to_viewer;
@@ -72,6 +119,7 @@ static Result run(bool relay_only, int loss_permille, int stall_steps = 0) {
       if (kind == "rdpt-offer") {
         auto offer = decode_offer(text);
         CHECK(offer);
+        if (relay_only) CHECK(offer->candidates.empty() && offer->relay);
         RdptRelaySetup setup;
         if (relay_only) setup = {offer->relays, "100:room:host", "pw", true};
         host = std::make_unique<RdptHost>(*offer, &source, 60, 4000000, 12000000, std::vector<std::pair<std::string, uint16_t>>{}, setup);
@@ -95,8 +143,12 @@ static Result run(bool relay_only, int loss_permille, int stall_steps = 0) {
 }
 
 int main(int argc, char** argv) {
-  if (!NvEncoder::available() && !MfH264Encoder::available()) { std::puts("RDPT_VIEWER_TEST skipped: no NVENC or MF H264"); return 0; }
   CHECK(SUCCEEDED(MFStartup(MF_VERSION)));
+  check_discovery(false, true);
+  check_discovery(false, false);
+  check_discovery(true, true);
+  std::puts("RDPT_VIEWER standby STUN, timeout and relay-only checks passed");
+  if (!NvEncoder::available() && !MfH264Encoder::available()) { std::puts("RDPT_VIEWER_TEST skipped: no NVENC or MF H264"); MFShutdown(); return 0; }
   char line[512];
   std::string report;
   auto direct = run(false, 50);

@@ -1,0 +1,65 @@
+{
+  "source_manifest_sha256": "",
+  "packages": [
+    {
+      "id": "Microsoft.VC.14.44.17.14.CRT.ARM64.Desktop.base",
+      "version": "14.44.35226",
+      "payloads": [
+        {
+          "fileName": "Microsoft.VC.14.44.17.14.CRT.ARM64.Desktop.base.vsix",
+          "sha256": "ba1aeca6d6470d2b3b318ec7bffb3e61f9a736cfb76d8a7d18e004a8e7c26651",
+          "size": 49166761,
+          "url": "https://download.visualstudio.microsoft.com/download/pr/67cf767c-5e71-47c2-a54a-cd5631e28942/ba1aeca6d6470d2b3b318ec7bffb3e61f9a736cfb76d8a7d18e004a8e7c26651/Microsoft.VC.14.44.17.14.CRT.ARM64.Desktop.base.vsix",
+          "signer": {
+            "$ref": "1"
+          }
+        }
+      ]
+    },
+    {
+      "id": "Microsoft.VC.14.44.17.14.CRT.ARM64.Store.base",
+      "version": "14.44.35226",
+      "payloads": [
+        {
+          "fileName": "Microsoft.VC.14.44.17.14.CRT.ARM64.Store.base.vsix",
+          "sha256": "57ece91747be72fdd9ed0c39b83225011c8afba6b6f616a23ace54d0522f79e9",
+          "size": 61763419,
+          "url": "https://download.visualstudio.microsoft.com/download/pr/67cf767c-5e71-47c2-a54a-cd5631e28942/57ece91747be72fdd9ed0c39b83225011c8afba6b6f616a23ace54d0522f79e9/Microsoft.VC.14.44.17.14.CRT.ARM64.Store.base.vsix",
+          "signer": {
+            "$ref": "1"
+          }
+        }
+      ]
+    },
+    {
+      "id": "Microsoft.VC.14.44.17.14.Tools.HostX64.TargetARM64.base",
+      "version": "14.44.35230",
+      "payloads": [
+        {
+          "fileName": "Microsoft.VC.14.44.17.14.Tools.HostX64.TargetARM64.base.vsix",
+          "sha256": "471d30fd528753f375b233749648bda09078f79722d48b411279014b71bb7910",
+          "size": 21489178,
+          "url": "https://download.visualstudio.microsoft.com/download/pr/68398668-2749-47a9-a7be-0f777acfa4bf/471d30fd528753f375b233749648bda09078f79722d48b411279014b71bb7910/Microsoft.VC.14.44.17.14.Tools.HostX64.TargetARM64.base.vsix",
+          "signer": {
+            "$ref": "1"
+          }
+        }
+      ]
+    },
+    {
+      "id": "Microsoft.VC.14.44.17.14.Tools.HostX64.TargetARM64.Res.base",
+      "version": "14.44.35230",
+      "payloads": [
+        {
+          "fileName": "Microsoft.VC.14.44.17.14.Tools.HostX64.TargetARM64.Res.base.enu.vsix",
+          "sha256": "1188ea791eb00361c46d1f25fd044e110181afb4796c8ce2380923c98b4bed50",
+          "size": 225524,
+          "url": "https://download.visualstudio.microsoft.com/download/pr/68398668-2749-47a9-a7be-0f777acfa4bf/1188ea791eb00361c46d1f25fd044e110181afb4796c8ce2380923c98b4bed50/Microsoft.VC.14.44.17.14.Tools.HostX64.TargetARM64.Res.base.enu.vsix",
+          "signer": {
+            "$ref": "1"
+          }
+        }
+      ]
+    }
+  ]
+}

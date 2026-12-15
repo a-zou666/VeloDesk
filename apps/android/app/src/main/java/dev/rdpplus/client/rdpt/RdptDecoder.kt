@@ -8,8 +8,6 @@ import android.view.Surface
 import org.webrtc.EglBase
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoFrame
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.TimeUnit
 
 /**
  * Hardware H.264 decoding of RDPT frames into a WebRTC texture, so they reach the same
@@ -20,7 +18,6 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
                            private val wantKey: () -> Unit, private val failed: (String) -> Unit) {
     private val helper = SurfaceTextureHelper.create("rdpt-render", egl) ?: error("SurfaceTextureHelper")
     private val surface = Surface(helper.surfaceTexture)
-    private val queue = ArrayBlockingQueue<RdptReceiver.Frame>(6)
     @Volatile private var running = true
     private var codec: MediaCodec? = null
     private var width = 0
@@ -28,7 +25,7 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
     private var errors = 0
     @Volatile var decoded = 0L; private set
     @Volatile var name = "-"; private set
-    @Volatile private var waitingKey = true
+    private val decodeGate = RdptDecodeGate()
     private val thread = Thread({ loop() }, "rdpt-decode")
 
     init {
@@ -36,8 +33,7 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
         thread.start()
     }
     fun submit(frame: RdptReceiver.Frame) {
-        // A decoder that falls behind skips to the next key frame instead of building latency.
-        if (!queue.offer(frame)) { queue.clear(); waitingKey = true; wantKey() }
+        if (!decodeGate.offer(frame)) wantKey()
     }
     fun close() {
         running = false
@@ -48,29 +44,39 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
     private fun loop() {
         val info = MediaCodec.BufferInfo()
         while (running) {
-            val frame = try { queue.poll(1, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { null }
+            val frame = try { decodeGate.poll() } catch (_: InterruptedException) { null }
             try {
                 if (frame != null) feed(frame)
                 drain(info)
             } catch (e: Exception) {
-                waitingKey = true; release(); wantKey()
+                decodeGate.discontinuity(); release(); wantKey()
                 if (++errors >= 3) { running = false; failed("decoder_${e.javaClass.simpleName}") }
             }
         }
     }
     private fun feed(frame: RdptReceiver.Frame) {
-        if (waitingKey && !frame.key) return
-        if (frame.key) waitingKey = false
-        val header = RdptWire.decodeVideoHeader(frame.data) ?: return
+        val header = RdptWire.decodeVideoHeader(frame.data) ?: return inputLost()
+        if (!decodeGate.canSubmit(frame.key, header.key)) {
+            if (frame.key != header.key) wantKey()
+            return
+        }
         if (header.key && (codec == null || header.width != width || header.height != height)) configure(header.width, header.height)
-        val c = codec ?: run { wantKey(); return }
+        val c = codec ?: return inputLost()
         val index = c.dequeueInputBuffer(20_000)
-        if (index < 0) { wantKey(); return }
-        val buffer = c.getInputBuffer(index) ?: return
+        if (index < 0) return inputLost()
+        val buffer = c.getInputBuffer(index)
         val n = frame.data.size - RdptWire.VIDEO_HEADER_SIZE
-        if (n > buffer.capacity()) { c.queueInputBuffer(index, 0, 0, 0, 0); wantKey(); return }
+        if (buffer == null || n > buffer.capacity()) {
+            c.queueInputBuffer(index, 0, 0, 0, 0)
+            return inputLost()
+        }
         buffer.clear(); buffer.put(frame.data, RdptWire.VIDEO_HEADER_SIZE, n)
         c.queueInputBuffer(index, 0, n, System.nanoTime() / 1000, 0)
+        decodeGate.submitted(frame.key)
+    }
+    private fun inputLost() {
+        decodeGate.discontinuity()
+        wantKey()
     }
     private fun drain(info: MediaCodec.BufferInfo) {
         val c = codec ?: return

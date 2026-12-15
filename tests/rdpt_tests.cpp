@@ -641,6 +641,13 @@ void rfi_recovery_and_dual_loss() {
 }
 
 void rate_control() {
+  CHECK(rdpt_start_rate_bps(12000000, 0) == 3000000);
+  CHECK(rdpt_start_rate_bps(12000000, 200000) == 250000);
+  CHECK(rdpt_start_rate_bps(12000000, 1200000) == 1200000);
+  CHECK(rdpt_start_rate_bps(12000000, 16000000) == 12000000);
+  CHECK(rdpt_start_rate_bps(1000000, 0) == 1000000);
+  CHECK(rdpt_start_rate_bps(0, 0) == 0);
+
   // Random loss with an empty queue: FEC covers it, the rate keeps climbing.
   RateController a(4000000, 500000, 20000000);
   a.on_rtt(60);
@@ -663,6 +670,8 @@ void rate_control() {
   low.on_rtt(80);
   for (int64_t t = 0; t < 3000000; t += 100000) low.on_feedback(t, 5, 0.80, 0.80);
   CHECK(low.rate() < 400000);
+  const auto recovered_start = rdpt_start_rate_bps(12000000, low.rate() * 4 / 5);
+  CHECK(recovered_start == 250000);
 
   QueueDelay q;
   for (int64_t t = 0; t < 3000; t += 5) q.arrival(1000000 + t + (t % 17), uint32_t(t));
@@ -807,15 +816,18 @@ void udp_relay(const char* report_path) {
     CHECK(host.path_changes() == 0 && client.path_changes() == 0);
     for (int i = 0; i < 300 && !(host.relay_bound() && host.relay_peer_bound() && client.relay_bound() && client.relay_peer_bound()); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     CHECK(host.relay_bound() && host.relay_peer_bound() && client.relay_bound() && client.relay_peer_bound());
-    // A short direct pause (~1.2 s) stays on direct; once silence exceeds 2.5 s both ends escape to relay.
+    // A short direct pause stays on direct. Stale BOUND without a relay round trip is insufficient.
     host.block_direct(true); client.block_direct(true);
+    host.block_relay(true); client.block_relay(true);
     for (int i = 0; i < 120; ++i) {
       Feedback fb; fb.session = 5; fb.seq = uint32_t(i + 1);
       host.send_now(encode_feedback(fb)); client.send_now(encode_feedback(fb));
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     CHECK(!host.relayed() && !client.relayed() && host.path_changes() == 0 && client.path_changes() == 0);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1800));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    CHECK(!host.relayed() && !client.relayed());
+    host.block_relay(false); client.block_relay(false);
     for (int i = 0; i < 100 && !(host.relayed() && client.relayed()); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     CHECK(host.relayed() && client.relayed() && host.path_changes() == 1 && client.path_changes() == 1);
     host.block_direct(false); client.block_direct(false);
@@ -862,11 +874,15 @@ void udp_dual(const char* report_path) {
   CHECK(host.open([](const uint8_t*, size_t) {}));
   CHECK(wifi.open([&](const uint8_t* p, size_t n) { if (decode_feedback(p, n)) ++got_a; }));
   CHECK(cell.open([&](const uint8_t* p, size_t n) { if (decode_feedback(p, n)) ++got_b; }));
+  host.set_direct_prefer_ms(2000);
+  wifi.block_direct(true);
   host.set_remote(wifi.local_candidates(true), 300);
-  wifi.set_remote(host.local_candidates(true));
   cell.set_remote(host.local_candidates(true));
-  for (int i = 0; i < 300 && !(host.locked() && wifi.locked() && cell.locked() && host.alt_seen()); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  for (int i = 0; i < 100 && !host.alt_seen(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  CHECK(host.alt_seen() && !host.locked());
+  wifi.block_direct(false);
+  wifi.set_remote(host.local_candidates(true));
+  for (int i = 0; i < 300 && !(host.locked() && wifi.locked() && cell.locked() && host.alt_alive()); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
   CHECK(host.locked() && host.alt_seen() && host.alt_alive());
   CHECK(host.peer()->port == wifi.port());
   Feedback fb; fb.session = 9;

@@ -27,6 +27,21 @@
 #include <utility>
 #include <vector>
 
+// Measure runs of attempted frames without a successful output callback.
+// Polling, capture pauses and pacing skips do not count as encode attempts.
+class EncoderProgress {
+ public:
+  bool stalled(int64_t now) {
+    if (!attempts_ || now - last_ > 750000) { since_ = now; attempts_ = 0; }
+    last_ = now;
+    return ++attempts_ >= 3 && now - since_ >= 1000000;
+  }
+  void output() { attempts_ = 0; }
+ private:
+  int64_t since_ = 0, last_ = 0;
+  unsigned attempts_ = 0;
+};
+
 class MfH264Encoder final : public webrtc::VideoEncoder {
  public:
   explicit MfH264Encoder(bool gate_keyframes = false, bool force_software = false)
@@ -150,13 +165,13 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
                               : (first_ || requested);
     if (want_key) pending_key_ = true;
 
+    if (progress_.stalled(webrtc::TimeMicros())) {
+      std::cout << "RDPT_ENCODER output_stalled hardware=" << hardware_ << '\n';
+      return hardware_ ? WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE : WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
+    }
     if (is_async_) {
-      if (!wait_for_async_input(50)) {
-        if (!produced_any_ && fallback_to_software()) {
-          return Encode(frame, types);
-        }
-        return WEBRTC_VIDEO_CODEC_OK;
-      }
+      const int32_t rc = wait_for_async_input(50);
+      if (rc != WEBRTC_VIDEO_CODEC_OK) return rc;
     }
 
     if (pending_key_) set_u32(CODECAPI_AVEncVideoForceKeyFrame, 1);
@@ -175,10 +190,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
 
     if (FAILED(transform_->ProcessInput(in_id_, sample.Get(), 0))) {
       if (!pending_meta_.empty() && pending_meta_.back().first == ts) pending_meta_.pop_back();
-      if (hardware_ && !produced_any_ && fallback_to_software()) {
-        return Encode(frame, types);
-      }
-      return WEBRTC_VIDEO_CODEC_ERROR;
+      return hardware_ ? WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE : WEBRTC_VIDEO_CODEC_ERROR;
     }
     pending_key_ = false;
     first_ = false;
@@ -187,9 +199,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
       wait_for_async_output(3);
     }
     const int32_t rc = drain_output();
-    if (rc != WEBRTC_VIDEO_CODEC_OK && hardware_ && !produced_any_ && fallback_to_software()) {
-      return Encode(frame, types);
-    }
+    if (rc != WEBRTC_VIDEO_CODEC_OK && hardware_) return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
     return rc;
   }
 
@@ -226,11 +236,11 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   }
 
   bool is_async() const { return is_async_; }
-
-  void poll() {
-    if (!transform_ || !callback_ || paused_ || !is_async_) return;
+  int32_t poll() {
+    if (!transform_ || !callback_) return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
+    if (paused_ || !is_async_) return WEBRTC_VIDEO_CODEC_OK;
     wait_for_async_output(0);
-    drain_output();
+    return drain_output();
   }
 
  private:
@@ -262,7 +272,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     pending_key_ = false;
     need_input_ = 0;
     have_output_ = 0;
-    produced_any_ = false;
+    progress_ = {};
     sps_pps_.clear();
     pending_meta_.clear();
     first_ = true;
@@ -534,14 +544,6 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     return true;
   }
 
-  bool fallback_to_software() {
-    std::cout << "RDPT_ENCODER hardware_mf_failed fallback=software\n";
-    fell_back_to_software_ = true;
-    reset_transform_state();
-    if (!init_software()) return false;
-    return true;
-  }
-
   Microsoft::WRL::ComPtr<IMFSample> build_input_sample(webrtc::I420BufferInterface* i420) {
     const DWORD w = codec_.width, h = codec_.height;
     if (dxgi_mgr_ && d3d_tex_pool_[0] && d3d_staging_ && d3d_ctx_) {
@@ -593,13 +595,13 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     }
   }
 
-  bool wait_for_async_input(int max_ms) {
+  int32_t wait_for_async_input(int max_ms) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_ms);
     for (;;) {
       pump_events();
-      if (have_output_ > 0) drain_output();
-      if (need_input_ > 0) return true;
-      if (std::chrono::steady_clock::now() >= deadline) return false;
+      if (have_output_ > 0 && drain_output() != WEBRTC_VIDEO_CODEC_OK) return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
+      if (need_input_ > 0) return WEBRTC_VIDEO_CODEC_OK;
+      if (std::chrono::steady_clock::now() >= deadline) return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
   }
@@ -735,7 +737,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
       if (callback_->OnEncodedImage(encoded, &info).error != webrtc::EncodedImageCallback::Result::OK) {
         return WEBRTC_VIDEO_CODEC_ERROR;
       }
-      produced_any_ = true;
+      progress_.output();
     }
   }
 
@@ -816,6 +818,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   uint32_t init_fps_ = 60, fps_ = 60, bitrate_ = 4000000, applied_mft_bps_ = 0;
   int need_input_ = 0, have_output_ = 0;
   bool com_ = false, mf_ = false, first_ = true, paused_ = false;
-  bool hardware_ = false, is_async_ = false, produced_any_ = false;
+  EncoderProgress progress_;
+  bool hardware_ = false, is_async_ = false;
   bool pending_key_ = false, fell_back_to_software_ = false;
 };

@@ -104,7 +104,7 @@ fn sync_rows<T:Clone+PartialEq+'static>(model:ModelRc<T>,desired:Vec<T>)->ModelR
 }
 fn sync_busy(u:&Workbench,ops:&refresh::Operations) {
     use slint::Model;
-    u.set_busy(ops.any());u.set_account_busy(ops.has("account"));u.set_share_busy(ops.has("share"));
+    u.set_busy(ops.any());u.set_account_busy(ops.has("account"));u.set_server_busy(ops.has("configure"));u.set_share_busy(ops.has("share"));
     u.set_refresh_busy(ops.has("refresh"));u.set_prefs_busy(ops.has("prefs"));u.set_connect_busy(ops.has("resolve")||ops.has("pair"));u.set_qr_busy(ops.has("qr"));u.set_diagnostics_busy(ops.has("diagnostics"));
     u.set_confirm_busy(ops.group("revoke")||ops.group("grant-revoke")||ops.group("forget")||ops.has("revoke-all")||ops.has("account")||ops.has("share"));u.set_revoke_all_busy(ops.has("revoke-all"));
     for(model,kind)in [(u.get_saved(),"saved"),(u.get_devices(),"owned"),(u.get_grants(),"revoke")] {
@@ -115,6 +115,13 @@ fn apply(ui: &Workbench, s: &state::Snapshot, ctx: &mut Context) -> Result<()> {
     if ctx.snapshot.as_ref()==Some(s)&&ui.get_ready()==s.status.configured&&!ui.get_backend_missing(){return Ok(());}
     let t = &s.status;
     ui.set_ready(t.configured);
+    ui.set_server_url(t.server.clone().into());
+    if ui.get_server_input().is_empty() && !t.server.is_empty() {
+        ui.set_server_input(t.server.clone().into());
+    }
+    if ui.get_pin_input().is_empty() && !t.pin.is_empty() {
+        ui.set_pin_input(t.pin.clone().into());
+    }
     ui.set_account(t.username.clone().into());
     ui.set_backend_missing(false);
     ui.set_has_device(!t.device.is_empty());
@@ -275,16 +282,17 @@ fn quality_catalog() -> Value {
     .expect("quality catalog")
 }
 fn icon() -> slint::Image {
-    let mut p = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(32, 32);
-    for (i, v) in p.make_mut_slice().iter_mut().enumerate() {
-        let (x, y) = (i % 32, i / 32);
-        let plus = (14..18).contains(&x) && (6..26).contains(&y)
-            || (6..26).contains(&x) && (14..18).contains(&y);
-        *v = if plus {
-            slint::Rgba8Pixel::new(255, 255, 255, 255)
-        } else {
-            slint::Rgba8Pixel::new(11, 124, 115, 255)
-        };
+    let decoder = png::Decoder::new(std::io::Cursor::new(include_bytes!("../VeloDesk.png")));
+    let mut reader = decoder.read_info().expect("embedded VeloDesk tray icon header");
+    let mut bytes = vec![0; reader.output_buffer_size().expect("VeloDesk tray icon size")];
+    let info = reader.next_frame(&mut bytes).expect("embedded VeloDesk tray icon data");
+    assert_eq!(info.color_type, png::ColorType::Rgba, "VeloDesk tray icon must use RGBA");
+    let mut p = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(info.width, info.height);
+    for (src, dst) in bytes[..info.buffer_size()]
+        .chunks_exact(4)
+        .zip(p.make_mut_slice())
+    {
+        *dst = slint::Rgba8Pixel::new(src[0], src[1], src[2], src[3]);
     }
     slint::Image::from_rgba8(p)
 }
@@ -348,7 +356,7 @@ fn show_startup_error(message: &str, log: &Path) {
         return;
     }
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-    let text: Vec<u16> = format!("RDPPlus 启动失败：
+    let text: Vec<u16> = format!("VeloDesk 启动失败：
 {message}
 
 详情已记录到：
@@ -356,7 +364,7 @@ fn show_startup_error(message: &str, log: &Path) {
         .encode_utf16()
         .chain(Some(0))
         .collect();
-    let title: Vec<u16> = "RDPPlus".encode_utf16().chain(Some(0)).collect();
+    let title: Vec<u16> = "VeloDesk".encode_utf16().chain(Some(0)).collect();
     unsafe {
         MessageBoxW(
             None,
@@ -606,7 +614,9 @@ fn run() -> Result<()> {
     ui.set_lan(preferences.borrow().lan);
     ui.set_can_restart(!backend.external);
     let tray = AppTray::new().map_err(|e| e.to_string())?;
-    tray.set_tray_image(icon());
+    let brand = icon();
+    ui.set_brand_image(brand.clone());
+    tray.set_tray_image(brand);
     ui.set_quality_labels(rows(
         quality_catalog()["tiers"]
             .as_array()
@@ -729,13 +739,41 @@ fn run() -> Result<()> {
     ui.on_command(move|action,param|{
         let u=weak.unwrap();let a=action.as_str();u.set_feedback("".into());u.set_feedback_error(false);u.set_modal_error("".into());
         if a.starts_with("confirm-"){let action=&a[8..];let selected=c.borrow().selected_device.clone();c.borrow_mut().confirm=Some(json!({"action":action,"grant":param.as_str(),"device":selected,"lan":u.get_lan(),"admin":u.get_admin()}));u.set_modal_text(if action=="rotate-code"{"更换验证码会停止当前连接，并重新开启远程协助。确认继续？"}else if action=="logout"{"退出登录会停止本机远程协助。确认退出？"}else if action=="forget"{"仅从常用列表移除，不撤销远端授权。"}else{"确认撤销授权？此设备下次连接需要重新验证。"}.into());u.set_modal("confirm".into());return;}
-        if a=="copy-share" {let result=clipboard_win::set_clipboard_string(&format!("RDPPlus 设备码：{}\n验证码：{}",u.get_my_device(),u.get_my_code()));u.set_feedback_error(result.is_err());u.set_feedback(match result{Ok(())=>"已复制".into(),Err(e)=>format!("复制失败：{e}").into()});return;}
+        if a=="copy-share" {let result=clipboard_win::set_clipboard_string(&format!("VeloDesk 设备码：{}\n验证码：{}",u.get_my_device(),u.get_my_code()));u.set_feedback_error(result.is_err());u.set_feedback(match result{Ok(())=>"已复制".into(),Err(e)=>format!("复制失败：{e}").into()});return;}
         if a=="share"{command_prefs.borrow_mut().admin=u.get_admin();command_prefs.borrow_mut().lan=u.get_lan();if let Err(e)=native::save(&command_path,&command_prefs.borrow()){u.set_feedback_error(true);u.set_feedback(e.into());return;}}
         if a=="restart-backend"{if !command_ops.borrow_mut().start("refresh"){return;}sync_busy(&u,&command_ops.borrow());command_inflight.set(true);send.send(Request::StartBackend).expect("start backend");return;}
         if a=="refresh" {if live && !command_inflight.get() {command_ops.borrow_mut().start("refresh");sync_busy(&u,&command_ops.borrow());command_inflight.set(true);send.send(Request::Refresh(true,Some("refresh".into()))).expect("refresh worker");}return;}
         let payload=match a {
             "confirmed"=>match c.borrow_mut().confirm.take(){Some(v)=>v,None=>return},
             "login"|"register"=>{let password=u.get_password().to_string();if !(10..=256).contains(&password.chars().count()){u.set_modal_error("密码需要 10–256 个字符".into());return;}u.set_password("".into());json!({"action":a,"username":u.get_username().as_str(),"password":password})},
+            "configure"=>{
+                let mut server=u.get_server_input().trim().to_string();
+                let mut pin=u.get_pin_input().trim().to_string();
+                let mut token=u.get_enrollment_input().trim().to_string();
+                if server.starts_with('{') {
+                    let parsed: Value = match serde_json::from_str(&server) {
+                        Ok(v) => v,
+                        Err(e) => { u.set_modal_error(format!("配置 JSON 格式有误：{e}").into()); return; }
+                    };
+                    server = parsed["server"].as_str().unwrap_or("").trim().to_string();
+                    if let Some(p) = parsed["pin"].as_str() { pin = p.trim().to_string(); }
+                    if let Some(t) = parsed["enrollmentToken"].as_str() { token = t.trim().to_string(); }
+                    u.set_server_input(server.clone().into());
+                    u.set_pin_input(pin.clone().into());
+                    u.set_enrollment_input(token.clone().into());
+                }
+                let normalized_pin: String = pin.chars().filter(|c| !c.is_whitespace() && *c != ':').collect::<String>().to_ascii_lowercase();
+                if !server.starts_with("https://") || server.len() <= "https://".len() {
+                    u.set_modal_error("服务器地址须以 https:// 开头".into());
+                    return;
+                }
+                if normalized_pin.len() != 64 || !normalized_pin.chars().all(|c| c.is_ascii_hexdigit()) {
+                    u.set_modal_error("证书指纹须为 64 位十六进制 SHA-256".into());
+                    return;
+                }
+                u.set_pin_input(normalized_pin.clone().into());
+                json!({"action":"configure","config":{"server":server,"pin":normalized_pin,"enrollmentToken":token}})
+            },
             "share"=>json!({"action":"share","lan":u.get_lan(),"admin":u.get_admin()}),
             "prefs"=>json!({"action":"prefs","quality":quality_catalog()["tiers"][u.get_quality_index() as usize]["value"],"network":(["auto","fixed","cellular"][u.get_network_index() as usize]),"rdpt":"auto"}),
             "grants"=>{if param.is_empty(){c.borrow_mut().selected_device=String::new();}u.set_grants(rows(vec![]));u.set_modal_text("正在读取授权…".into());u.set_modal("grants".into());json!({"action":a,"device":c.borrow().selected_device})},
@@ -758,7 +796,7 @@ fn run() -> Result<()> {
         if !live {u.set_feedback("布局夹具：未发送到真实服务".into());return;}
         let actual=payload["action"].as_str().expect("action");let target=if actual=="owned"{payload["device"].as_str().expect("device")}else{payload["grant"].as_str().unwrap_or("")};
         let operation=refresh::key(actual,target);if !command_ops.borrow_mut().start(&operation){return;}
-        u.set_action_label(match payload["action"].as_str(){Some("login")=>"登录中…",Some("register")=>"注册中…",Some("logout")=>"正在退出登录…",_=>"正在处理…"}.into());sync_busy(&u,&command_ops.borrow());send.send(Request::Action(payload,operation)).expect("action worker");
+        u.set_action_label(match payload["action"].as_str(){Some("login")=>"登录中…",Some("register")=>"注册中…",Some("logout")=>"正在退出登录…",Some("configure")=>"正在保存服务器配置…",_=>"正在处理…"}.into());sync_busy(&u,&command_ops.borrow());send.send(Request::Action(payload,operation)).expect("action worker");
     });
     let weak = ui.as_weak();
     tray.on_show_main(move || {

@@ -36,7 +36,7 @@ object ExitRecords {
         val time = java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.US)
         val saved = try { File(context.filesDir, SESSION_FILE).readText() } catch (_: Exception) { "" }
         return buildString {
-            appendLine("RDPPlus 上次异常退出")
+            appendLine("VeloDesk 上次异常退出")
             for (exit in abnormal) {
                 val kind = when (exit.reason) { ApplicationExitInfo.REASON_ANR -> "无响应(ANR)"; ApplicationExitInfo.REASON_CRASH -> "崩溃"; else -> "原生崩溃" }
                 appendLine("$kind ${time.format(java.util.Date(exit.timestamp))} ${exit.description?.take(1000) ?: ""}")

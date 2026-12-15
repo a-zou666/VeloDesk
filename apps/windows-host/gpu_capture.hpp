@@ -8,6 +8,8 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <optional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -157,26 +159,33 @@ class GpuDesktop {
     libyuv::ARGBToI420(data,stride,i420->MutableDataY(),i420->StrideY(),i420->MutableDataU(),i420->StrideU(),i420->MutableDataV(),i420->StrideV(),out_width,out_height);
     gpu_->context->Unmap(staging.Get(),0);return i420;
   }
-  // Scales/converts the latest copied desktop into a free NV12 slot and waits
-  // for the GPU, so the encoder never reads a partially written texture.
-  webrtc::scoped_refptr<D3DFrame> convert(){
-    size_t index=pool_.size();
-    for(size_t i=0;i<pool_.size();++i)if(!pool_[i]->in_use()){index=i;break;}
-    if(index==pool_.size())return nullptr;
-    {
-      std::lock_guard lock(gpu_->mutex);
-      D3D11_VIDEO_PROCESSOR_STREAM stream{};stream.Enable=TRUE;stream.pInputSurface=input_.Get();
-      if(FAILED(video_context_->VideoProcessorBlt(processor_.Get(),outputs_[index].Get(),0,1,&stream)))return nullptr;
-      gpu_->context->End(done_.Get());gpu_->context->Flush();
+  // Scales/converts the latest copied desktop into a free NV12 slot. GPU work
+  // is polled with a short deadline so capture can recover if the device stalls.
+  webrtc::scoped_refptr<D3DFrame> convert(std::chrono::milliseconds poll_budget=std::chrono::milliseconds(250)){
+    if(failed_)return nullptr;
+    if(!pending_index_){
+      size_t index=pool_.size();
+      for(size_t i=0;i<pool_.size();++i)if(!pool_[i]->in_use()){index=i;break;}
+      if(index==pool_.size())return nullptr;
+      {
+        std::lock_guard lock(gpu_->mutex);
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};stream.Enable=TRUE;stream.pInputSurface=input_.Get();
+        if(FAILED(video_context_->VideoProcessorBlt(processor_.Get(),outputs_[index].Get(),0,1,&stream))){failed_=true;return nullptr;}
+        gpu_->context->End(done_.Get());gpu_->context->Flush();
+      }
+      pending_index_=index;
     }
-    for(;;){
+    const auto deadline=std::chrono::steady_clock::now()+poll_budget;
+    do{
       BOOL finished=FALSE;HRESULT hr;
       {std::lock_guard lock(gpu_->mutex);hr=gpu_->context->GetData(done_.Get(),&finished,sizeof(finished),0);}
-      if(hr==S_OK&&finished)break;if(FAILED(hr))return nullptr;
+      if(hr==S_OK&&finished){const size_t index=*pending_index_;pending_index_.reset();return pool_[index];}
+      if(FAILED(hr)){failed_=true;return nullptr;}
       std::this_thread::yield();
-    }
-    return pool_[index];
+    }while(std::chrono::steady_clock::now()<deadline);
+    return nullptr;
   }
+  bool failed()const{return failed_;}
  private:
   void release_frame(){if(holding_&&duplication_)duplication_->ReleaseFrame();holding_=false;}
   bool duplicate(){follow_input_desktop();return SUCCEEDED(output_->DuplicateOutput(gpu_->device.Get(),&duplication_));}
@@ -217,7 +226,8 @@ class GpuDesktop {
     D3D11_QUERY_DESC query{D3D11_QUERY_EVENT,0};
     return SUCCEEDED(gpu_->device->CreateQuery(&query,&done_));
   }
-  GpuShared* gpu_=nullptr;bool holding_=false;
+  GpuShared* gpu_=nullptr;bool holding_=false,failed_=false;
+  std::optional<size_t> pending_index_;
   Microsoft::WRL::ComPtr<IDXGIOutput1> output_;Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
   Microsoft::WRL::ComPtr<ID3D11VideoDevice> video_device_;Microsoft::WRL::ComPtr<ID3D11VideoContext> video_context_;
   Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> enumerator_;Microsoft::WRL::ComPtr<ID3D11VideoProcessor> processor_;

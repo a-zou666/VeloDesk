@@ -29,6 +29,10 @@ pub struct Status {
     pub sharing: bool,
     pub device: String,
     pub configured: bool,
+    #[serde(default)]
+    pub server: String,
+    #[serde(default)]
+    pub pin: String,
     pub saved: Vec<Saved>,
     pub failure: String,
     pub version: String,

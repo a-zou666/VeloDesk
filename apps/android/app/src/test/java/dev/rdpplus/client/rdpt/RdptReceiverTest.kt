@@ -24,6 +24,91 @@ class RdptReceiverTest {
     }
     private fun bytes(n: Int, seed: Long) = ByteArray(n).also { java.util.Random(seed).nextBytes(it) }
 
+    @Test fun onlyProgressCanExtendTheFirstKeyDeadline() {
+        val r = RdptReceiver(7)
+        val data = bytes(5000, 99)
+        val parts = frame(0, data, true, 0)
+        val frames = parts.flatMapIndexed { i, part -> r.onPacket(i * 100_000L, part.second) }
+        assertArrayEquals(data, frames.single().data)
+        val stalled = RdptReceiver(7)
+        stalled.onPacket(0, parts.first().second)
+        stalled.onPacket(200_000, parts.first().second)
+        stalled.poll(300_000)
+        assertEquals(1L, stalled.droppedFrames)
+    }
+
+    @Test fun laterPFramesDoNotCancelProgressOnAStillArrivingFirstKey() {
+        val r = RdptReceiver(7)
+        val key = bytes(5000, 100)
+        val dependent = bytes(3000, 101)
+        val keyParts = frame(0, key, true, 0)
+        val pParts = frame(1, dependent, false, 0)
+        val arrivals = ArrayList<Pair<Long, ByteArray>>()
+        keyParts.forEachIndexed { i, part -> arrivals += i * 90_000L to part.second }
+        pParts.forEach { (_, packet) -> arrivals += 160_000L to packet }
+        val got = arrivals.sortedBy { it.first }.flatMap { (at, packet) -> r.onPacket(at, packet) }
+
+        assertEquals(listOf(0L, 1L), got.map { it.id })
+        assertArrayEquals(key, got[0].data)
+        assertArrayEquals(dependent, got[1].data)
+        assertEquals(0L, r.droppedFrames)
+    }
+
+    @Test fun lateStartupKeyCanRecoverAfterAnEarlierDeltaWasDropped() {
+        val r = RdptReceiver(7)
+        val p = frame(1, bytes(1200, 110), false, 0)
+        for ((_, packet) in p) assertTrue(r.onPacket(1000, packet).isEmpty())
+        assertEquals(1L, r.droppedFrames)
+        val key = frame(0, bytes(1200, 111), true, 0)
+        val got = key.flatMap { (_, packet) -> r.onPacket(2000, packet) }
+        assertEquals(listOf(0L), got.map { it.id })
+        assertTrue(got.single().key)
+        assertFalse(r.keyNeeded)
+    }
+
+    @Test fun completeNewKeyBypassesAStalledIncompleteStartupKey() {
+        val r = RdptReceiver(7)
+        val old = frame(0, bytes(5000, 112), true, 0)
+        r.onPacket(1000, old.first().second)
+        val replacement = frame(2, bytes(1200, 113), true, 0)
+        val got = replacement.flatMap { (_, packet) -> r.onPacket(20_000, packet) }
+        assertEquals(listOf(2L), got.map { it.id })
+        assertTrue(got.single().key)
+        assertEquals(2L, r.droppedFrames)
+        assertFalse(r.keyNeeded)
+    }
+
+    @Test fun onlyACompleteReplacementCanPreemptAProgressingKey() {
+        val r = RdptReceiver(7)
+        val initial = frame(0, bytes(3300, 114), true, 0)
+        val replacement = frame(1, bytes(3300, 115), true, 0)
+        r.onPacket(1000, initial[0].second)
+        r.onPacket(180_000, initial[1].second)
+        r.onPacket(210_000, replacement[0].second)
+        assertTrue(r.poll(270_000).isEmpty())
+        assertEquals(0L, r.droppedFrames)
+        assertEquals(0L, r.onPacket(300_000, initial[2].second).single().id)
+    }
+
+    @Test fun replacementRecoveryBypassesGapsOnlyWhileTheReferenceIsValid() {
+        val r = RdptReceiver(7).apply { rfiEnabled = true }
+        r.onPacket(1000, frame(0, bytes(500, 116), true, 0).single().second)
+        r.onPacket(10_000, frame(2, bytes(500, 117), false, 0).single().second)
+        r.poll(200_000)
+        assertTrue(r.recoveryNeeded)
+        r.onPacket(205_000, frame(3, bytes(3300, 118), false, 0, true).first().second)
+        val repaired = r.onPacket(210_000, frame(5, bytes(500, 119), false, 0, true).single().second)
+        assertEquals(5L, repaired.single().id)
+        assertEquals(4L, r.droppedFrames)
+        assertFalse(r.recoveryNeeded)
+        r.requireKey()
+        val invalid = r.onPacket(215_000, frame(7, bytes(500, 120), false, 0, true).single().second)
+        assertTrue(invalid.isEmpty())
+        assertTrue(r.poll(450_000).isEmpty())
+        assertTrue(r.keyNeeded)
+        assertFalse(r.recoveryNeeded)
+    }
+
     @Test fun deliversExactBytesAndRecoversLostShards() {
         val r = RdptReceiver(7)
         val data = bytes(150_000, 1)  // three blocks
@@ -54,7 +139,7 @@ class RdptReceiverTest {
         val f0 = frame(0, bytes(5000, 4), true, 0)
         for ((index, p) in f0) if (index != 2) r.onPacket(0, p)
         assertTrue("not settled yet", r.feedback(1000).nacks.isEmpty())
-        val fb = r.feedback(6000)
+        val fb = r.feedback(20_000)
         assertEquals(listOf(RdptWire.Nack(0, 0, 4)), fb.nacks)
         assertTrue(fb.keyRequest)  // no key frame delivered yet
         assertTrue(r.poll(260_000).isEmpty())
@@ -106,7 +191,7 @@ class RdptReceiverTest {
         assertFalse(r.recoveryNeeded)
         assertFalse(r.keyNeeded)
 
-        // If another drop gets no recovery within 1.2s, escalate to IDR.
+        // Once an RFI request times out, escalate to IDR.
         for ((_, p) in frame(6, bytes(1600, 14), false, 0)) r.onPacket(400_000, p)
         assertTrue(r.poll(700_000).isEmpty())
         assertTrue(r.recoveryNeeded)
@@ -125,6 +210,26 @@ class RdptReceiverTest {
         val fb = r.feedback(40_000)
         assertEquals(0L, fb.received)
         assertEquals(0L, fb.lost)
+    }
+
+    @Test fun lossWindowToleratesReorderingAndIgnoresDuplicates() {
+        val loss = LossWindow()
+        loss.add(100)
+        for (seq in 102L..108L) { loss.add(seq); loss.add(seq) }
+        loss.add(101) // arrives after seven newer shards, but before the reorder window closes
+        for (seq in 109L..140L) loss.add(seq)
+        val c = loss.take()
+        assertEquals(0L, c.lost)
+        assertEquals(0L, c.runs)
+        assertEquals(41L - LossWindow.REORDER, c.received)
+    }
+
+    @Test fun waitsThroughShortJitterBeforeNackingAnIncompleteBlock() {
+        val r = RdptReceiver(7)
+        val f0 = frame(0, bytes(5000, 51), true, 0)
+        for ((index, p) in f0) if (index != 2) r.onPacket(0, p)
+        assertTrue(r.feedback(10_000).nacks.isEmpty())
+        assertEquals(listOf(RdptWire.Nack(0, 0, 4)), r.feedback(20_000).nacks)
     }
 
     @Test fun legacyReceiverOmitsAckTrailerWhenRfiNotNegotiated() {

@@ -405,8 +405,8 @@ class DashboardActivity : Activity() {
             addView(heading("控制偏好"))
             addView(preferenceSpinner("Win 键替代", WinSubstitute.labels, "winSubstitute", WinSubstitute.explanation))
             addView(preferenceSpinner("触控滚动方式", TouchpadScroll.Mode.values().map { it.label }.toTypedArray(), "scrollMode"))
-            addView(preferenceSpinner("连接线路", arrayOf("自动（局域网直连 / 公网抗丢包中转，推荐）", "全程抗丢包中转（最稳）"), "rdptPathMode",
-                "同局域网自动直连，公网一律走抗丢包中转，全程锁死单线不乱切换。", defaultIndex = 0))
+            addView(preferenceSpinner("连接线路", ConnectionPathPresentation.options, "rdptPathMode",
+                ConnectionPathPresentation.explanation, defaultIndex = 0))
             addView(button("会话显示设置（全屏、旋转、画面铺满）") { SessionDisplaySettings.show(this@DashboardActivity) })
         }
         val about = card().apply {
@@ -425,7 +425,7 @@ class DashboardActivity : Activity() {
                     monospace = true
                 )
             })
-            addView(text("RDPPlus ${packageManager.getPackageInfo(packageName, 0).versionName}", 12f, UiTheme.muted))
+            addView(text("VeloDesk ${packageManager.getPackageInfo(packageName, 0).versionName}", 12f, UiTheme.muted))
         }
         page.addView(homeLayout.settings(listOf("账号与本机" to local, "控制偏好" to preferences, "服务器与帮助" to about)))
         return page
@@ -489,10 +489,10 @@ class DashboardActivity : Activity() {
         val brand = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(CinnabarSealView(this@DashboardActivity, if (isTablet) 38 else 34),
+            addView(VeloDeskLogo(this@DashboardActivity, if (isTablet) 38 else 34),
                 LinearLayout.LayoutParams(-2, -2))
             addView(stack().apply {
-                addView(label("RDPPlus", 17f, UiTheme.ink, true).apply { typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD) })
+                addView(label("VeloDesk", 17f, UiTheme.ink, true).apply { typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD) })
                 addView(label(if (isTablet) "青绿远控 · 平板" else "青绿远控", 11f, UiTheme.muted))
             }, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(10) })
         }

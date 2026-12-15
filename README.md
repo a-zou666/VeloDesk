@@ -28,9 +28,9 @@
 
 ## 为什么选择 VeloDesk？
 
-传统远程桌面在**移动网络 / 热点 / 跨省弱网**下容易出现花屏、掉帧、断流或鼠标漂移；在平板上触摸控制 Windows 时，往往只能模拟笨拙的“鼠标拖拽”。**VeloDesk** 从零设计了一套面向量产与日常高频使用的自托管链路：
+传统远程桌面在**移动网络 / 热点 / 跨省弱网**下容易出现花屏、掉帧、断流或鼠标漂移；在平板上触摸控制 Windows 时，往往只能模拟笨拙的“鼠标拖拽”。**VeloDesk** 面向日常远程办公设计，支持自托管、直连优先和弱网恢复。弱网测试是可复现的仿真和本机环回数据，不代表任意公网都能保持无卡顿或原画质。
 
-- **自研抗丢包视频传输层（RDPT）**：在纯 UDP 上实现 GF(2⁸) Cauchy Reed-Solomon 纠删码，结合 RTT、突发连丢率与排队延迟自适应调速与动态加冗余，高丢包环境下依然丝滑跟手。
+- **自研抗丢包视频传输层（RDPT）**：在 UDP 上实现 GF(2⁸) Cauchy Reed-Solomon 纠删码，结合 RTT、突发连丢率与排队延迟自适应调速与动态加冗余。具体画质和流畅度仍受端到端可用带宽、丢包与设备影响。
 - **微软 Surface 级原生多点触控**：Android 控制端在直触模式下直接通过 Windows `InjectTouchInput` 注入 1–10 指原生触控，完整支持轻点左键、单指惯性滑动滚动、长按方框右键、双指捏合缩放与应用内滑块拖动。
 - **全链路低延迟硬件加速**：Windows 被控端支持 DXGI 采集 + NVENC（含参考帧失效快速恢复 RFI）及 Media Foundation 硬件 H.264（Intel QSV / AMD AMF）；Android 端使用 `MediaCodec` 硬解，Windows 查看端使用 Rust + Slint + D3D11 硬解。
 - **独立系统音频与虚拟麦摄**：通过 Windows Process Loopback 直接采集被控端应用声音（**被控电脑静音或音量调为 0 也不影响控制端收听**），并支持把手机/平板麦克风与摄像头经加密媒体通道传入被控电脑。
@@ -111,13 +111,18 @@ flowchart LR
 
 前往 [**Releases 页面**](https://github.com/a-zou666/VeloDesk/releases/latest) 直接下载预编译安装包：
 
+当前预发布版本为 **Windows 0.5.8-alpha / Android 0.4.9**。本版本提供 Windows x64 与 ARM64，Android APK，以及 Linux x86-64 与 ARM64 中转服务端。详细测试范围、已知限制和安装包 SHA-256 见 Release 附件及 [`docs/release-0.5.8-alpha.md`](docs/release-0.5.8-alpha.md)。
+
 - **Windows 端（被控端 + 控制查看端一体化）**：
   - 安装版：`VeloDesk-Windows-*-Setup.exe`（推荐，自动注册 UAC 穿透助手服务）
   - 便携版：`VeloDesk-Windows-*-portable.zip`（解压即用）
 - **Android 端（手机 / 平板控制端）**：
   - 安装包：`VeloDesk-Android-*.apk`
 - **Linux 服务端（可选，公网穿透/中继需要）**：
-  - 静态二进制：`velodesk-server-linux-amd64`
+  - x86-64 静态二进制：`velodesk-server-linux-amd64`
+  - ARM64 静态二进制：`velodesk-server-linux-arm64`
+
+Linux 桌面控制端和被控端尚未提供。本项目的 Linux 构建目前是中转服务端。
 
 > 仅在**同一局域网**内连接时，无需部署公网服务端，直接在电脑端切换局域网模式即可配对使用。
 
@@ -142,8 +147,8 @@ flowchart LR
 ```bash
 git clone https://github.com/a-zou666/VeloDesk.git
 cd VeloDesk
-# 将 Releases 下载的 velodesk-server-linux-amd64 放到当前目录
-chmod +x velodesk-server-linux-amd64
+# 将与服务器 CPU 架构匹配的 Releases 二进制放到当前目录
+chmod +x velodesk-server-linux-amd64 # ARM64 使用 velodesk-server-linux-arm64
 BIN_PATH=./velodesk-server-linux-amd64 sudo -E bash deploy/install-server.sh <你的公网IP>
 ```
 

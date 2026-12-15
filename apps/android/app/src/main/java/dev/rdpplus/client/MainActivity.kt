@@ -369,7 +369,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             connectionDiagnostics?.let { diagnostics ->
                 val report = fullReport(diagnostics)
                 val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("RDPPlus 连接诊断", report))
+                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("VeloDesk 连接诊断", report))
                 val synced = clipboardSync?.push(report, force = true) == true
                 Toast.makeText(
                     this,
@@ -460,7 +460,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             report.lines().drop(1).take(3).joinToString("\n") + "\n\n已保留诊断，可复制给协助排查的人。",
             positiveText = "复制诊断",
             onPositive = {
-                (getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(android.content.ClipData.newPlainText("RDPPlus 异常诊断", report))
+                (getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(android.content.ClipData.newPlainText("VeloDesk 异常诊断", report))
                 clipboardSync?.push(report, force = true)
                 Toast.makeText(this, "诊断已复制", Toast.LENGTH_SHORT).show()
             },

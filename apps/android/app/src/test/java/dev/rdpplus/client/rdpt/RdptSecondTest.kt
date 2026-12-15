@@ -6,6 +6,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 
 /** Second network (Wi-Fi + cellular): direction-3 envelopes, frames over either path, feedback failover. */
@@ -102,5 +103,53 @@ class RdptSecondTest {
         val ms = System.currentTimeMillis() - cut
         assertTrue("feedback failover took $ms ms", ms < 2400)
         link.close(); running.set(false); hostThread.join(500); host.close()
+    }
+
+    @Test fun directJitterStaysLockedThenRelayTakesOverOnceAndStaysSticky() {
+        val key = ByteArray(32) { (it * 11 + 1).toByte() }
+        val token = ByteArray(16) { (it + 31).toByte() }
+        val paths = java.util.concurrent.CopyOnWriteArrayList<String>()
+        RdptRelayTest.TestRelay("pw").use { relay ->
+            val relayAddress = InetSocketAddress(InetAddress.getByName("127.0.0.1"), relay.port)
+            val link = RdptLink(key, 502, object : RdptLink.Events {
+                override fun locked(path: String) {}
+                override fun frame(frame: RdptReceiver.Frame) {}
+                override fun silent() {}
+                override fun pathChanged(path: String) { paths.add(path) }
+            })
+            link.setRelay(listOf(RdptControl.Candidate("127.0.0.1", relay.port)), token, "u:r:client", "pw")
+            link.start()
+            RdptRelayTest.FakeHost(key, relayAddress, token).use { host ->
+                host.direct = InetSocketAddress(InetAddress.getByName("127.0.0.1"), link.port)
+                link.setRemote(listOf(RdptControl.Candidate("127.0.0.1", host.socket.localPort)))
+                assertTrue(waitFor(3000) { link.peer != null && !link.relayed && link.relayBound && link.relayPeerBound })
+
+                // A 600 ms one-way gap is shorter than the takeover window and must not change paths.
+                host.directOff = true
+                Thread.sleep(600)
+                assertFalse(link.relayed)
+                assertEquals(0, link.pathChanges)
+                host.directOff = false
+                assertTrue(waitFor(1000) { link.heardAgoMs() < 100 })
+                Thread.sleep(200)
+
+                // Sustained one-way loss switches after the 1.5 s direct-path silence threshold.
+                host.directOff = true
+                val cutAt = System.currentTimeMillis()
+                assertTrue(waitFor(2200) { link.relayed })
+                val elapsed = System.currentTimeMillis() - cutAt
+                assertTrue("relay takeover took $elapsed ms", elapsed in 1100..2000)
+                assertEquals(1, link.pathChanges)
+                assertEquals(listOf("relay4"), paths)
+
+                // Direct traffic returning after takeover cannot reclaim the path.
+                host.directOff = false
+                Thread.sleep(500)
+                assertTrue(link.relayed)
+                assertEquals(1, link.pathChanges)
+                assertEquals(listOf("relay4"), paths)
+            }
+            link.close()
+        }
     }
 }

@@ -4,46 +4,12 @@ import android.content.Context
 import android.graphics.*
 import android.view.View
 
-/** Cinnabar Chinese Seal Stamp ("远") with fine cream inner border. */
-class CinnabarSealView @JvmOverloads constructor(
-    context: Context,
-    private val sizeDp: Int = 38
-) : View(context) {
-    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = UiTheme.danger
-        style = Paint.Style.FILL
-    }
-    private val innerStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(190, 247, 230, 226)
-        style = Paint.Style.STROKE
-        strokeWidth = UiTheme.dp(context, 1).toFloat().coerceAtLeast(1.5f)
-    }
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = UiTheme.surface
-        typeface = Typeface.SERIF
-        isFakeBoldText = true
-        textAlign = Paint.Align.CENTER
-    }
+class VeloDeskLogo(context: Context, private val sizeDp: Int) : android.widget.ImageView(context) {
+    init { setImageResource(R.mipmap.velodesk_icon) }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val px = UiTheme.dp(context, sizeDp)
         setMeasuredDimension(px, px)
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        val w = width.toFloat()
-        val h = height.toFloat()
-        val r = w * 0.25f
-        val rect = RectF(0f, 0f, w, h)
-        canvas.drawRoundRect(rect, r, r, fillPaint)
-        val inset = w * 0.09f
-        val innerRect = RectF(inset, inset, w - inset, h - inset)
-        canvas.drawRoundRect(innerRect, r * 0.72f, r * 0.72f, innerStroke)
-        textPaint.textSize = h * 0.50f
-        val fm = textPaint.fontMetrics
-        val baseline = h / 2f - (fm.ascent + fm.descent) / 2f
-        canvas.drawText("远", w / 2f, baseline, textPaint)
     }
 }
 

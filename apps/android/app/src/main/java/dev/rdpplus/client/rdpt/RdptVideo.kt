@@ -7,22 +7,23 @@ import dev.rdpplus.client.ConnectionDiagnostics
 import org.webrtc.EglBase
 import org.webrtc.VideoFrame
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 
 /**
  * One RDPT video attempt, owned by RemoteSession on the main thread:
  * offer (key, session, candidates) -> answer -> connectivity checks -> "rdpt-start" ->
- * first decoded frame -> "rdpt-active". Desktop video is RDPT-only ("rdpt-strict" is sent before each
- * offer, the host never resumes WebRTC video): any failure stops the attempt and [changed] reports false,
- * RemoteSession then retries or ends the session (see [RdptPolicy]). While ACTIVE, a quiet spell shorter
- * than [RdptPolicy.HARD_MS] only logs RDPT_SUSPECT and asks for key frames; the link keeps running.
+ * first decoded frame -> "rdpt-active". The host pauses WebRTC video after "rdpt-strict"; on a
+ * sustained RDPT failure, [RemoteSession] asks it to resume WebRTC and moves media to the fallback path.
+ * Short quiet spells keep RDPT running and request key frames while incoming packets show the path is alive.
  */
 internal class RdptVideo(private val context: Context, private val egl: EglBase.Context,
                          private val diagnostics: ConnectionDiagnostics, private val main: Handler,
                          private val turnUrls: List<String>, private val send: (String) -> Boolean,
                          private val relay: Relay?,
                          private val present: (VideoFrame) -> Unit, private val changed: (Boolean, String) -> Unit,
+                         private val prepareFallback: (String) -> Unit,
                          private val forceRelayOnly: Boolean = false) {
     /** The room's TURN credentials and the RDPT relay entries from /v1/ice (rdptRelay). */
     data class Relay(val entries: List<RdptControl.Candidate>, val username: String, val password: String)
@@ -30,6 +31,7 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
         AUTO(0, "auto"), DIRECT_ONLY(1, "direct"), RELAY_ONLY(2, "relay")
     }
     companion object {
+        private const val STUN_GATHER_TIMEOUT_MS = 250L
         /** Always on: the old "rdptMode" setting is gone and a stored value from an old install is ignored. */
         @Suppress("UNUSED_PARAMETER")
         fun enabled(context: Context) = true
@@ -40,6 +42,14 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
             1, 2 -> PathMode.RELAY_ONLY
             else -> PathMode.AUTO
         }
+        /** AUTO probes local IPv4, STUN and globally routable IPv6, retaining the relay. */
+        internal fun gatherDirectCandidates(
+            mode: PathMode,
+            local: () -> List<RdptControl.Candidate>,
+            stun: () -> List<RdptControl.Candidate>
+        ): Pair<List<RdptControl.Candidate>, List<RdptControl.Candidate>> =
+            if (mode == PathMode.RELAY_ONLY) emptyList<RdptControl.Candidate>() to emptyList()
+            else local() to stun()
     }
     private enum class State { GATHERING, OFFERED, PROBING, STARTING, ACTIVE, STOPPED }
     private var state = State.GATHERING
@@ -64,26 +74,40 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
     private var lastStats: LongArray? = null
     private var anomalyStats: LongArray? = null
     private var lastAnomalyMs = 0L
+    private val playback = RdptPlaybackGuard()
+    private var handoverPending = false
+    private var handoverAtFrames = 0L
+    private var cooldownUntil = 0L
+    fun recoveredDuringHandover() = handoverPending && frames - handoverAtFrames >= 3 &&
+        android.os.SystemClock.elapsedRealtime() - lastFrameMs < 750L
+    fun cancelHandover() {
+        handoverPending = false
+        val now = android.os.SystemClock.elapsedRealtime()
+        cooldownUntil = now + 3_000L
+        playback.routeChanged(now)
+    }
     private val recoveryTimes = ArrayDeque<Long>()
     private val watchdog = object : Runnable {
         override fun run() {
             if (stopped) return
             val now = android.os.SystemClock.elapsedRealtime()
+            if (state == State.STARTING || state == State.ACTIVE) link?.let { checkWeakNetwork(it, now) }
+            if (stopped) return
             when (state) {
                 State.GATHERING, State.OFFERED -> if (now - startedAt > 4500) stop("no_answer", true)
                 State.PROBING -> if (now - startedAt > 5000) stop("no_path", true)
-                State.STARTING -> if (now - startedAt > 9000) stop("no_video", true)
-                State.ACTIVE -> {
-                    link?.let { checkWeakNetwork(it, now) }
-                    val idle = now - lastFrameMs
-                    val stallMs = if (suspectAt != 0L) now - suspectAt else idle
-                    if (idle > RdptPolicy.SUSPECT_MS) markSuspect("stall", idle)
-                    if (suspectAt != 0L) {
-                        // Packets are arriving but nothing decodes steadily: ask for a key frame once a second.
-                        val l = link
-                        if (l != null && l.heardAgoMs() < 1000 && now - keyAskedAt >= 1000) { keyAskedAt = now; l.wantKey() }
+                State.STARTING, State.ACTIVE -> {
+                    val l = link
+                    val idle = if (state == State.ACTIVE) now - lastFrameMs else now - keyAskedAt
+                    if (idle >= 1_000L) markSuspect("stall", idle)
+                    // Let the receiver finish a recoverable key frame. Repeated requests during
+                    // a deep queue would replace it with another large frame before it could drain.
+                    if (l != null && idle >= 1_000L && l.heardAgoMs() < 1_000L &&
+                        now - keyAskedAt >= RdptPolicy.KEY_INTERVAL_MS && (l.queueMs < 200 || now - keyAskedAt >= 2_500L)) {
+                        keyAskedAt = now
+                        l.wantKey()
+                        diagnostics.event("RDPT_KEY_REQUEST state=$state packets=${l.packets} frames=$frames")
                     }
-                    if (stallMs > RdptPolicy.HARD_MS) stop(if (link?.let { it.heardAgoMs() < 1000 } == true) "client_stall" else "silent", true)
                 }
                 State.STOPPED -> return
             }
@@ -100,8 +124,9 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
         l.start()
         main.postDelayed(watchdog, 250)
         Thread({
-            val local = if (mode == PathMode.RELAY_ONLY) emptyList() else localCandidates(l.port)
-            val stun = if (mode == PathMode.RELAY_ONLY || useRelay) emptyList() else l.stun(turnUrls.mapNotNull { RdptControl.stunServer(it) }.distinct(), 600)
+            val (local, stun) = gatherDirectCandidates(mode, { localCandidates(l.port) }, {
+                l.stun(turnUrls.mapNotNull { RdptControl.stunServer(it) }.distinct(), STUN_GATHER_TIMEOUT_MS)
+            })
             val all = (local + stun).distinct().take(RdptControl.MAX_CANDIDATES)
             main.post {
                 if (stopped) return@post
@@ -125,7 +150,7 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
                 state = State.PROBING
                 diagnostics.event("RDPT_ANSWER candidates=${cands.size} relay=${if (RdptControl.answerRelay(text)) 1 else 0} rfi=${if (RdptControl.answerRfi(text)) 1 else 0}")
                 link?.setRfiEnabled(RdptControl.answerRfi(text))
-                link?.setRemote(if (mode == PathMode.RELAY_ONLY) emptyList() else cands, allowIpv6Direct = mode == PathMode.DIRECT_ONLY)
+                link?.setRemote(if (mode == PathMode.RELAY_ONLY) emptyList() else cands, allowIpv6Direct = mode != PathMode.RELAY_ONLY)
             }
             "rdpt-rfi" -> {
                 val on = text.trim().endsWith(" 1")
@@ -144,11 +169,12 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
         main.removeCallbacks(watchdog)
         if (tell) send("rdpt-stop $reason")
         releaseSecond()
+        val totals = link?.let { " packets=${it.packets} lost=${it.lostPackets} recovered=${it.recovered} dropped=${it.dropped} queue_ms=${it.queueMs} changes=${it.pathChanges}" }.orEmpty()
         val relayAtStop = relayState(); val pathAtStop = link?.pathKind() ?: path
         link?.close(); link = null
         decoder?.close(); decoder = null
         diagnostics.event("RDPT_STOP reason=$reason active=$wasActive frames=$frames up_ms=${if (activeAt > 0) android.os.SystemClock.elapsedRealtime() - activeAt else 0} " +
-            "relay=$relayAtStop path=$pathAtStop local=$localCount stun=$stunCount relays=${if (useRelay) relay!!.entries.size else 0}")
+            "relay=$relayAtStop path=$pathAtStop local=$localCount stun=$stunCount relays=${if (useRelay) relay!!.entries.size else 0}$totals")
         changed(false, reason)
     }
 
@@ -172,7 +198,6 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
     /** Current path kind (lan4, ipv6, wan4, relay4...), for the session's line badge. */
     fun path(): String = link?.pathKind() ?: path
     private fun checkWeakNetwork(l: RdptLink, now: Long) {
-        if (state != State.ACTIVE) return
         val stats = longArrayOf(now, l.bytes, l.packets, l.lostPackets)
         val previous = anomalyStats
         if (previous != null && now - previous[0] < 250L) return
@@ -187,10 +212,19 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
                 l.pathKind(), l.rttMs.toInt(), l.queueMs, recentLoss * 100.0, recentMbps))
             lastAnomalyMs = now
         }
+        val severe = RdptPolicy.severeNetwork(recentLoss, l.queueMs, received + lost)
+        // Pings and acknowledgments are tiny. Only a non-trivial media burst counts as
+        // key-frame progress, so 4 Hz heartbeats cannot extend the first-frame deadline.
+        val media = previous != null && stats[1] - previous[1] > 1024L
+        val reason = playback.sample(now, frames, lastFrameMs, l.heardAgoMs(), media, severe) ?: return
+        if (handoverPending || now < cooldownUntil) return
+        handoverPending = true
+        handoverAtFrames = frames
+        diagnostics.event("RDPT_HANDOVER reason=$reason path=$path frames=$frames queue_ms=${l.queueMs} heard_ms=${l.heardAgoMs()}")
+        prepareFallback(reason)
     }
     fun sample(): String {
         val l = link ?: return "RDPT_SAMPLE none"
-        checkWeakNetwork(l, android.os.SystemClock.elapsedRealtime())
         val relayState = relayState()
         val secondState = if (l.secondAlive) "${l.secondKind()}/${l.secondRttMs.toInt()}ms/${l.secondPackets}" else "-"
         return "RDPT_SAMPLE path=${l.pathKind()} relay=$relayState second=$secondState changes=${l.pathChanges} rtt_ms=${l.rttMs.toInt()} packets=${l.packets} lost=${l.lostPackets} recovered=${l.recovered} dropped=${l.dropped} queue_ms=${l.queueMs} frames=$frames decoder=${decoder?.name ?: "-"}"
@@ -218,6 +252,8 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
                         catch (e: Exception) { stop("decoder", true); return@post }
                 decoder = d
                 link?.streaming = true
+                keyAskedAt = android.os.SystemClock.elapsedRealtime()
+                playback.start(keyAskedAt)
                 state = State.STARTING
                 if (!send("rdpt-start")) stop("channel", false)
             }
@@ -228,6 +264,10 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
         override fun pathChanged(path: String) {
             main.post {
                 if (stopped) return@post
+                // Queue and loss measurements belong to a path. Do not carry a severe streak
+                // across a handover or compare counters sampled on opposite sides of it.
+                anomalyStats = null
+                playback.routeChanged(android.os.SystemClock.elapsedRealtime())
                 this@RdptVideo.path = path
                 diagnostics.event("RDPT_PATH_CHANGE now=$path changes=${link?.pathChanges ?: 0}")
                 if (state == State.ACTIVE) changed(true, path)
@@ -320,6 +360,9 @@ internal class RdptVideo(private val context: Context, private val egl: EglBase.
         val v4 = addresses.filterIsInstance<Inet4Address>()
             .filter { it.isSiteLocalAddress && !it.isLoopbackAddress && !it.isLinkLocalAddress && !it.isAnyLocalAddress && !it.isMulticastAddress }
             .take(4)
-        return v4.mapNotNull { a -> a.hostAddress?.substringBefore('%')?.let { RdptControl.Candidate(it, port) } }
+        val v6 = addresses.filterIsInstance<Inet6Address>()
+            .filter { (it.address[0].toInt() and 0xe0) == 0x20 }
+            .take(3)
+        return (v4 + v6).mapNotNull { a -> a.hostAddress?.substringBefore('%')?.let { RdptControl.Candidate(it, port) } }
     }
 }

@@ -6,6 +6,16 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 
+/** Prefer IPv4 when available unless the caller explicitly enables direct IPv6. */
+internal fun rdptPreferIpv4Candidates(
+    candidates: List<InetSocketAddress>,
+    allowIpv6Direct: Boolean,
+    hasRelay: Boolean
+): List<InetSocketAddress> =
+    if (!allowIpv6Direct && (hasRelay || candidates.any { it.address is java.net.Inet4Address })) {
+        candidates.filter { it.address !is java.net.Inet6Address }
+    } else candidates
+
 /**
  * Client end of the RDPT UDP path (host end: core/include/rdpplus/rdpt/udp_link.hpp).
  * One thread owns the socket's receive side, the crypto and the [RdptReceiver]: it checks
@@ -15,6 +25,8 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     /** Second-network STUN before [attachSecond]; blocking, on the caller's thread. */
     companion object {
         const val FAILOVER_MS = 1500L
+        const val PATH_SWITCH_MS = 300L
+        private const val RELAY_PROOF_MS = 750L
         const val DIRECT_PREFER_MS = 250L
         fun stunOn(s: DatagramSocket, servers: List<Pair<String, Int>>, timeoutMs: Long): List<RdptControl.Candidate> {
             val random = java.security.SecureRandom()
@@ -65,8 +77,13 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     private val receiver = RdptReceiver(session)
     private val delay = QueueDelay()
     @Volatile private var running = true
-    @Volatile private var remote: List<InetSocketAddress> = emptyList()
-    @Volatile private var probeUntil = 0L
+    // The UDP socket binds before the host answers on the control channel. Publish the
+    // candidates, admission policy and preference window together to the receive thread.
+    private data class ProbePlan(
+        val direct: List<InetSocketAddress>, val allowIpv6: Boolean,
+        val probeUntil: Long, val directPreferUntil: Long
+    )
+    @Volatile private var plan: ProbePlan? = null
     @Volatile var peer: InetSocketAddress? = null; private set
     private var peerCounter = 0L
     @Volatile var rttMs = 0.0; private set
@@ -174,18 +191,14 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     }
     fun setRemote(candidates: List<RdptControl.Candidate>, probeMs: Long = 5000, allowIpv6Direct: Boolean = false) {
         val resolved = candidates.mapNotNull { c -> try { InetSocketAddress(InetAddress.getByName(c.ip), c.port) } catch (_: Exception) { null } }
-        remote = if (!allowIpv6Direct && relays.isNotEmpty()) {
-            resolved.filter { it.address is java.net.Inet4Address && (it.address.isSiteLocalAddress || it.address.isLoopbackAddress) }
-        } else if (!allowIpv6Direct && resolved.any { it.address is java.net.Inet4Address }) {
-            resolved.filter { it.address !is java.net.Inet6Address }
-        } else resolved
+        val direct = rdptPreferIpv4Candidates(resolved, allowIpv6Direct, relays.isNotEmpty()).distinct()
         val now = nowMs()
-        probeUntil = now + probeMs
-        directPreferUntil = if (remote.isNotEmpty()) now + directPreferMs else 0L
+        plan = ProbePlan(direct, allowIpv6Direct || direct.any { it.address is java.net.Inet6Address },
+            now + probeMs, if (direct.isNotEmpty()) now + directPreferMs else now)
     }
 
     // Relay (core/include/rdpplus/rdpt/relay.hpp): direct paths get a short preference window
-    // during handshake; once a single path is locked, it stays locked (no mid-session switching).
+    // during handshake. After direct failure, stay on the verified relay.
     @Volatile private var relays: List<InetSocketAddress> = emptyList()
     @Volatile private var relayActive: InetSocketAddress? = null
     private var relayToken = ByteArray(16)
@@ -193,6 +206,8 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     private var relayPass = ""
     private var bindNonce = 0L
     private var nextBindMs = 0L
+    private var lastBindMs = 0L
+    private var relayVerifiedMs: Long? = null
     private var bindUnanswered = 0
     private var binds = 0
     @Volatile var relayBound = false; private set
@@ -203,7 +218,6 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     private var peerHeardMs = 0L
     private var feedbackNow = false
     private var directPreferMs = DIRECT_PREFER_MS
-    private var directPreferUntil = 0L
     @Volatile var blockDirect = false   // tests
     @Volatile var blockRelay = false    // tests
     fun setDirectPreferMs(ms: Long) { directPreferMs = ms }
@@ -221,7 +235,9 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     }
     private fun sendBinds(now: Long) {
         val all = relays
-        if (all.isEmpty() || relayRefused != 0 || now < nextBindMs) return
+        val suspect = peer != null && !relayed && now - peerHeardMs > 300
+        if (all.isEmpty() || relayRefused != 0 || (now < nextBindMs && (!suspect || now - lastBindMs < 250))) return
+        lastBindMs = now
         if (!relayBound && bindUnanswered >= 25) return  // relay absent or UDP blocked: give up after ~5 s
         bindUnanswered++; binds++
         for (to in relayActive?.let { listOf(it) } ?: all) {
@@ -233,10 +249,14 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     private fun onRelayReply(p: ByteArray, n: Int, from: InetSocketAddress) {
         val r = RdptRelay.reply(p, n) ?: return
         if (!r.token.contentEquals(relayToken) || r.role != RdptRelay.CLIENT) return
+        // IPv4 and IPv6 replies can arrive out of order. Only the selected relay's
+        // registration describes readiness for the path being probed.
+        if (relayActive != null && relayActive != from) return
         bindUnanswered = 0
         if (r.type == RdptRelay.REFUSED) { relayRefused = if (r.value != 0) r.value else 255; return }
         if (relayActive == null) relayActive = from
         relayBound = true; relayPeerBound = r.value != 0
+        if (!relayPeerBound) relayVerifiedMs = null
     }
 
     private fun nowMs() = System.nanoTime() / 1_000_000
@@ -262,33 +282,36 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
             while (true) { val (d, from) = secondQueue.poll() ?: break; handle(d, d.size, from, viaSecond = true) }
             val now = nowMs()
             val currentPeer = peer
-            if (currentPeer != null && currentPeer !in relays && !relayFallbackLocked && relayBound && relayPeerBound && now - peerHeardMs > 2500) {
+            if (currentPeer != null && currentPeer !in relays && !relayFallbackLocked && relayBound && relayPeerBound && now - peerHeardMs > FAILOVER_MS &&
+                relayVerifiedMs?.let { now - it <= RELAY_PROOF_MS } == true) {
                 val relay = relayActive ?: relays.firstOrNull()
                 if (relay != null) {
                     peer = relay
                     relayFallbackLocked = true
                     pathChanges++
                     peerHeardMs = now
-                    peerCounter = 0
+                    peerCounter = 0; rttMs = 0.0
                     delay.reset(); queueMs = 0
                     feedbackNow = true
                     events.pathChanged(pathKind())
                 }
             }
             val target = peer
+            val probes = plan
             if (second != null && now >= nextSecondPing) {
                 val sp = secondPeer
-                val targets = if (sp != null) listOf(sp) else if (now < secondProbeUntil) remote else emptyList()
+                val targets = if (sp != null) listOf(sp) else if (now < secondProbeUntil) probes?.direct.orEmpty() else emptyList()
                 for (t in targets) sendSecond(RdptWire.encodePing(RdptWire.PING, 0, pingSeq++, nowUs()), t)
                 nextSecondPing = now + if (sp == null) 50 else 250
             }
-            if (now >= nextPing) {
+            if (probes != null && now >= nextPing) {
                 val suspect = target != null && (now - peerHeardMs > 300)
                 val relay = if (relayBound) relayActive?.let { listOf(it) } ?: relays else emptyList()
                 val targets = ArrayList<InetSocketAddress>()
                 if (target != null) {
                     targets.add(target)
-                } else if (now < probeUntil) { targets.addAll(remote); targets.addAll(relay) }
+                    if (suspect && target !in relays && relayPeerBound) targets.addAll(relay)
+                } else if (now < probes.probeUntil) { targets.addAll(probes.direct); targets.addAll(relay) }
                 for (t in targets) send(RdptWire.encodePing(RdptWire.PING, 0, pingSeq++, nowUs()), t)
                 nextPing = now + if (target == null) 50 else if (suspect) 100 else 250
             }
@@ -301,7 +324,7 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
                 var fb = receiver.feedback(nowUs())
                 fb = fb.copy(delayMs = delay.value())
                 lostPackets += fb.lost
-                // Main network quiet for 0.8 s while the second one answers: report over the second.
+                // Main network quiet for the failover interval while the second one answers.
                 val viaSecond = sp != null && second != null && (target == null || (now - peerHeardMs > FAILOVER_MS && now - secondHeardMs < FAILOVER_MS))
                 if (viaSecond != lastViaSecond) {
                     lastViaSecond = viaSecond
@@ -337,26 +360,43 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
         }
         val fromRelay = from in relays
         if (RdptRelay.isControl(p, n)) { if (fromRelay) onRelayReply(p, n, from); return }
+        val probes = plan ?: return
+        // Relay-only also rules out unsolicited direct probes, responses and media.
+        // Leave the source port unrestricted on direct paths for NAT rebinding.
+        if (!fromRelay && (probes.direct.isEmpty() || (!probes.allowIpv6 && from.address is java.net.Inet6Address))) return
         if (if (fromRelay) blockRelay else blockDirect) return
         if (n < RdptCrypto.OVERHEAD || (p[0].toInt() and 0xFF) != RdptCrypto.MAGIC || p[1].toInt() != RdptCrypto.TO_CLIENT) return
         val opened = crypto.open(p, n) ?: return
         if (!replay.check(opened.counter)) return
         replay.accept(opened.counter)
         val plain = opened.plain
-        val pktType = RdptWire.type(plain, plain.size)
+        val pktType = RdptWire.type(plain, plain.size) ?: return
         packets++; bytes += n + 48
         val now = nowMs()
         val current = peer
         var take = current == null
         if (current == null) {
-            if (fromRelay && remote.isNotEmpty() && now < directPreferUntil) take = false
+            if (fromRelay && now < probes.directPreferUntil) take = false
         } else if (current != from) {
             val onRelay = current in relays
-            // Single-path lock: never switch between direct and relay mid-session; only follow same-kind NAT rebinding.
-            take = opened.counter > peerCounter && (if (onRelay || relayFallbackLocked) fromRelay else !fromRelay)
+            val mediaHandover = fromRelay && pktType == RdptWire.SHARD
+            // A newer authenticated packet proves the sender, but not that it is a better path.
+            // Hosts may briefly emit over direct and relay at once, and candidate rebinding can
+            // produce packets from more than one address. Keep the current route while it is
+            // delivering packets. The watchdog promotes a verified relay after the same quiet
+            // interval, so accepting a relay shard here must obey that failover threshold too.
+            val switchQuiet = if (fromRelay && current !in relays) FAILOVER_MS else PATH_SWITCH_MS
+            val activePathQuiet = now - peerHeardMs > switchQuiet
+            val relayProven = relayBound && relayPeerBound &&
+                relayVerifiedMs?.let { now - it <= RELAY_PROOF_MS } == true
+            take = opened.counter > peerCounter && activePathQuiet &&
+                (onRelay == fromRelay || (mediaHandover && relayProven))
         }
         if (take) {
-            if (current != null) { pathChanges++; delay.reset(); queueMs = 0 }
+            if (current != null) {
+                if (fromRelay) relayFallbackLocked = true
+                pathChanges++; delay.reset(); queueMs = 0; rttMs = 0.0
+            }
             peer = from; peerCounter = opened.counter
             feedbackNow = true
         }
@@ -370,6 +410,7 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
             RdptWire.PING -> if (plain.size == RdptWire.COMMON_SIZE + 4) { plain[3] = RdptWire.PONG.toByte(); send(plain, from) }
             RdptWire.PONG -> if (plain.size == RdptWire.COMMON_SIZE + 4) {
                 val rtt = ((nowUs() - RdptWire.get(plain, 12, 4)) and 0xFFFFFFFFL) / 1000.0
+                if (fromRelay && from == relayActive && rtt <= RELAY_PROOF_MS) relayVerifiedMs = now
                 if (rtt < 5000 && fromPeer) {
                     rttMs = if (rttMs <= 0) maxOf(rtt, 0.001) else rttMs + 0.2 * (rtt - rttMs)
                     receiver.rttMs = rttMs

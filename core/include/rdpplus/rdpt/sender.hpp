@@ -5,6 +5,7 @@
 #include <deque>
 #include <map>
 #include <vector>
+#include "rdpplus/rdpt/envelope.hpp"
 #include "rdpplus/rdpt/rs.hpp"
 #include "rdpplus/rdpt/wire.hpp"
 
@@ -21,13 +22,19 @@ class LossEstimator {
     for (const auto& h : history_) if (h.at > now_us - 300000) { r += h.received; l += h.lost; }
     if (r + l >= 15) {
       const double sample = double(l) / double(r + l);
+      loss_ = decayed_loss(now_us);
       const double ewma_alpha = sample > loss_ ? 0.35 : 0.10;
       loss_ += ewma_alpha * (sample - loss_);
+      last_sample_ = now_us;
       if (sample >= peak(now_us)) { peak_ = sample; peak_at_ = now_us; }
     }
   }
   double peak(int64_t now_us) const { return peak_ > 0 ? peak_ * std::exp2(-double(now_us - peak_at_) / 1.0e6) : 0; }
-  double loss(int64_t now_us) const { return std::max(loss_, peak(now_us)); }
+  double loss(int64_t now_us) const {
+    // A low-rate or static picture can stop producing full windows. Do not carry the
+    // last busy frame's loss indefinitely into every subsequent sparse update.
+    return std::max(decayed_loss(now_us), peak(now_us));
+  }
   // Instantaneous 300 ms window loss without slow peak hold, used by Probe-Down policer checks.
   double raw_loss(int64_t now_us) const {
     uint64_t r = 0, l = 0;
@@ -41,17 +48,21 @@ class LossEstimator {
     return r ? double(l) / double(r) : 1.0;
   }
  private:
+  double decayed_loss(int64_t now_us) const {
+    const auto stale_us = now_us - last_sample_ - 300000;
+    return stale_us > 0 ? loss_ * std::exp2(-double(stale_us) / 1.0e6) : loss_;
+  }
   struct Sample { int64_t at; uint32_t received, lost, runs; };
   std::deque<Sample> history_;
   double loss_ = 0, peak_ = 0;
-  int64_t peak_at_ = 0;
+  int64_t peak_at_ = 0, last_sample_ = 0;
 };
 
 struct SenderConfig {
   bool fec = true;            // proactive parity with every frame
   bool repair = true;         // answer NACKs with fresh parity
   double fixed_rate = -1;     // >= 0: constant parity share instead of the adaptive one (comparison runs)
-  double alpha = 1.45, base = 0.02;
+  double alpha = 1.45, base = 0.04;
   double deadline_ms = 100;   // a frame later than this is a visible stutter
   int64_t repair_horizon_us = 250000;  // the receiver gives a frame up this long after it started
 };
@@ -83,6 +94,37 @@ class Sender {
   uint64_t sent_bytes() const { return sent_bytes_; }
   uint64_t repair_shards() const { return repair_shards_; }
 
+  // The pacer owns all data and repair traffic. Budget NACKs *before* RS encoding so
+  // a busy queue never consumes a block's repair quota for shards the host discards.
+  void set_send_budget(uint32_t pacing_bps, size_t queued_bytes) {
+    pacing_bps_ = pacing_bps;
+    queued_bytes_ = queued_bytes;
+  }
+  void discard_pending_frames() { frames_.clear(); }
+  void on_path_change() {
+    discard_pending_frames();
+    est_ = LossEstimator{};
+    costs_.clear();
+    rtt_ms_ = 60;
+    pacing_bps_ = 0; queued_bytes_ = 0;
+    repair_refill_us_ = -1; repair_tokens_ = 0;
+    drain_until_ = 0; parity_credit_ = 0;
+    key_request_ = rfi_request_ = false;
+  }
+  uint32_t encoder_budget_bps(int64_t now_us, uint32_t pacing_bps) const {
+    // Account for actual rounding to whole shards, key-frame protection, headers and
+    // reactive repairs. The nominal cost covers startup and a sudden increase in loss.
+    uint64_t media = 0, wire = 0;
+    for (const auto& c : costs_) if (now_us - c.at < cost_window_us) {
+      media += c.media; wire += c.wire;
+    }
+    const double nominal = (1.0 + fec_rate(now_us, false)) * (1.0 + double(wire_header) / max_shard_payload);
+    // A few tiny desktop updates can be smaller than one header. Don't let such an
+    // idle window throttle the first real scene change or resumed video.
+    const double measured = media >= max_shard_payload ? double(wire) / media : 0;
+    return uint32_t(pacing_bps / std::max(nominal, measured));
+  }
+
   // Parity share of each block (parity shards / data shards).
   double fec_rate(int64_t now_us, bool key) const {
     if (cfg_.fixed_rate >= 0) return cfg_.fixed_rate;
@@ -93,8 +135,9 @@ class Sender {
     // When a repair cannot make the deadline, the proactive parity has to cover the loss alone.
     const double df = rtt_ms_ <= dl * 0.4 ? 1.0 : rtt_ms_ >= dl * 0.9 ? 1.8 : 1.0 + 0.8 * (rtt_ms_ - dl * 0.4) / (dl * 0.5);
     const double b = est_.burst();
-    const double bf = b >= 1.8 ? 1.0 + 0.25 * std::min(b - 1.0, 2.2) : 1.0;
-    const double r = std::min(cfg_.alpha * l * df * bf + cfg_.base, 0.42);
+    const double bf = b >= 1.8 ? 1.0 + 0.30 * std::min(b - 1.0, 2.2) : 1.0;
+    const double r = std::min(cfg_.alpha * l * df * bf + cfg_.base, 0.50);
+    if (now_us < drain_until_) return std::min(r, key ? 0.08 : 0.04);
     return key ? std::min(r * 1.4, 0.60) : r;
   }
 
@@ -107,10 +150,22 @@ class Sender {
     data.resize(lay->shards() * lay->shard_len, 0);  // zero padding for the last shard
     s.data = std::move(data);
     const double r = fec_rate(now_us, key || recovery);
+    const double capped_loss = std::min(est_.loss(now_us), 0.45);
     for (auto k : lay->ks) {
-      const int m = r > 0 ? int(std::ceil(k * r)) : 0;
+      int m = r > 0 ? int(std::ceil(k * r)) : 0;
+      if (now_us < drain_until_ && cfg_.fixed_rate < 0 && r > 0 && !key && !recovery) {
+        // With small video frames, ceil(k * 4%) can add a full extra packet per packet.
+        // Carry fractional protection forward when we need to drain the path.
+        parity_credit_ += k * r;
+        m = int(parity_credit_);
+        parity_credit_ -= m;
+      }
       s.next_parity.push_back(uint8_t(std::min(m, max_shards - k)));
       s.last_repair.push_back(INT64_MIN / 2);
+      const int initial = s.next_parity.back();
+      const int budget = int(std::ceil(k / (1.0 - capped_loss)));
+      s.repair_start.push_back(uint8_t(initial));
+      s.repair_limit.push_back(uint8_t(std::min(max_shards - k - initial, std::max(4, budget))));
     }
     auto& st = frames_[frame_id] = std::move(s);
     while (!frames_.empty() && (frames_.begin()->first + 64 < frame_id)) frames_.erase(frames_.begin());
@@ -124,27 +179,60 @@ class Sender {
         if (cursor[b] < total) { out.push_back(shard(frame_id, st, b, cursor[b]++)); any = true; }
       }
     }
+    record_cost(now_us, st.size, out.size() * (st.layout.shard_len + wire_header));
     return out;
   }
 
   std::vector<std::vector<uint8_t>> on_feedback(int64_t now_us, const Feedback& fb) {
     std::vector<std::vector<uint8_t>> out;
     est_.observe(now_us, fb.received, fb.lost, fb.runs);
+    if (pacing_bps_ != 0) {
+      // Delay may be repeated by an idle receiver. Only extend the hold for new delivery
+      // evidence or a genuinely backed-up local pacer. Keep random low-delay loss protected.
+      const double bytes_per_ms = double(pacing_bps_) / 8000;
+      if ((fb.delay_ms >= 100 && (fb.received || fb.lost)) || queued_bytes_ > bytes_per_ms * 120)
+        drain_until_ = now_us + std::clamp<int64_t>(int64_t(rtt_ms_ * 2000), 200000, 500000);
+      const bool drain = now_us < drain_until_;
+      const double burst_bytes = std::max<double>(max_shard_payload + wire_header, bytes_per_ms * (drain ? 12 : 50));
+      const double fill = bytes_per_ms * (drain ? 0.08 : 0.25);
+      repair_tokens_ = repair_refill_us_ < 0 ? burst_bytes : std::min(burst_bytes, repair_tokens_ +
+                       fill * std::max<int64_t>(0, now_us - repair_refill_us_) / 1000.0);
+      repair_refill_us_ = now_us;
+    }
     if (fb.key_request) key_request_ = true;
     if (fb.ref_invalid && fb.has_ack) {
       rfi_request_ = true;
       rfi_ack_frame_ = fb.ack_frame;
     }
     if (fb.has_ack) rfi_enabled_ = true;
-    if (!cfg_.repair) return out;
+    if (!cfg_.repair || (pacing_bps_ && queued_bytes_ > double(pacing_bps_) / 80)) return out;
     const int64_t rtt_us = int64_t(rtt_ms_ * 1000);
     const int64_t horizon_us = effective_repair_horizon_us();
+    // The receiver reports queueing delay in the existing FEEDBACK field. Extend this frame's
+    // capture-based cutoff by that observed delay so queued key-frame shards can still be repaired
+    // during the receiver's post-arrival assembly window. Bound corrupted/stale values to 1 s.
+    const int64_t queue_delay_us = int64_t(std::min<uint16_t>(fb.delay_ms, 1000)) * 1000;
     const double l = est_.loss(now_us);
-    for (const auto& nack : fb.nacks) {
+    // Recovery frames restore the decoder reference chain. Repair them before older
+    // delta frames when the path budget can admit only a few shards per feedback.
+    // Receiver feedback normally lists frames in ascending order, which otherwise
+    // lets a backlog of stale P-frame NACKs consume every available repair token.
+    std::vector<const Nack*> ordered_nacks;
+    ordered_nacks.reserve(fb.nacks.size());
+    for (const auto& nack : fb.nacks) ordered_nacks.push_back(&nack);
+    const auto recovery_priority = [this](const Nack* nack) {
+      const auto it = frames_.find(nack->frame);
+      return it != frames_.end() && (it->second.key || it->second.recovery);
+    };
+    std::stable_sort(ordered_nacks.begin(), ordered_nacks.end(), [&](const Nack* a, const Nack* b) {
+      return recovery_priority(a) && !recovery_priority(b);
+    });
+    for (const Nack* nack_ptr : ordered_nacks) {
+      const auto& nack = *nack_ptr;
       auto it = frames_.find(nack.frame);
       if (it == frames_.end()) continue;
       auto& st = it->second;
-      if (now_us > st.capture_us + horizon_us) continue;  // would arrive after the receiver gave up
+      if (now_us > st.capture_us + horizon_us + (st.key || st.recovery ? queue_delay_us : 0)) continue;  // would arrive after the receiver gave up
       if (l > 0.50 && !st.key && !st.recovery) continue;  // extreme loss: save bandwidth for key/recovery frames
       const size_t first = nack.block == whole_frame ? 0 : nack.block, last = nack.block == whole_frame ? st.layout.ks.size() : size_t(nack.block) + 1;
       if (first >= st.layout.ks.size()) continue;
@@ -158,8 +246,15 @@ class Sender {
           const double capped_l = std::min(l, 0.45);
           extra = int(std::ceil(missing * capped_l / (1.0 - capped_l))) + (capped_l > 0.03 ? 1 : 0);
         }
-        const int room = max_shards - k - st.next_parity[b];
-        const int n = std::min({missing + extra, room, std::max(4, k / 2)});
+        const int sent = int(st.next_parity[b]) - st.repair_start[b];
+        const int room = std::min(max_shards - k - st.next_parity[b], int(st.repair_limit[b]) - sent);
+        if (now_us < drain_until_) extra = 0;
+        int n = std::min({missing + extra, room, std::max(4, k / 2)});
+        const size_t cost = st.layout.shard_len + wire_header;
+        if (pacing_bps_) n = std::min(n, int(repair_tokens_ / cost));
+        if (!n) continue;
+        if (pacing_bps_) repair_tokens_ -= cost * n;
+        record_cost(now_us, 0, cost * n);
         for (int i = 0; i < n; ++i) { out.push_back(shard(nack.frame, st, b, k + st.next_parity[b]++)); ++repair_shards_; }
         st.last_repair[b] = now_us;
       }
@@ -168,12 +263,26 @@ class Sender {
   }
 
  private:
+  static constexpr size_t wire_header = shard_header_size + envelope_overhead + 48;
+  static constexpr int64_t cost_window_us = 500000;
+  struct Cost { int64_t at; uint64_t media, wire; };
+  void record_cost(int64_t now_us, size_t media, size_t wire) {
+    while (!costs_.empty() && now_us - costs_.front().at >= cost_window_us) costs_.pop_front();
+    if (costs_.empty() || now_us - costs_.back().at >= 50000) costs_.push_back({now_us, 0, 0});
+    costs_.back().media += media;
+    costs_.back().wire += wire;
+  }
+  std::deque<Cost> costs_;
+  uint32_t pacing_bps_ = 0;
+  size_t queued_bytes_ = 0;
+  int64_t repair_refill_us_ = -1, drain_until_ = 0;
+  double repair_tokens_ = 0, parity_credit_ = 0;
   struct State {
     int64_t capture_us = 0;
     bool key = false, recovery = false;
     uint32_t size = 0;
     Layout layout;
-    std::vector<uint8_t> data, next_parity;
+    std::vector<uint8_t> data, next_parity, repair_start, repair_limit;
     std::vector<int64_t> last_repair;
   };
   std::vector<uint8_t> shard(uint32_t frame_id, const State& st, size_t block, int index) {

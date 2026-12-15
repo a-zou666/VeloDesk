@@ -16,6 +16,7 @@
 #include "json.hpp"
 #include "mf_decoder.hpp"
 #include "rdpt_viewer.hpp"
+#include "rdpt_fallback_policy.hpp"
 #include "media_path.hpp"
 #include "rdpplus/buffer_watch.hpp"
 #include "rdpplus/video_stall.hpp"
@@ -106,14 +107,15 @@ struct rpv_session {
  webrtc::WinsockInitializer sockets;std::atomic<bool> clock_stop{false};std::thread clock;std::shared_ptr<std::atomic<bool>> lifetime=std::make_shared<std::atomic<bool>>(true);
  std::mutex frame_mutex;rpv_frame* latest=nullptr;bool frame_pending=false;std::atomic<int> active_video{0};std::atomic<uint64_t> received{0},dropped{0};uint64_t presented=0,last_frames=0,last_bytes=0;int64_t last_stats_at=0;
  int displayed_peer=0;
- // RDPT video (rdpt_viewer.hpp) is the only carrier of desktop video: WebRTC video frames are always dropped
- // (the host keeps its WebRTC video paused after "rdpt-strict") and the last RDPT picture stays up while it recovers.
+ // RDPT owns desktop video until the host confirms rdpt-fallback. Keep the last
+ // picture while switching, then accept frames from the active WebRTC media peer.
  static constexpr int rdpt_peer=0x7FFF0001;
- bool rdpt_channel_created=false,rdpt_ever_active=false,rdpt_recovering=false;int rdpt_attempts=0,rdpt_backoff=0;int64_t rdpt_channel_at=0,rdpt_retry_at=0;uint64_t rdpt_last_bytes=0;
+ bool rdpt_channel_created=false,rdpt_ever_active=false,rdpt_recovering=false,rdpt_fallback_switch_attempted=false;int rdpt_attempts=0,rdpt_failures=0;int64_t rdpt_channel_at=0,rdpt_retry_at=0,rdpt_fallback_deadline=0,rdpt_probe_at=0;uint64_t rdpt_last_bytes=0;
+ std::atomic<bool> rdpt_fallback_active{false},rdpt_fallback_ready{false},rdpt_fallback_staged{false},rdpt_fallback_frame_seen{false};
  std::vector<std::pair<std::string,uint16_t>> rdpt_stun;RdptViewer::Relay rdpt_relay;
  std::unique_ptr<RdptViewer> rdpt;webrtc::scoped_refptr<webrtc::DataChannelInterface> rdpt_channel;
  void configure_rdpt(const j::Value& info){
-   rdpt_stun.clear();rdpt_relay=RdptViewer::Relay{};
+   rdpt_stun.clear();rdpt_relay=RdptViewer::Relay{};rdpt_relay.only=relay;
    for(const auto& server:ice){for(const auto& url:server.urls)if(auto s=rp::rdpt::stun_server_from_url(url);s&&std::find(rdpt_stun.begin(),rdpt_stun.end(),*s)==rdpt_stun.end())rdpt_stun.push_back(*s);if(!server.username.empty()&&rdpt_relay.username.empty()){rdpt_relay.username=server.username;rdpt_relay.password=server.password;}}
    if(info.has("rdptRelay")&&info.at("rdptRelay").kind==j::Value::array)for(const auto& e:info.at("rdptRelay").items){if(e.kind!=j::Value::string||rdpt_relay.entries.size()>=2)continue;auto text=e.str();auto colon=text.rfind(':');if(colon==std::string::npos||colon==0)continue;auto host=text.substr(0,colon);if(host.size()>2&&host.front()=='['&&host.back()==']')host=host.substr(1,host.size()-2);else if(host.find(':')!=std::string::npos)continue;if(auto c=rp::rdpt::parse_candidate(host+" "+text.substr(colon+1)))rdpt_relay.entries.push_back(*c);}
  }
@@ -124,18 +126,21 @@ struct rpv_session {
    if(r=="no_answer"||r=="channel")return "主机端没有响应抗丢包线路请求，主机端可能版本过旧。";
    if(r=="host_relay_required")return "主机要求经服务器中转，但中转不可用。";
    if(r=="host_encoder")return "主机端视频编码器启动失败。";
-   if(r=="decoder"||r=="no_video")return "抗丢包线路已连通，但画面解码失败。";
+   if(r=="no_relay")return "已设为仅服务器中转，但中转通道不可用。";
+   if(r=="no_video")return "抗丢包线路已建立，但画面未能显示，请检查网络后重试。";
+   if(r=="decoder")return "抗丢包线路已连通，但画面解码失败。";
+   if(r=="fallback_timeout"||r=="fallback_rejected")return "抗丢包线路持续异常，备用视频线路未能恢复，请检查网络后手动重试。";
    if(r=="silent"||r=="host_silent"||r=="client_stall")return "抗丢包线路持续中断，请检查网络后重新连接。";
    if(r=="channel_closed")return "抗丢包线路的控制通道已关闭，请重新连接。";
    if(r.rfind("host_",0)==0)return "主机端拒绝了抗丢包线路（原因："+r.substr(5)+"）。";
    return "抗丢包线路建立失败（"+r+"）。";
  }
  // The host's own refusals will not change on a retry; a stop or silence of the host (host_silent...) may.
- static bool rdpt_definitive(const std::string& r){return r.rfind("host_",0)==0&&r!="host_silent"&&r!="host_no_path"&&r!="host_channel_closed";}
+ static bool rdpt_definitive(const std::string& r){return r=="no_relay"||(r.rfind("host_",0)==0&&r!="host_silent"&&r!="host_no_path"&&r!="host_channel_closed");}
  void start_rdpt(){
-   if(rdpt||!open(rdpt_channel)||closed||state==RPV_FAILED)return;
-   rdpt_attempts++;rdpt_retry_at=0;rdpt_channel_at=0;event("RDPT_BEGIN attempt="+std::to_string(rdpt_attempts));rdpt_last_bytes=0;
-   // Before every offer (same ordered channel): the host then never resumes WebRTC video for this session.
+   if(rdpt||!open(rdpt_channel)||closed||state==RPV_FAILED||rdpt_fallback_active.load())return;
+   ++rdpt_attempts;rdpt_retry_at=0;rdpt_channel_at=0;event("RDPT_BEGIN attempt="+std::to_string(rdpt_attempts));rdpt_last_bytes=0;
+   // Pause WebRTC before each RDPT offer. A later rdpt-fallback explicitly resumes it.
    if(rdpt_channel->Send(webrtc::DataBuffer("rdpt-strict")))event("RDPT_STRICT sent");
    RdptViewer::Hooks hooks;
    hooks.send=[this](const std::string& t){return open(rdpt_channel)&&rdpt_channel->Send(webrtc::DataBuffer(t));};
@@ -144,24 +149,83 @@ struct rpv_session {
    rdpt=std::make_unique<RdptViewer>(rdpt_stun,rdpt_relay,std::move(hooks));rdpt->begin();
  }
  void stop_rdpt(const std::string& reason,bool tell){if(rdpt){rdpt->stop(reason,tell);finish_rdpt();}}
- void give_up_rdpt(const std::string& reason){event("RDPT_GIVE_UP reason="+reason);std::cerr<<"RDPT_GIVE_UP reason="<<reason<<'\n';fail(rdpt_message(reason));}
+ void give_up_rdpt(const std::string& reason){rdpt_fallback_ready.store(false);rdpt_fallback_deadline=0;event("RDPT_GIVE_UP reason="+reason);std::cerr<<"RDPT_GIVE_UP reason="<<reason<<'\n';fail(rdpt_message(reason));}
  void finish_rdpt(){
    if(!rdpt)return;
-   auto reason=rdpt->reason();const bool was_active=rdpt->ever_active();const int64_t active_ms=rdpt->active_for_ms();rdpt.reset();
-   if(closed||reason=="close"||reason=="reconnect")return;
+   auto reason=rdpt->reason();const bool was_active=rdpt->ever_active();rdpt.reset();
+   if(closed||reason=="close"||reason=="reconnect"||rdpt_fallback_active.load())return;
    if(was_active)rdpt_ever_active=true;
    if(reason=="channel_closed"){give_up_rdpt(reason);return;}
-   int delay;
-   if(rdpt_ever_active){
-     // Worked once: keep rebuilding while the WebRTC connection lives, 0.5 s, 1.5 s, 3 s, then every 5 s.
-     if(was_active&&active_ms>=30000)rdpt_backoff=0;
-     static const int delays[]={500,1500,3000,5000};delay=delays[std::min(rdpt_backoff,3)];rdpt_backoff++;
-   }else{
-     // Never worked: three attempts in all, unless the host itself refused.
-     if(rdpt_definitive(reason)||rdpt_attempts>=3){give_up_rdpt(reason);return;}
-     delay=rdpt_attempts==1?500:1500;
-   }
+   ++rdpt_failures;
+   const int delay=viewer_rdpt::startup_retry_delay_ms(rdpt_ever_active,rdpt_failures,rdpt_definitive(reason));
+   if(!delay){request_rdpt_fallback(reason);return;}
    rdpt_retry_at=now()+delay;event("RDPT_RETRY in_ms="+std::to_string(delay)+" attempt="+std::to_string(rdpt_attempts+1)+" reason="+reason);
+ }
+ void request_rdpt_fallback(const std::string& reason){
+   if(closed||rdpt_fallback_active.load())return;
+   if(!open(rdpt_channel)){give_up_rdpt("channel");return;}
+   rdpt_fallback_active.store(true);rdpt_fallback_ready.store(false);rdpt_fallback_frame_seen.store(false);rdpt_fallback_switch_attempted=false;rdpt_retry_at=0;rdpt_fallback_deadline=now()+10000;rdpt_recovering=true;
+   event("RDPT_FALLBACK_BEGIN reason="+reason+" failures="+std::to_string(rdpt_failures));notify(RPV_RECOVERING,"抗丢包线路持续异常，正在恢复备用视频线路");
+   if(!rdpt_channel->Send(webrtc::DataBuffer(rdpt?"rdpt-fallback prepare":"rdpt-fallback"))){give_up_rdpt("channel");return;}
+ }
+ viewer_rdpt::Handover handover_action(bool replacement=false) const {
+   return viewer_rdpt::handover(rdpt&&rdpt->active(),rdpt&&rdpt->suspect(),
+       rdpt_fallback_active.load(),rdpt_fallback_staged.load(),replacement);
+ }
+ bool send_handover(const char* text){
+   if(open(rdpt_channel)&&rdpt_channel->Send(webrtc::DataBuffer(text)))return true;
+   give_up_rdpt("channel");return false;
+ }
+ void cancel_handover(){
+   if(!send_handover("rdpt-fallback cancel"))return;
+   rdpt_fallback_ready=false;rdpt_fallback_staged=false;rdpt_fallback_active=false;
+   rdpt_fallback_deadline=0;rdpt_recovering=false;
+   event("RDPT_FALLBACK_CANCEL reason=rdpt_recovered");notify(RPV_CONNECTED);
+ }
+ bool deliver_video_frame(rpv_frame* frame){
+   // Revalidate on the signaling thread. The media peer or the handover may
+   // have changed while the decoder was converting and posting the frame.
+   if(state==RPV_FAILED||!viewer_rdpt::accepts_video_frame(frame->peer,rdpt_peer,active_video.load(),
+       rdpt_fallback_active.load(),rdpt_fallback_ready.load()))return false;
+   if(frame->peer!=rdpt_peer&&!rdpt_fallback_frame_seen.load()){
+     auto action=handover_action(true);
+     if(action==viewer_rdpt::Handover::cancel){cancel_handover();return false;}
+     if(action==viewer_rdpt::Handover::commit){
+       if(!send_handover("rdpt-fallback commit"))return false;
+       event("RDPT_FALLBACK_COMMIT");
+     }
+     rdpt_fallback_frame_seen=true;rdpt_fallback_staged=false;
+     rdpt_fallback_deadline=0;rdpt_recovering=false;
+     stop_rdpt("fallback_confirmed",false);
+     event("RDPT_FALLBACK_FRAME media="+media_path.mode);notify(RPV_CONNECTED,"备用视频线路已恢复");
+   }
+   width=frame->width;height=frame->height;
+   if(cb.on_frame)cb.on_frame(cb.user,frame);
+   return true;
+ }
+ void handle_rdpt_message(const std::string& text){
+   if(viewer_rdpt::is_fallback_ready(text)){
+     if(!rdpt_fallback_active.load()||state==RPV_FAILED||closed)return;
+     if(rdpt_fallback_ready.load())return;
+     rdpt_fallback_staged=viewer_rdpt::is_staged_fallback_ready(text);
+     rdpt_fallback_ready=true;
+     if(handover_action()==viewer_rdpt::Handover::cancel){cancel_handover();return;}
+     if(!rdpt_fallback_staged.load())rdpt_fallback_deadline=now()+10000+((pending||fresh_action=="media")?15000:0);
+     rdpt_probe_at=now()+700;event("RDPT_FALLBACK_READY");return;
+   }
+   if(text=="rdpt-fallback-rejected"){
+     if(rdpt_fallback_active.load()&&!rdpt_fallback_frame_seen.load()){
+       if(rdpt&&rdpt->active()&&!rdpt->suspect())cancel_handover();
+       else give_up_rdpt("fallback_rejected");
+     }
+     return;
+   }
+   if(rdpt)rdpt->control(text);
+ }
+ void request_rdpt_fallback_media(){
+   if(!rdpt_fallback_ready.load()||rdpt_fallback_frame_seen.load()||now()<rdpt_probe_at||rdpt_fallback_switch_attempted||media_path.mode=="tcp"||!has_tcp()||pending||!fresh_action.empty()||(!open(signal)&&!open(signal_backup)))return;
+   start_media("tcp");
+   if(fresh_action=="media"){rdpt_fallback_switch_attempted=true;if(!rdpt_fallback_staged.load())rdpt_fallback_deadline=now()+25000;}
  }
  // Decoder output time, or the start of a newly activated decoder's watch window.
  std::atomic<int64_t> last_video_at{0};
@@ -207,10 +271,10 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
  void create_channel(int id,const char* label){webrtc::DataChannelInit cfg;if(std::string(label)=="rdpplus-pointer-v1"){cfg.ordered=false;if(pointer_backup_permitted)cfg.maxRetransmitTime=50;else cfg.maxRetransmits=0;}auto d=peers.at(id)->pc->CreateDataChannelOrError(label,&cfg);if(!d.ok())throw std::runtime_error("Data channel creation failed");watch(id,d.MoveValue());}
  void watch(int id,webrtc::scoped_refptr<webrtc::DataChannelInterface> d){
  auto observer=std::make_unique<Channel>();const std::string label=d->label();auto live=lifetime;
- observer->message=[this,live,d,label](const webrtc::DataBuffer& b){if(!live->load()||closed)return;try{if(label=="rdpplus-rdpt-v1"){if(!b.binary&&rdpt&&b.size()<=4096)rdpt->control(std::string(b.data.cdata<char>(),b.size()));}else if(label=="rdpplus-signal-v1"){if(!b.binary)signal_message(std::string(b.data.cdata<char>(),b.size()));}else if(label=="rdpplus-clipboard-v1"){if(b.binary&&clipboard&&rp::valid_clipboard({b.data.data(),b.size()})){auto s=utf8(b.data.data(),b.size());if(cb.on_clipboard)cb.on_clipboard(cb.user,bytes(s));}}else if(label=="rdpplus-pointer-v1"){
+ observer->message=[this,live,d,label](const webrtc::DataBuffer& b){if(!live->load()||closed)return;try{if(label=="rdpplus-rdpt-v1"){if(!b.binary&&b.size()<=4096)handle_rdpt_message(std::string(b.data.cdata<char>(),b.size()));}else if(label=="rdpplus-signal-v1"){if(!b.binary)signal_message(std::string(b.data.cdata<char>(),b.size()));}else if(label=="rdpplus-clipboard-v1"){if(b.binary&&clipboard&&rp::valid_clipboard({b.data.data(),b.size()})){auto s=utf8(b.data.data(),b.size());if(cb.on_clipboard)cb.on_clipboard(cb.user,bytes(s));}}else if(label=="rdpplus-pointer-v1"){
       auto ack=rp::decode({b.data.data(),b.size()});if(b.binary&&ack&&ack->type==rp::Type::pong&&ack->epoch==epoch){auto at=now();auto stamp=rp::get(ack->payload,0,8);if(stamp<=uint64_t(at))pointer_pongs.push_back({at,double(at-int64_t(stamp)),false});while(!pointer_pongs.empty()&&pointer_pongs.front().received<=at-5000)pointer_pongs.pop_front();}
     }else deliver(d,b);}catch(const std::exception& e){fail(e.what());}};
- observer->state=[this,live,d,label]{if(!live->load()||closed)return;event("CHANNEL "+label+" "+std::to_string(d->state()));if(label=="rdpplus-rdpt-v1"){if(open(d))start_rdpt();else if(d->state()==webrtc::DataChannelInterface::kClosed){if(rdpt)stop_rdpt("channel_closed",false);else give_up_rdpt("channel_closed");}return;}if(label=="rdpplus-clipboard-v1"&&open(d))d->Send(webrtc::DataBuffer(clipboard?"on":"off"));if(epoch&&d->state()==webrtc::DataChannelInterface::kClosed&&(label=="rdpplus-input-v1"||label=="rdpplus-input-tcp-v1")&&!open(input)&&!open(input_backup))fail("输入通道已关闭");};
+ observer->state=[this,live,d,label]{if(!live->load()||closed)return;event("CHANNEL "+label+" "+std::to_string(d->state()));if(label=="rdpplus-rdpt-v1"){if(open(d))start_rdpt();else if(d->state()==webrtc::DataChannelInterface::kClosed){if(rdpt_fallback_ready.load())event("RDPT_CHANNEL_CLOSED media=webrtc");else if(rdpt)stop_rdpt("channel_closed",false);else give_up_rdpt("channel_closed");}return;}if(label=="rdpplus-clipboard-v1"&&open(d))d->Send(webrtc::DataBuffer(clipboard?"on":"off"));if(epoch&&d->state()==webrtc::DataChannelInterface::kClosed&&(label=="rdpplus-input-v1"||label=="rdpplus-input-tcp-v1")&&!open(input)&&!open(input_backup))fail("输入通道已关闭");};
  if(label=="rdpplus-pointer-v1"){if(id==backup)pointer_backup=d;else pointer=d;}else if(label=="rdpplus-input-v1")input=d;else if(label=="rdpplus-input-tcp-v1")input_backup=d;else if(label=="rdpplus-signal-v1"){if(id==backup)signal_backup=d;else signal=d;}else if(label=="rdpplus-clipboard-v1")clip=d;else if(label=="rdpplus-rdpt-v1")rdpt_channel=d;else{d->Close();return;}
  d->RegisterObserver(observer.get());channels.push_back({d,std::move(observer),id});
  // The observer only hears later changes: a channel that is already open would never start RDPT.
@@ -254,18 +318,18 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
  std::deque<InputPong> input_pongs;
  bool cursor_subscribed=false,signal_created=false,pointer_created=false,pointer_backup_permitted=false;uint64_t pointer_sequence=0;
  std::deque<InputPong> pointer_pongs;
- void on_frame(int id,const webrtc::VideoFrame& f){if(!lifetime->load()||id!=rdpt_peer)return;/* WebRTC desktop frames are never shown */last_video_at=now();auto i=f.video_frame_buffer()->ToI420();if(!i||i->width()<1||i->height()<1||i->width()>16384||i->height()>16384)return;
+ void on_frame(int id,const webrtc::VideoFrame& f){const bool fallback_frame=viewer_rdpt::accepts_video_frame(id,rdpt_peer,active_video.load(),rdpt_fallback_active.load(std::memory_order_acquire),rdpt_fallback_ready.load(std::memory_order_acquire));if(!lifetime->load()||!fallback_frame)return;last_video_at=now();auto i=f.video_frame_buffer()->ToI420();if(!i||i->width()<1||i->height()<1||i->width()>16384||i->height()>16384)return;
  auto conversion_started=viewer_mf::Clock::now();auto out=new rpv_frame;out->peer=id;out->width=i->width();out->height=i->height();out->timestamp=f.timestamp_us();out->rgba.resize(size_t(out->width)*out->height*4);if(libyuv::I420ToABGR(i->DataY(),i->StrideY(),i->DataU(),i->StrideU(),i->DataV(),i->StrideV(),out->rgba.data(),out->width*4,out->width,out->height)){delete out;post([this]{fail("视频颜色转换失败");});return;}received++;{std::lock_guard lock(metrics->mutex);viewer_mf::record(metrics->samples.convert_ms,viewer_mf::ms(conversion_started),unsigned(received.load()));}
- std::lock_guard lock(frame_mutex);if(latest){rpv_frame_release(latest);dropped++;}latest=out;if(!frame_pending){frame_pending=true;post([this]{rpv_frame* frame;{std::lock_guard lock(frame_mutex);frame=latest;latest=nullptr;frame_pending=false;}if(frame){width=frame->width;height=frame->height;if(cb.on_frame)cb.on_frame(cb.user,frame);rpv_frame_release(frame);}});}
+ std::lock_guard lock(frame_mutex);if(latest){rpv_frame_release(latest);dropped++;}latest=out;if(!frame_pending){frame_pending=true;post([this]{rpv_frame* frame;{std::lock_guard lock(frame_mutex);frame=latest;latest=nullptr;frame_pending=false;}if(frame){deliver_video_frame(frame);rpv_frame_release(frame);}});}
  }
  void reply(uint64_t id,uint32_t status,const std::string& body){auto it=requests.find(id);if(it==requests.end())return;auto action=it->second;requests.erase(it);if(status!=200){if(action=="viewer-info"&&!fresh_action.empty()){event("ICE_REFRESH_FAILED "+fresh_action);if(fresh_action=="media")media_failed("ice-refresh");else next_backup=now()+10000;fresh_action.clear();return;}fail("信令请求失败："+action);return;}auto v=j::parse(body);
  if(action=="offer"){if(v.at("status").integer()!=201)throw std::runtime_error("连接请求未获接受");answer_at=now();}
  else if(action=="answer"){int code=v.at("status").integer();if(code==200){answer(primary,v.at("body").str());answer_at=0;}else if(code!=202)throw std::runtime_error("获取连接响应失败");}
  else if(action=="reconnect"){epoch=sequence=0;welcomed=false;cursor_subscribed=signal_created=pointer_created=pointer_backup_permitted=false;pointer_sequence=0;primary=make_peer(false,true);active_video=primary;sync_audio();create_channel(primary,"rdpplus-input-v1");offer(primary);connect_at=now();notify(RPV_CONNECTING,"正在重新连接");}
- else if(action=="viewer-info"){event("ICE_REFRESH");configure_rdpt_refresh(v);next_ice=now()+3000000;/* New allocations receive credentials before the next offer. */auto servers=v.at("iceServers");ice.clear();for(const auto& s:servers.items){webrtc::PeerConnectionInterface::IceServer cfg;const auto& urls=s.at("urls");if(urls.kind==j::Value::string)cfg.urls.push_back(urls.str());else for(auto& u:urls.items)cfg.urls.push_back(u.str());if(s.has("username"))cfg.username=s.at("username").str();if(s.has("credential"))cfg.password=s.at("credential").str();ice.push_back(std::move(cfg));}auto purpose=std::exchange(fresh_action,"");if(purpose=="backup")create_backup();else if(purpose=="media")create_media();}
+ else if(action=="viewer-info"){event("ICE_REFRESH");next_ice=now()+3000000;/* New allocations receive credentials before the next offer. */auto servers=v.at("iceServers");ice.clear();for(const auto& s:servers.items){webrtc::PeerConnectionInterface::IceServer cfg;const auto& urls=s.at("urls");if(urls.kind==j::Value::string)cfg.urls.push_back(urls.str());else for(auto& u:urls.items)cfg.urls.push_back(u.str());if(s.has("username"))cfg.username=s.at("username").str();if(s.has("credential"))cfg.password=s.at("credential").str();ice.push_back(std::move(cfg));}configure_rdpt_refresh(v);auto purpose=std::exchange(fresh_action,"");if(purpose=="backup")create_backup();else if(purpose=="media")create_media();}
  }
  void configure_rdpt_refresh(const j::Value& v){if(v.has("rdptRelay")){RdptViewer::Relay keep=rdpt_relay;configure_rdpt(v);if(rdpt_relay.username.empty())rdpt_relay=keep;}}
- void reconnect(){stop_rdpt("reconnect",false);rdpt_channel=nullptr;rdpt_channel_created=false;rdpt_channel_at=0;rdpt_attempts=0;rdpt_backoff=0;rdpt_ever_active=rdpt_recovering=false;rdpt_retry_at=0;release();input_times.clear();pings.clear();last_bytes=0;latest_input=latest_rtt=-1;lost_at=0;have_packet_sample=false;have_video_stage_sample=false;last_delivered=last_applied=0;primary_sent=false;fresh_action.clear();pending_mode.clear();media_path=ViewerMediaPath{};next_backup=0;std::vector<int> ids;for(auto& [id,p]:peers)ids.push_back(id);for(auto id:ids)retire(id);input=input_backup=pointer=pointer_backup=signal=signal_backup=clip=nullptr;primary=backup=media=pending=0;active_video=0;requests.clear();backup_attempts=0;request("reconnect");}
+ void reconnect(){stop_rdpt("reconnect",false);rdpt_channel=nullptr;rdpt_channel_created=false;rdpt_channel_at=0;rdpt_attempts=rdpt_failures=0;rdpt_ever_active=rdpt_recovering=rdpt_fallback_switch_attempted=false;rdpt_retry_at=rdpt_fallback_deadline=0;rdpt_fallback_active.store(false);rdpt_fallback_ready.store(false);rdpt_fallback_staged.store(false);rdpt_fallback_frame_seen.store(false);release();input_times.clear();pings.clear();last_bytes=0;latest_input=latest_rtt=-1;lost_at=0;have_packet_sample=false;have_video_stage_sample=false;last_delivered=last_applied=0;primary_sent=false;fresh_action.clear();pending_mode.clear();media_path=ViewerMediaPath{};next_backup=0;std::vector<int> ids;for(auto& [id,p]:peers)ids.push_back(id);for(auto id:ids)retire(id);input=input_backup=pointer=pointer_backup=signal=signal_backup=clip=nullptr;primary=backup=media=pending=0;active_video=0;requests.clear();backup_attempts=0;request("reconnect");}
  void set_quality(const std::string& value){/* The catalog (quality-tiers.json) is the source of truth; the host maps unknown tiers to smooth. */if(value.empty()||value.size()>32||value.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789")!=std::string::npos)throw std::runtime_error("Unknown quality tier");quality=value;event("QUALITY "+quality);/* Initial and subsequent quality use the same authenticated offer semantics. */reconnect();}
  static double percentile(std::vector<double> values,double p){if(values.empty())return -1;std::sort(values.begin(),values.end());return values[size_t(std::ceil(p*values.size()))-1];}
  void stats(const webrtc::RTCStatsReport& r,int id){if(closed||id!=active_video.load())return;rpv_stats s{};s.struct_size=sizeof(s);s.frames_received=received;s.frames_decoded=received;s.frames_presented=presented;s.frames_dropped=dropped;s.rtt_ms=latest_rtt;s.input_rtt_ms=latest_input;s.decode_ms=-1;s.jitter_buffer_ms=-1;s.width=width;s.height=height;s.view_only=view_only;s.input_applied_sequence=last_applied;int64_t t=now();s.fps=last_stats_at?double(received-last_frames)*1000/(t-last_stats_at):0;auto interval_ms=last_stats_at?t-last_stats_at:1000;last_frames=received;last_stats_at=t;
@@ -276,11 +340,10 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
  loss_percent=-1;
  if(have_packet_sample&&s.packets_received>=previous_packets&&s.packets_lost>=previous_lost){auto good=s.packets_received-previous_packets,bad=s.packets_lost-previous_lost;if(good+bad)loss_percent=double(bad)*100/(good+bad);}
  previous_packets=s.packets_received;previous_lost=s.packets_lost;have_packet_sample=true;
- // Desktop video is RDPT only and the host keeps WebRTC video paused: its loss, jitter and decode counters mean
- // nothing, so they never feed media-path switching (ViewerMediaPath.sample) or the jitter-buffer reset (BufferWatch).
- if(rdpt&&rdpt->active()){s.rtt_ms=rdpt->rtt_ms();s.relayed=rdpt->relayed();path=std::string("抗丢包线路·")+(s.relayed?"中转":"直连");auto b=rdpt->bytes();s.mbps=rdpt_last_bytes&&b>=rdpt_last_bytes?double(b-rdpt_last_bytes)*8/1000/interval_ms:0;rdpt_last_bytes=b;}else{s.mbps=0;rdpt_last_bytes=0;}
+ // WebRTC media statistics become meaningful after the host confirms video resume.
+ if(rdpt&&rdpt->active()){s.rtt_ms=rdpt->rtt_ms();s.relayed=rdpt->relayed();path=std::string("抗丢包线路·")+(s.relayed?"中转":"直连");auto b=rdpt->bytes();s.mbps=rdpt_last_bytes&&b>=rdpt_last_bytes?double(b-rdpt_last_bytes)*8/1000/interval_ms:0;rdpt_last_bytes=b;}else if(rdpt_fallback_ready.load()){path=std::string("备用视频线路·")+(s.relayed?"中转":"直连");rdpt_last_bytes=0;}else{s.mbps=0;rdpt_last_bytes=0;}
  if(rdpt_recovering)path="抗丢包线路恢复中…";
- s.decode_ms=-1;s.jitter_buffer_ms=-1;s.packets_received=s.packets_lost=0;loss_percent=-1;
+ if(!rdpt_fallback_ready.load()){s.decode_ms=-1;s.jitter_buffer_ms=-1;s.packets_received=s.packets_lost=0;loss_percent=-1;}
  uint64_t audio_packets=0,audio_samples=0;double audio_energy=-1;for(auto* in:r.GetStatsOfType<webrtc::RTCInboundRtpStreamStats>())if(in->kind=="audio"){if(in->packets_received)audio_packets=*in->packets_received;if(in->total_samples_received)audio_samples=*in->total_samples_received;if(in->total_audio_energy)audio_energy=*in->total_audio_energy;}
  double decode50=-1,decode95=-1,read50=-1,read95=-1,convert50=-1,convert95=-1;{std::lock_guard lock(metrics->mutex);auto& m=metrics->samples;convert50=percentile(m.convert_ms,.5);convert95=percentile(m.convert_ms,.95);if(m.frames){decode50=percentile(m.decode_ms,.5);decode95=percentile(m.decode_ms,.95);read50=percentile(m.readback_ms,.5);read95=percentile(m.readback_ms,.95);s.hardware_decoder=m.d3d11;}}
  while(!input_pongs.empty()&&input_pongs.front().received<=t-5000)input_pongs.pop_front();
@@ -294,8 +357,14 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
  }
  void tick(){if(!started||state==RPV_FAILED)return;const auto t=now();
  if(!rdpt&&rdpt_channel_created&&!rdpt_ever_active&&rdpt_channel_at&&!open(rdpt_channel)&&t-rdpt_channel_at>10000){give_up_rdpt("channel");return;}
- if(rdpt){rdpt->tick();if(rdpt->stopped())finish_rdpt();}else if(rdpt_channel_created&&t>=rdpt_retry_at)start_rdpt();/* also covers a channel that opened before its observer */if(state==RPV_FAILED)return;
- {const bool want=rdpt?(rdpt->suspect()||((rdpt_ever_active||rdpt->ever_active())&&!rdpt->active())):rdpt_ever_active;/* brief outage or rebuilding: say so, keep the last picture */if(want!=rdpt_recovering){rdpt_recovering=want;if(want)notify(RPV_RECOVERING,"抗丢包线路恢复中…");else if(welcomed&&!lost_at)notify(RPV_CONNECTED);}}
+ if(rdpt){rdpt->tick();if(rdpt->stopped())finish_rdpt();}else if(!rdpt_fallback_active.load()&&rdpt_channel_created&&t>=rdpt_retry_at)start_rdpt();/* also covers a channel that opened before its observer */if(state==RPV_FAILED)return;
+ const auto action=handover_action();
+ if(action==viewer_rdpt::Handover::prepare)request_rdpt_fallback("client_stall");
+ else if(action==viewer_rdpt::Handover::cancel)cancel_handover();
+ if(state==RPV_FAILED)return;
+ if(rdpt_fallback_active.load())request_rdpt_fallback_media();
+ if(rdpt_fallback_active.load()&&rdpt_fallback_deadline&&t>=rdpt_fallback_deadline&&!rdpt_fallback_frame_seen.load()){if(rdpt&&rdpt->active()&&!rdpt->suspect()){cancel_handover();return;}if(rdpt_fallback_staged.exchange(false)&&!send_handover("rdpt-fallback cancel"))return;give_up_rdpt("fallback_timeout");return;}
+ {const bool fallback_waiting=rdpt_fallback_active.load()&&!rdpt_fallback_frame_seen.load();const bool want=fallback_waiting||(rdpt?(rdpt->suspect()||((rdpt_ever_active||rdpt->ever_active())&&!rdpt->active())):(rdpt_ever_active&&!rdpt_fallback_active.load()));/* brief outage or rebuilding: say so, keep the last picture */if(want!=rdpt_recovering){rdpt_recovering=want;if(want)notify(RPV_RECOVERING,"抗丢包线路恢复中…");else if(welcomed&&!lost_at)notify(RPV_CONNECTED);}}
  if(answer_at&&t-answer_at>=500&&!has_request("answer"))request("answer");if(state==RPV_CONNECTING&&t-connect_at>30000)fail("连接超时，请确认远端正在共享且没有其他连接");if(t>=next_ping&&epoch){std::vector<uint8_t> p;rp::put(p,t,8);if(send(rp::Type::ping,p)){pings[t]=t;while(pings.size()>48)pings.erase(pings.begin());}next_ping=t+1000;}
  if(signal_created&&!backup)start_backup();if(backup&&!open(input_backup)&&t-backup_at>10000){retire(backup);backup=0;input_backup=signal_backup=pointer_backup=nullptr;next_backup=t+10000;event("BACKUP_TIMEOUT");}
  if(pending&&t-pending_at>15000)media_failed("timeout");

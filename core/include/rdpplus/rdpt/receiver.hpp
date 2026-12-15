@@ -67,7 +67,9 @@ class Receiver {
     if (!h || h->session != session_) return out;
     if (count_loss) loss_.add(h->seq);
     if (!started_) { started_ = true; next_ = h->frame; }
-    if (!delivered_any_ && dropped_ == 0 && h->frame < next_) next_ = h->frame;
+    // A later P-frame can reach us before the startup key because of loss or reordering.
+    // Until any frame is displayed, a complete older key is still the best recovery point.
+    if (!delivered_any_ && h->key() && h->frame < next_) next_ = h->frame;
     if (h->frame < next_) return out;
     auto it = frames_.find(h->frame);
     if (it == frames_.end()) {
@@ -80,11 +82,11 @@ class Receiver {
       it = frames_.emplace(h->frame, std::move(pf)).first;
     }
     auto& pf = it->second;
-    pf.last_us = now_us;
-    if (h->k != pf.layout.ks[h->block] || pf.done) { deliver(now_us, out); return out; }
+    if (h->block >= pf.blocks.size() || h->k != pf.layout.ks[h->block] || pf.done) { deliver(now_us, out); return out; }
     auto& b = pf.blocks[h->block];
     if (b.shards.empty()) b.shards.resize(max_shards);
     if (!b.done && b.shards[h->index].empty()) {
+      pf.last_us = now_us;
       b.shards[h->index].assign(p + shard_header_size, p + shard_header_size + h->len);
       if (++b.count >= h->k) complete_block(pf, h->block);
     }
@@ -105,10 +107,12 @@ class Receiver {
     f.has_ack = rfi_enabled_ && delivered_any_ && !need_key_;
     f.ack_frame = last_delivered_;
     const uint32_t hi = frames_.empty() ? next_ : frames_.rbegin()->first;
+    const int64_t settle_us = std::clamp<int64_t>(int64_t(rtt_ms_ * 250.0), 5000, 40000);
     for (auto& [id, pf] : frames_) {
       if (pf.done || is_useless(pf) || f.nacks.size() >= max_nacks) continue;
-      // Settled: nothing new for 2 ms and either a later frame has started or 5 ms of silence.
-      if (now_us - pf.last_us < 2000 || (id >= hi && now_us - pf.last_us < 5000)) continue;
+      // Pace startup key repairs, but leave subsequent frames time for a repair round trip.
+      const int64_t wait = id < hi ? 2000 : (pf.key && need_key_ ? settle_us : 5000);
+      if (now_us - pf.last_us < wait) continue;
       for (size_t b = 0; b < pf.blocks.size() && f.nacks.size() < max_nacks; ++b)
         if (!pf.blocks[b].done) f.nacks.push_back({id, uint8_t(b), uint8_t(std::min(pf.blocks[b].count, 254))});
     }
@@ -181,6 +185,19 @@ class Receiver {
     }
     while (true) {
       auto it = frames_.find(next_);
+      // A complete independent frame can replace an incomplete frame and every gap before it.
+      // Normal delta frames still wait for their references or the normal recovery deadline.
+      if (it == frames_.end() || !it->second.done || is_useless(it->second)) {
+        auto usable = std::find_if(frames_.upper_bound(next_), frames_.end(), [&](const auto& entry) {
+          return entry.second.done && (entry.second.key || (need_recovery_ && entry.second.recovery));
+        });
+        if (usable != frames_.end()) {
+          dropped_ += usable->first - next_;
+          next_ = usable->first;
+          frames_.erase(frames_.begin(), usable);
+          continue;
+        }
+      }
       if (it != frames_.end()) {
         auto& pf = it->second;
         if (is_useless(pf)) { ++dropped_; drop(next_); continue; }
@@ -196,7 +213,11 @@ class Receiver {
           drop(next_);
           continue;
         }
-        if (now_us - pf.first_us > limit_us) { request_repair(now_us); ++dropped_; drop(next_); continue; }
+        // A progressing startup key can outlast one playback deadline while dependent P frames
+        // arrive. Unique shards extend its wait. A complete replacement key can bypass it above.
+        const bool progressing = pf.key && need_key_ &&
+            now_us - pf.first_us < 1000000 && now_us - pf.last_us <= limit_us;
+        if (!progressing && now_us - pf.first_us > limit_us) { request_repair(now_us); ++dropped_; drop(next_); continue; }
         return;
       }
       auto later = frames_.upper_bound(next_);

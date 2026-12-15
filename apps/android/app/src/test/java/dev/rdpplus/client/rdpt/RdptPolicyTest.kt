@@ -5,11 +5,13 @@ import dev.rdpplus.client.ExperienceMessages
 import org.junit.Assert.*
 import org.junit.Test
 
-/** RDPT-only video: retry schedule, definitive reasons and the user-facing text for every stop reason. */
+/** RDPT video: retry schedule, definitive reasons and the user-facing text for every stop reason. */
 class RdptPolicyTest {
     @Test fun startupAllowsThreeAttemptsWithShortDelays() {
         assertEquals(500L, RdptPolicy.nextDelayMs(false, 1, "no_path"))
-        assertEquals(1500L, RdptPolicy.nextDelayMs(false, 2, "no_video"))
+        assertEquals(1500L, RdptPolicy.nextDelayMs(false, 2, "no_path"))
+        assertNull(RdptPolicy.nextDelayMs(false, 1, "no_video"))
+        assertTrue(RdptPolicy.shouldFallbackToWebrtc(false, 1, "no_video"))
         assertNull(RdptPolicy.nextDelayMs(false, 3, "silent"))
     }
 
@@ -21,18 +23,85 @@ class RdptPolicyTest {
         assertEquals(500L, RdptPolicy.nextDelayMs(false, 1, "host_silent"))
     }
 
-    @Test fun afterActiveItRetriesForeverWithCappedBackoff() {
-        val expected = listOf(500L, 1500L, 3000L, 5000L, 5000L, 5000L)
-        expected.forEachIndexed { i, ms -> assertEquals(ms, RdptPolicy.nextDelayMs(true, i + 1, "silent")) }
-        assertEquals(5000L, RdptPolicy.nextDelayMs(true, 10_000, "client_stall"))
-        // Even a host rejection is retried once RDPT has worked: encoders can fail briefly on a desktop switch.
-        assertEquals(500L, RdptPolicy.nextDelayMs(true, 1, "host_encoder"))
+    @Test fun failureAfterActiveHandsOffToFallbackWithoutAnotherRetry() {
+        assertNull(RdptPolicy.nextDelayMs(true, 1, "silent"))
+        assertNull(RdptPolicy.nextDelayMs(true, 10_000, "client_stall"))
+        assertTrue(RdptPolicy.shouldFallbackToWebrtc(true, 1, "silent"))
+    }
+
+    @Test fun failedRecoveryFallsBackInsteadOfRetryingTheSamePathForever() {
+        assertTrue(RdptPolicy.shouldFallbackToWebrtc(true, 1, "no_video"))
+        assertTrue(RdptPolicy.shouldFallbackToWebrtc(false, 1, "severe_loss"))
+        assertNull(RdptPolicy.nextDelayMs(false, 1, "severe_loss"))
+        assertTrue(RdptPolicy.shouldFallbackToWebrtc(true, 1, "client_stall"))
+        assertTrue(RdptPolicy.shouldFallbackToWebrtc(false, 3, "no_path"))
+        assertTrue(RdptPolicy.shouldFallbackToWebrtc(false, 1, "host_encoder"))
+        assertFalse(RdptPolicy.shouldFallbackToWebrtc(false, 1, "no_path"))
+        assertFalse(RdptPolicy.shouldFallbackToWebrtc(true, 1, "channel_closed"))
+        assertFalse(RdptPolicy.shouldFallbackToWebrtc(false, 1, "channel_create"))
+    }
+
+    @Test fun severeLossNeedsEnoughSamplesAndQueueEvidence() {
+        assertTrue(RdptPolicy.severeNetwork(0.80, 500, 20))
+        assertTrue(RdptPolicy.severeNetwork(0.10, 800, 20))
+        assertFalse(RdptPolicy.severeNetwork(0.80, 20, 20))
+        assertFalse(RdptPolicy.severeNetwork(0.80, 500, 4))
+        assertFalse(RdptPolicy.severeNetwork(0.10, 500, 20))
+        assertTrue(RdptPolicy.severeNetwork(0.50, 150, 8))
+        assertFalse(RdptPolicy.severeNetwork(0.499, 150, 8))
+        assertFalse(RdptPolicy.severeNetwork(0.50, 149, 8))
+        assertTrue(RdptPolicy.severeNetwork(0.0, 750, 8))
+        assertFalse(RdptPolicy.severeNetwork(0.0, 749, 8))
+        assertEquals(1_500L, RdptPolicy.SEVERE_NETWORK_SUSTAIN_MS)
+        assertEquals(10_000L, RdptPolicy.FALLBACK_TIMEOUT_MS)
     }
 
     @Test fun thresholdsAreOrdered() {
         assertTrue(RdptPolicy.SUSPECT_MS < RdptPolicy.HARD_MS)
         assertEquals(15_000L, RdptPolicy.HARD_MS)
         assertEquals(30_000L, RdptPolicy.STABLE_MS)
+    }
+
+    @Test fun firstFrameRequiresProgressAndHasAnAbsoluteDeadline() {
+        val guard = RdptPlaybackGuard().apply { start(100) }
+        assertNull(guard.sample(4_599, 0, 0, 5, false, false))
+        assertEquals("no_video", guard.sample(4_600, 0, 0, 5, false, false))
+        val active = RdptPlaybackGuard().apply { start(100) }
+        assertNull(active.sample(4_600, 0, 0, 5, true, false))
+        assertEquals("no_video", active.sample(6_100, 0, 0, 5, true, false))
+    }
+
+    @Test fun videoFreezeWithPacketsRecoversEarlyButShortJitterIsTolerated() {
+        val guard = RdptPlaybackGuard().apply { start(0) }
+        assertNull(guard.sample(500, 20, 500, 1, true, false))
+        assertNull(guard.sample(2_000, 20, 500, 3, true, false))
+        assertEquals("client_stall", guard.sample(2_250, 20, 500, 10, true, false))
+        assertNull(guard.sample(2_500, 30, 2_480, 20, true, false))
+    }
+
+    @Test fun staticDesktopHasSeparateThresholdAndPingsCannotHideADeadDecoder() {
+        val guard = RdptPlaybackGuard().apply { start(0) }
+        for (i in 1L..120L) assertNull(guard.sample(i*500, i, i*500, 20, false, false))
+        assertNull(guard.sample(63_250, 120, 60_000, 10, false, false))
+        assertEquals("client_stall", guard.sample(63_500, 120, 60_000, 10, false, false))
+    }
+
+    @Test fun severeSamplesNeedPoorPlaybackAndResetOnHandover() {
+        val guard = RdptPlaybackGuard().apply { start(0) }
+        for (i in 1L..20L) assertNull(guard.sample(i*250, i*10, i*250, 5, true, true))
+        assertNull(guard.sample(5_250, 200, 5_000, 10, true, true))
+        guard.routeChanged(6_500)
+        assertNull(guard.sample(6_750, 200, 5_000, 25, true, true))
+        assertNull(guard.sample(7_750, 208, 7_750, 5, true, false))
+        assertNull(guard.sample(8_000, 208, 7_750, 10, true, true))
+        assertEquals("severe_loss", guard.sample(9_500, 209, 9_000, 10, true, true))
+    }
+
+    @Test fun networkSilenceLeavesTimeForRelayPromotion() {
+        val guard = RdptPlaybackGuard().apply { start(0) }
+        assertNull(guard.sample(500, 12, 500, 1, true, false))
+        assertNull(guard.sample(2_250, 12, 500, 1_750, false, false))
+        assertEquals("silent", guard.sample(3_000, 12, 500, 2_500, false, false))
     }
 
     @Test fun reasonMessages() {
@@ -44,7 +113,7 @@ class RdptPolicyTest {
         assertEquals("主机要求经服务器中转，但中转不可用。", RdptPolicy.message("host_relay_required"))
         assertEquals("主机端视频编码器启动失败。", RdptPolicy.message("host_encoder"))
         assertEquals("抗丢包线路已连通，但画面解码失败。", RdptPolicy.message("decoder"))
-        assertEquals(RdptPolicy.message("decoder"), RdptPolicy.message("no_video"))
+        assertEquals("抗丢包线路已建立，但画面未能显示，请检查网络后重试。", RdptPolicy.message("no_video"))
         assertEquals("主机端拒绝了抗丢包线路（原因：socket）。", RdptPolicy.message("host_socket"))
         assertEquals("主机端拒绝了抗丢包线路（原因：invalid_offer）。", RdptPolicy.message("host_invalid_offer"))
         assertEquals("主机端拒绝了抗丢包线路（原因：whatever）。", RdptPolicy.message("host_whatever"))
