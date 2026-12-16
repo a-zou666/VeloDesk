@@ -5,40 +5,21 @@ import dev.rdpplus.client.ExperienceMessages
 import org.junit.Assert.*
 import org.junit.Test
 
-/** RDPT video: retry schedule, definitive reasons and the user-facing text for every stop reason. */
+/** Startup compatibility selection and playback deadlines for the fixed carrier. */
 class RdptPolicyTest {
-    @Test fun startupAllowsThreeAttemptsWithShortDelays() {
-        assertEquals(500L, RdptPolicy.nextDelayMs(false, 1, "no_path"))
-        assertEquals(1500L, RdptPolicy.nextDelayMs(false, 2, "no_path"))
-        assertNull(RdptPolicy.nextDelayMs(false, 1, "no_video"))
-        assertTrue(RdptPolicy.shouldFallbackToWebrtc(false, 1, "no_video"))
-        assertNull(RdptPolicy.nextDelayMs(false, 3, "silent"))
+    @Test fun startupFailureMayChooseCompatibilityOnce() {
+        for (reason in listOf("no_path", "no_video", "severe_loss", "host_no_path", "host_silent", "host_encoder")) {
+            assertTrue(reason, RdptPolicy.shouldFallbackToWebrtc(false, reason))
+        }
+        for (reason in listOf("channel_closed", "channel_create", "channel", "bad_answer")) {
+            assertFalse(reason, RdptPolicy.shouldFallbackToWebrtc(false, reason))
+        }
     }
 
-    @Test fun startupGivesUpAtOnceOnDefinitiveHostAnswers() {
-        for (r in listOf("host_relay_required", "host_encoder", "host_socket", "host_invalid_offer", "host_no_candidates"))
-            assertNull(r, RdptPolicy.nextDelayMs(false, 1, r))
-        // A host-side timeout or a quiet path is not a rejection.
-        assertEquals(500L, RdptPolicy.nextDelayMs(false, 1, "host_no_path"))
-        assertEquals(500L, RdptPolicy.nextDelayMs(false, 1, "host_silent"))
-    }
-
-    @Test fun failureAfterActiveHandsOffToFallbackWithoutAnotherRetry() {
-        assertNull(RdptPolicy.nextDelayMs(true, 1, "silent"))
-        assertNull(RdptPolicy.nextDelayMs(true, 10_000, "client_stall"))
-        assertTrue(RdptPolicy.shouldFallbackToWebrtc(true, 1, "silent"))
-    }
-
-    @Test fun failedRecoveryFallsBackInsteadOfRetryingTheSamePathForever() {
-        assertTrue(RdptPolicy.shouldFallbackToWebrtc(true, 1, "no_video"))
-        assertTrue(RdptPolicy.shouldFallbackToWebrtc(false, 1, "severe_loss"))
-        assertNull(RdptPolicy.nextDelayMs(false, 1, "severe_loss"))
-        assertTrue(RdptPolicy.shouldFallbackToWebrtc(true, 1, "client_stall"))
-        assertTrue(RdptPolicy.shouldFallbackToWebrtc(false, 3, "no_path"))
-        assertTrue(RdptPolicy.shouldFallbackToWebrtc(false, 1, "host_encoder"))
-        assertFalse(RdptPolicy.shouldFallbackToWebrtc(false, 1, "no_path"))
-        assertFalse(RdptPolicy.shouldFallbackToWebrtc(true, 1, "channel_closed"))
-        assertFalse(RdptPolicy.shouldFallbackToWebrtc(false, 1, "channel_create"))
+    @Test fun failureAfterFirstRdptFrameCannotChangeCarrier() {
+        for (reason in listOf("silent", "client_stall", "severe_loss", "no_video")) {
+            assertFalse(reason, RdptPolicy.shouldFallbackToWebrtc(true, reason))
+        }
     }
 
     @Test fun severeLossNeedsEnoughSamplesAndQueueEvidence() {
@@ -56,10 +37,10 @@ class RdptPolicyTest {
         assertEquals(10_000L, RdptPolicy.FALLBACK_TIMEOUT_MS)
     }
 
-    @Test fun thresholdsAreOrdered() {
+    @Test fun deadlinesAreOrdered() {
         assertTrue(RdptPolicy.SUSPECT_MS < RdptPolicy.HARD_MS)
         assertEquals(15_000L, RdptPolicy.HARD_MS)
-        assertEquals(30_000L, RdptPolicy.STABLE_MS)
+        assertEquals(4_500L, RdptPolicy.FIRST_FRAME_MS)
     }
 
     @Test fun firstFrameRequiresProgressAndHasAnAbsoluteDeadline() {
@@ -81,59 +62,73 @@ class RdptPolicyTest {
 
     @Test fun staticDesktopHasSeparateThresholdAndPingsCannotHideADeadDecoder() {
         val guard = RdptPlaybackGuard().apply { start(0) }
-        for (i in 1L..120L) assertNull(guard.sample(i*500, i, i*500, 20, false, false))
+        for (i in 1L..120L) assertNull(guard.sample(i * 500, i, i * 500, 20, false, false))
         assertNull(guard.sample(63_250, 120, 60_000, 10, false, false))
         assertEquals("client_stall", guard.sample(63_500, 120, 60_000, 10, false, false))
     }
 
-    @Test fun severeSamplesNeedPoorPlaybackAndResetOnHandover() {
+    @Test fun suspectPacketsCannotResetTheActivePlaybackDeadline() {
         val guard = RdptPlaybackGuard().apply { start(0) }
-        for (i in 1L..20L) assertNull(guard.sample(i*250, i*10, i*250, 5, true, true))
+        for (i in 1L..20L) assertNull(guard.sample(i * 250, i * 10, i * 250, 5, true, true))
         assertNull(guard.sample(5_250, 200, 5_000, 10, true, true))
-        guard.routeChanged(6_500)
-        assertNull(guard.sample(6_750, 200, 5_000, 25, true, true))
-        assertNull(guard.sample(7_750, 208, 7_750, 5, true, false))
-        assertNull(guard.sample(8_000, 208, 7_750, 10, true, true))
-        assertEquals("severe_loss", guard.sample(9_500, 209, 9_000, 10, true, true))
+        assertNull(guard.sample(6_500, 200, 5_000, 25, true, true))
+        assertEquals("client_stall", guard.sample(6_750, 200, 5_000, 25, true, true))
     }
 
-    @Test fun networkSilenceLeavesTimeForRelayPromotion() {
+    @Test fun severeQueueDoesNotChangeCarrierWhileFramesStillArrive() {
+        val guard = RdptPlaybackGuard().apply { start(0) }
+        var count = 1L
+        var lastFrame = 250L
+        assertNull(guard.sample(250, count, lastFrame, 5, true, true))
+        for (now in 500L..12_000L step 250L) {
+            if (now % 2_000L == 0L) {
+                count++
+                lastFrame = now
+            }
+            assertNull("a progressing stream stays on its selected carrier at $now ms",
+                guard.sample(now, count, lastFrame, 5, true, true))
+        }
+        for (now in 12_250L..15_500L step 250L) {
+            val reason = guard.sample(now, count, lastFrame, 5, true, true)
+            if (now < lastFrame + RdptPolicy.IDLE_STALL_MS) assertNull(reason)
+            else {
+                assertEquals("severe_loss", reason)
+                return
+            }
+        }
+        fail("a fully frozen stream with persistent severe congestion was not detected")
+    }
+
+    @Test fun networkSilenceDoesNotChangeTheSelectedCarrier() {
         val guard = RdptPlaybackGuard().apply { start(0) }
         assertNull(guard.sample(500, 12, 500, 1, true, false))
         assertNull(guard.sample(2_250, 12, 500, 1_750, false, false))
         assertEquals("silent", guard.sample(3_000, 12, 500, 2_500, false, false))
     }
 
-    @Test fun reasonMessages() {
-        assertEquals("本机网络无法创建 UDP 通道，无法使用抗丢包线路。", RdptPolicy.message("no_candidates"))
-        assertEquals(RdptPolicy.message("no_candidates"), RdptPolicy.message("socket"))
-        assertEquals("无法建立 UDP 通道：直连和服务器中转都不通，当前网络可能屏蔽了 UDP。", RdptPolicy.message("no_path"))
+    @Test fun reasonMessagesDescribeTheRelayAndSessionOutcome() {
+        assertEquals("本机无法建立视频通道，请重新连接。", RdptPolicy.message("socket"))
+        assertEquals("服务器未提供视频中转通道，请检查服务器配置。", RdptPolicy.message("no_relay"))
+        assertEquals("无法建立服务器视频通道，请检查网络后重新连接。", RdptPolicy.message("no_path"))
         assertEquals("主机端没有响应抗丢包线路请求，主机端可能版本过旧。", RdptPolicy.message("no_answer"))
-        assertEquals(RdptPolicy.message("no_answer"), RdptPolicy.message("channel"))
+        assertEquals("主机端没有响应抗丢包线路请求，主机端可能版本过旧。", RdptPolicy.message("channel"))
         assertEquals("主机要求经服务器中转，但中转不可用。", RdptPolicy.message("host_relay_required"))
         assertEquals("主机端视频编码器启动失败。", RdptPolicy.message("host_encoder"))
         assertEquals("抗丢包线路已连通，但画面解码失败。", RdptPolicy.message("decoder"))
         assertEquals("抗丢包线路已建立，但画面未能显示，请检查网络后重试。", RdptPolicy.message("no_video"))
+        assertEquals("兼容视频连接未能建立，请检查网络后重试。", RdptPolicy.message("fallback_timeout"))
         assertEquals("主机端拒绝了抗丢包线路（原因：socket）。", RdptPolicy.message("host_socket"))
         assertEquals("主机端拒绝了抗丢包线路（原因：invalid_offer）。", RdptPolicy.message("host_invalid_offer"))
         assertEquals("主机端拒绝了抗丢包线路（原因：whatever）。", RdptPolicy.message("host_whatever"))
-        for (r in listOf("silent", "host_silent", "client_stall"))
-            assertEquals("抗丢包线路持续中断，请检查网络后重新连接。", RdptPolicy.message(r))
-        assertEquals("抗丢包线路建立失败（bad_answer）。", RdptPolicy.message("bad_answer"))
+        for (reason in listOf("silent", "host_silent", "client_stall"))
+            assertEquals("抗丢包线路持续中断，请检查网络后重新连接。", RdptPolicy.message(reason))
     }
 
-    @Test fun messagesReachTheUserUnchanged() {
-        // ExperienceMessages.session rewrites texts that mention UDP/TCP; these must pass through.
-        val reasons = listOf("no_candidates", "no_relay", "socket", "no_path", "host_no_path", "no_answer", "channel", "host_relay_required", "host_encoder",
-            "decoder", "no_video", "host_socket", "host_x", "silent", "client_stall", "channel_closed", "channel_create", "bad_answer")
-        for (r in reasons) assertEquals(r, RdptPolicy.message(r), ExperienceMessages.session(RdptPolicy.message(r)))
-        assertEquals(RdptPolicy.UNSUPPORTED_HOST, ExperienceMessages.session(RdptPolicy.UNSUPPORTED_HOST))
-    }
-
-    @Test fun unsupportedHostAndUdpBlockedAreNotAutoReconnected() {
-        assertFalse(AutoReconnect.allowed(RdptPolicy.UNSUPPORTED_HOST))
-        assertFalse(AutoReconnect.allowed(RdptPolicy.message("no_path")))
-        assertFalse(AutoReconnect.allowed(RdptPolicy.message("socket")))
+    @Test fun policyErrorsReachTheUserAndSessionDropsCanReconnect() {
+        val reasons = listOf("socket", "no_relay", "no_path", "host_no_path", "no_answer", "channel", "host_relay_required",
+            "host_encoder", "decoder", "no_video", "host_socket", "host_x", "silent", "client_stall", "channel_closed", "channel_create")
+        for (reason in reasons) assertEquals(reason, RdptPolicy.message(reason), ExperienceMessages.session(RdptPolicy.message(reason)))
         assertTrue(AutoReconnect.allowed(RdptPolicy.message("silent")))
+        assertFalse(AutoReconnect.allowed(RdptPolicy.message("no_relay")))
     }
 }

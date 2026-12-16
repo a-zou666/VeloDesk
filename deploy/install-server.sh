@@ -44,7 +44,7 @@ if [[ -n "${BIN_PATH:-}" ]]; then
 else
   if ! command -v go >/dev/null 2>&1; then
     echo "未找到 Go 编译器，也没有设置 BIN_PATH。"
-    echo "请先安装 Go 1.22+，或在本地运行 tools/build-public.ps1 交叉编译后通过 BIN_PATH 上传安装。"
+    echo "请先安装 Go 1.23+，或在本地运行 tools/package-linux-server.ps1 交叉编译后通过 BIN_PATH 上传安装。"
     exit 1
   fi
   echo "[1/4] 编译服务端二进制 -> $BIN_TARGET"

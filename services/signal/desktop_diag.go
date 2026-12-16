@@ -1,0 +1,183 @@
+package main
+
+import (
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+var diagnosticUUIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+func newDiagnosticUUID() (string, error) {
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return "", err
+	}
+	id[6] = id[6]&15 | 64
+	id[8] = id[8]&63 | 128
+	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:]), nil
+}
+
+// A random installation identifier, independent of accounts, network interfaces and pairing keys.
+// Linking a complete temporary file publishes the ID atomically across desktop and host processes.
+func diagnosticDeviceID(directory string) (string, error) {
+	if directory == "" {
+		return "", errors.New("diagnostic identity directory unavailable")
+	}
+	path := filepath.Join(directory, "device-id.json")
+	read := func() (string, error) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return "", err
+		}
+		var value struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(data, &value) != nil || !diagnosticUUIDPattern.MatchString(value.ID) {
+			return "", errors.New("invalid diagnostic device identity")
+		}
+		return value.ID, nil
+	}
+	if id, err := read(); err == nil {
+		return id, nil
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		return "", err
+	}
+	if err := protectDirectory(directory); err != nil {
+		return "", err
+	}
+	id, err := newDiagnosticUUID()
+	if err != nil {
+		return "", err
+	}
+	data, err := json.Marshal(map[string]string{"id": id})
+	if err != nil {
+		return "", err
+	}
+	temp, err := os.CreateTemp(directory, ".device-id-")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(temp.Name())
+	if _, err = temp.Write(data); err != nil {
+		temp.Close()
+		return "", err
+	}
+	if err = temp.Sync(); err != nil {
+		temp.Close()
+		return "", err
+	}
+	if err = temp.Close(); err != nil {
+		return "", err
+	}
+	if err = os.Link(temp.Name(), path); err != nil && !os.IsExist(err) {
+		return "", err
+	}
+	return read()
+}
+
+type desktopDiagnosticEvent struct {
+	Seq  uint64 `json:"seq"`
+	At   string `json:"at"`
+	Line string `json:"line"`
+}
+
+// Only structured statistics and enumerated state fields can leave the native viewer.
+// Free text errors, clipboard contents, input, addresses and SDP have no allowed fields.
+func validateDesktopDiagnosticEvents(events []desktopDiagnosticEvent) error {
+	if len(events) == 0 || len(events) > 120 {
+		return errors.New("invalid diagnostic event batch")
+	}
+	previous := uint64(0)
+	for _, event := range events {
+		if event.Seq == 0 || event.Seq <= previous {
+			return errors.New("invalid diagnostic event sequence")
+		}
+		previous = event.Seq
+		at, err := time.Parse(time.RFC3339Nano, event.At)
+		if err != nil || at.Location() != time.UTC {
+			return errors.New("invalid diagnostic event timestamp")
+		}
+		if len(event.Line) == 0 || len(event.Line) > 400 || strings.ContainsAny(event.Line, "\r\n") || !safeDesktopDiagnosticLine(event.Line) {
+			return errors.New("invalid diagnostic event fields")
+		}
+	}
+	return nil
+}
+
+var diagnosticNumber = regexp.MustCompile(`^-?[0-9]+(?:\.[0-9]+)?$`)
+var diagnosticLabel = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,40}$`)
+
+func safeDesktopDiagnosticLine(line string) bool {
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return false
+	}
+	switch fields[0] {
+	case "VIEWER_SESSION_OPEN", "VIEWER_STATE", "VIEWER_DISCONNECTED", "VIEWER_CONNECTED", "VIEWER_CONNECTING", "VIEWER_RECONNECTING", "VIEWER_FAILED", "VIEWER_RELAY_READY", "VIEWER_SAMPLE", "VIEWER_MEDIA_SAMPLE", "ANOMALY_VIEWER_HEALTH", "RECOVERED_VIEWER_HEALTH", "ANOMALY_DIAG_OVERFLOW", "RDPT_BEGIN", "RDPT_ACTIVE", "RDPT_STOP", "RDPT_SUSPECT", "RDPT_RECOVERED", "RDPT_GIVE_UP", "RDPT_FALLBACK_BEGIN", "RDPT_FALLBACK_READY", "RDPT_FALLBACK_FRAME", "ANOMALY_WEAK_NET":
+	default:
+		return false
+	}
+	for _, field := range fields[1:] {
+		key, value, ok := strings.Cut(field, "=")
+		if !ok {
+			return false
+		}
+		switch key {
+		case "rtt", "rtt_ms", "fps", "mbps", "jitter_ms", "decode_ms", "input_ms", "lost", "packets", "dropped", "received", "presented", "width", "height", "state", "network_health", "reconnects", "frozen", "elapsed_ms", "silent_ms", "queue_ms", "frames", "active", "locked", "after_ms", "loss_pct", "discarded":
+			if value != "-" && !diagnosticNumber.MatchString(value) {
+				return false
+			}
+		case "path":
+			if value != "relay" && value != "relay4" && value != "relay6" && value != "unknown" && value != "-" {
+				return false
+			}
+		case "phase", "reason", "relay", "media", "presentation", "source":
+			if !diagnosticLabel.MatchString(value) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (d *desktopBridge) uploadViewerDiagnostics(in desktopRequest) (any, error) {
+	if err := validateDesktopDiagnosticEvents(in.Events); err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	pair := d.viewers[in.Handle]
+	if d.diagnosticUploads == nil {
+		var err error
+		d.diagnosticUploads, err = newDesktopDiagnosticUploads(filepath.Dir(d.profilePath))
+		if err != nil {
+			d.mu.Unlock()
+			return nil, err
+		}
+	}
+	uploader := d.diagnosticUploads
+	d.mu.Unlock()
+	if pair == nil {
+		return nil, errors.New("diagnostic session is closed")
+	}
+	if !diagnosticUUIDPattern.MatchString(in.DiagnosticSession) || in.DiagnosticSession != pair.diagnosticSession {
+		return nil, errors.New("diagnostic session unavailable")
+	}
+	through, err := uploader.enqueue(diagnosticServerScope(pair.remote), in.DiagnosticSession, in.Events)
+	if err != nil {
+		return nil, err
+	}
+	// queuedThrough confirms durable local storage. Only the uploader consumes the remote ACK.
+	return map[string]any{"queuedThrough": through}, nil
+}

@@ -4,8 +4,6 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
-using System.Net.NetworkInformation;
-using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
@@ -28,12 +26,6 @@ internal static class Program
     }
 }
 
-internal sealed class AddressChoice
-{
-    public string Link, Label;
-    public override string ToString() { return Label; }
-}
-
 internal sealed partial class HostWindow : Form
 {
     readonly Color ink = UiPalette.Ink;
@@ -42,16 +34,13 @@ internal sealed partial class HostWindow : Form
     readonly string packageRoot = AppDomain.CurrentDomain.BaseDirectory;
     readonly Label state = new Label(), detail = new Label(), pairHint = new Label();
     readonly Button start = new ActionButton(), stop = new ActionButton(), copy = new ActionButton(), logs = new ActionButton();
-    readonly ComboBox addresses = new ComboBox();
-    readonly NumericUpDown port = new NumericUpDown();
-    readonly CheckBox publicMode = new CheckBox();
     readonly Button importServer = new ActionButton();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     readonly List<StreamWriter> writers = new List<StreamWriter>();
     Process signal, host;
     EventWaitHandle stopEvent;
     SignalJob job;
-    string directory, failure, stopName;
+    string directory, failure, stopName, pairingLink;
     DateTime deadline, copiedUntil;
     bool closing;
     enum Phase { Stopped, SignalStarting, HostStarting, Running, Stopping }
@@ -77,18 +66,15 @@ internal sealed partial class HostWindow : Form
     void UpdateControls()
     {
         bool idle = phase == Phase.Stopped;
-        start.Enabled = idle && (!publicMode.Checked || serverConfigured);
-        publicMode.Enabled = importServer.Enabled = lanChoice.Enabled = cloudChoice.Enabled = idle;
-        port.Enabled = idle && !publicMode.Checked;
+        start.Enabled = idle && serverConfigured;
+        importServer.Enabled = idle;
         start.Visible = phase != Phase.Running && phase != Phase.Stopping;
         start.Text = idle ? "开启远程协助" : "正在准备连接…";
         stop.Visible = !idle;
         stop.Enabled = !idle && phase != Phase.Stopping;
-        copy.Enabled = phase == Phase.Running && addresses.Items.Count > 0;
-        addresses.Visible = addressLabel.Visible = copy.Enabled && !publicMode.Checked;
-        addresses.Enabled = copy.Enabled;
+        copy.Enabled = phase == Phase.Running && !String.IsNullOrEmpty(pairingLink);
         logs.Enabled = directory != null;
-        UpdateModeDesign();
+        UpdateServerDesign();
     }
     void UpdatePairHint()
     {
@@ -105,7 +91,7 @@ internal sealed partial class HostWindow : Form
             if (dialog.ShowDialog(this)!=DialogResult.OK) return;
             try {
                 ServerConfiguration.Import(dialog.FileName,Path.Combine(packageRoot,"public-server.json"));
-                ReadServerStatus(); failure=null; publicMode.Checked=true;SetState("服务器已设置","现在点击“开启远程协助”，继续第 2 步。",false);
+                ReadServerStatus(); failure=null;SetState("服务器已设置","现在点击“开启远程协助”，继续第 2 步。",false);
                 UpdateControls(); UpdatePairHint();
                 ShowNextAction(start);
             } catch(Exception e){MessageBox.Show(this,e.Message,"配置未导入",MessageBoxButtons.OK,MessageBoxIcon.Information);}
@@ -115,8 +101,8 @@ internal sealed partial class HostWindow : Form
     void StartSharing()
     {
         if (phase != Phase.Stopped) return;
-        if (publicMode.Checked && !serverConfigured) { SetStoppedHint(); return; }
-        failure = null; copiedUntil = DateTime.MinValue; addresses.Items.Clear();
+        if (!serverConfigured) { SetStoppedHint(); return; }
+        failure = null; copiedUntil = DateTime.MinValue; pairingLink = null;
         try {
             foreach (var name in new[] { "rdpplus-host.exe", "rdpplus-signal.exe" })
                 if (!File.Exists(Path.Combine(packageRoot, name))) throw new IOException("缺少程序文件。请重新安装或完整解压便携包。");
@@ -130,12 +116,9 @@ internal sealed partial class HostWindow : Form
             stopName = "Local\\RDPPlus-" + id;
             stopEvent = new EventWaitHandle(false, EventResetMode.ManualReset, stopName);
             job = new SignalJob();
-            string arguments="--session-dir "+Quote(directory);
-            if(publicMode.Checked) {
-                string configuration=Path.Combine(packageRoot,"public-server.json");
-                if(!File.Exists(configuration))throw new IOException("请先在第 1 步选择服务器配置文件 public-server.json。");
-                arguments+=" --public-config "+Quote(configuration);
-            } else arguments+=" --port "+port.Value;
+            string configuration=Path.Combine(packageRoot,"public-server.json");
+            if(!File.Exists(configuration))throw new IOException("请先在第 1 步选择服务器配置文件 public-server.json。");
+            string arguments="--session-dir "+Quote(directory)+" --public-config "+Quote(configuration);
             signal = Launch("rdpplus-signal.exe", arguments, false);
             job.Add(signal);
             phase = Phase.SignalStarting; deadline = DateTime.UtcNow.AddSeconds(30);
@@ -168,27 +151,12 @@ internal sealed partial class HostWindow : Form
     static string Quote(string value) { return "\"" + value + "\""; }
     static bool Exited(Process process) { return process == null || process.HasExited; }
 
-    void ReadAddresses(string[] links)
+    void ReadPairingLink(string[] links)
     {
-        var labels = new Dictionary<string,string>(); var preferred = new HashSet<string>();
-        foreach (var nic in NetworkInterface.GetAllNetworkInterfaces()) {
-            if (nic.OperationalStatus != OperationalStatus.Up) continue;
-            var properties = nic.GetIPProperties();
-            foreach (var ip in properties.UnicastAddresses) if (ip.Address.AddressFamily == AddressFamily.InterNetwork) {
-                string address = ip.Address.ToString(); labels[address] = nic.Name;
-                if (properties.GatewayAddresses.Count > 0 && (nic.NetworkInterfaceType == NetworkInterfaceType.Ethernet || nic.NetworkInterfaceType == NetworkInterfaceType.Wireless80211)) preferred.Add(address);
-            }
-        }
-        var items = new List<AddressChoice>();
-        foreach (var link in links) {
-            var uri = new Uri(link); if (uri.Scheme != "rdpplus" || uri.Host != "pair") throw new IOException("配对信息无效，请重新启动。");
-            string ip = uri.Query.TrimStart('?').Split('&').Where(v => v.StartsWith("host=")).Select(v => Uri.UnescapeDataString(v.Substring(5))).First();
-            string label; if (!labels.TryGetValue(ip, out label)) label = "网络接口";
-            items.Add(new AddressChoice { Link = link, Label = publicMode.Checked ? "公网服务器   "+ip : (preferred.Contains(ip) ? "推荐 · " : "") + label + "   " + ip });
-        }
-        foreach (var item in items.OrderByDescending(v => v.Label.StartsWith("推荐"))) addresses.Items.Add(item);
-        if (addresses.Items.Count == 0) throw new IOException("没有找到局域网地址。请先连接 Wi-Fi 或有线网络。");
-        addresses.SelectedIndex = 0;
+        if (links.Length != 1) throw new IOException("服务器配对信息无效，请重新启动。");
+        var uri = new Uri(links[0]);
+        if (uri.Scheme != "rdpplus" || uri.Host != "pair") throw new IOException("配对信息无效，请重新启动。");
+        pairingLink = links[0];
     }
 
     void Tick()
@@ -200,13 +168,13 @@ internal sealed partial class HostWindow : Form
                 else if (DateTime.UtcNow > deadline) detail.Text = "仍在等待被控端释放输入，请稍候。";
                 return;
             }
-            if (Exited(signal)) { BeginStop(publicMode.Checked ? "公网服务连接失败。请确认服务器配置和网络；详情可查看运行日志。" : "连接服务未能运行。端口可能已被占用，请更换端口后重试，或查看运行日志。"); return; }
+            if (Exited(signal)) { BeginStop("服务器连接失败。请确认服务器配置和网络，详情可查看运行日志。"); return; }
             if (phase == Phase.SignalStarting) {
                 string config = Path.Combine(directory,"host.conf"), pairing = Path.Combine(directory,"pairing.txt");
                 if (File.Exists(config) && File.Exists(pairing)) {
                     string[] lines = File.ReadAllLines(config), links = File.ReadAllLines(pairing);
                     if (lines.Length >= 2 && lines[1].Length == 43 && links.Length > 0) {
-                        ReadAddresses(links);
+                        ReadPairingLink(links);
                         host = Launch("rdpplus-host.exe",Quote(config),true);
                         phase = Phase.HostStarting; deadline = DateTime.UtcNow.AddSeconds(20);
                     }
@@ -242,7 +210,7 @@ internal sealed partial class HostWindow : Form
         if (phase == Phase.Stopping) return;
         phase = Phase.Stopping; deadline = DateTime.UtcNow.AddSeconds(10);
         if (stopEvent != null) stopEvent.Set();
-        copiedUntil = DateTime.MinValue; addresses.Items.Clear();
+        copiedUntil = DateTime.MinValue; pairingLink = null;
         SetState("正在停止", "正在释放键鼠并关闭连接…",false); UpdateControls(); UpdatePairHint();
         if (Exited(host)) FinishStop();
     }

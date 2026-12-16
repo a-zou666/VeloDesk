@@ -3,7 +3,11 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"flag"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -85,6 +89,39 @@ func TestCertificate(t *testing.T) {
 	_, other, err := certificate()
 	if err != nil || other == pin {
 		t.Fatal("certificate reused")
+	}
+}
+
+func TestProductionCLIRequiresServerRelayConfiguration(t *testing.T) {
+	if os.Getenv("RDPPLUS_CLI_TEST") == "1" {
+		for i, arg := range os.Args {
+			if arg == "--" {
+				os.Args = append(os.Args[:1], os.Args[i+1:]...)
+				break
+			}
+		}
+		flag.CommandLine = flag.NewFlagSet("rdpplus-signal", flag.ExitOnError)
+		main()
+		return
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{nil, {"--session-dir", filepath.Join(t.TempDir(), "session")}, {"--port", "8443"}} {
+		command := exec.Command(executable, append([]string{"-test.run=^TestProductionCLIRequiresServerRelayConfiguration$", "--"}, args...)...)
+		command.Env = append(os.Environ(), "RDPPLUS_CLI_TEST=1")
+		output, err := command.CombinedOutput()
+		if err == nil {
+			t.Fatalf("CLI accepted a request without relay configuration: %v", args)
+		}
+		if len(args) > 0 && args[0] == "--port" {
+			if !strings.Contains(string(output), "flag provided but not defined: -port") {
+				t.Fatalf("legacy port flag is still available: %s", output)
+			}
+		} else if !strings.Contains(string(output), "--public-config") {
+			t.Fatalf("missing relay configuration did not explain how to proceed: %s", output)
+		}
 	}
 }
 

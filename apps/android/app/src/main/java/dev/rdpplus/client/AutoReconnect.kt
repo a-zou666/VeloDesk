@@ -3,8 +3,8 @@ package dev.rdpplus.client
 /**
  * Automatic reconnect after a session that had been working drops.
  *
- * RemoteSession already rides out short ICE drops (3 s, or 60 s while the TCP backup carries
- * input). When it still fails, the same pairing link is used again with a short back-off, so a
+ * RemoteSession already rides out short ICE drops. After the entire session closes,
+ * the same pairing link and fixed relay configuration are used with a short back-off, so a
  * Wi-Fi hand-over, a phone waking up or a router restart does not leave the user at a failure
  * page. A session that never connected, a takeover or a credential error is shown instead.
  */
@@ -34,7 +34,7 @@ internal class AutoReconnect(
     fun exhausted(): Boolean = everConnected && attempts >= delaysMs.size
 
     companion object {
-        private val terminal = listOf("接管", "验证", "凭证", "授权", "无效的远端显示信息", "请先更新", "不支持抗丢包线路", "UDP 通道")
+        private val terminal = listOf("接管", "验证", "凭证", "授权", "无效的远端显示信息", "请先更新", "服务器配置")
         fun allowed(reason: String): Boolean = terminal.none { reason.contains(it) }
     }
 }

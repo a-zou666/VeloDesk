@@ -85,7 +85,6 @@ rpv_result rpv_set_clipboard(rpv_session*, uint8_t enabled, rpv_bytes utf8);
 rpv_result rpv_set_audio(rpv_session*, uint8_t enabled);
 rpv_result rpv_set_quality(rpv_session*, rpv_bytes quality);
 rpv_result rpv_reconnect(rpv_session*);
-rpv_result rpv_switch_media(rpv_session*, rpv_bytes mode);
 rpv_result rpv_presented(rpv_session*);
 rpv_result rpv_presented_peer(rpv_session*, uint32_t peer);
 uint32_t rpv_frame_peer(const rpv_frame*);

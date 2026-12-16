@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -28,14 +28,13 @@ const (
 
 var diagLogMu sync.Mutex
 
-// Mirror transitions, not periodic samples. A stop alone does not distinguish
-// a recovered stall, a new attempt, a path change and a video fallback.
+// Mirror state transitions and the compatible transport choice made before the
+// first frame. Periodic samples are kept in the viewer's local log.
 func diagnosticEvent(line string) bool {
 	for _, field := range strings.Fields(line) {
 		switch field {
-		case "RDPT_ACTIVE", "RDPT_STOP", "RDPT_SUSPECT", "RDPT_RECOVERED", "RDPT_PATH_CHANGE",
-			"RDPT_RETRY", "RDPT_GIVE_UP", "RDPT_SEVERE_NET",
-			"RDPT_FALLBACK_BEGIN", "RDPT_FALLBACK_READY", "RDPT_FALLBACK_PRIMARY", "RDPT_FALLBACK_FRAME":
+		case "RDPT_ACTIVE", "RDPT_STOP", "RDPT_SUSPECT", "RDPT_RECOVERED", "RDPT_GIVE_UP",
+			"RDPT_FALLBACK_BEGIN", "RDPT_FALLBACK_READY", "RDPT_FALLBACK_FRAME":
 			return true
 		}
 		if strings.HasPrefix(field, "ANOMALY_") {
@@ -51,8 +50,8 @@ var (
 )
 
 const (
-	diagLogFileMax  = 4 << 20
-	diagLogTotalMax = 16 << 20
+	diagLogFileMax  = 16 << 20
+	diagLogTotalMax = 128 << 20
 	diagLogDays     = 7
 )
 
@@ -71,15 +70,15 @@ func safeDiagLabel(value string, max int) string {
 	return string(runes)
 }
 
-// Reserve today's post-write size before pruning. Waiting until the current
-// directory size exceeds the cap would lock out all new data at exactly 16 MiB.
+// Reserve today's post-write size and sequence state before pruning. Capacity
+// limits may remove the oldest complete rows before their seven-day expiry.
 func pruneDiagLogs(directory, keep string, now time.Time, nextSize int64) error {
 	entries, err := os.ReadDir(directory) // sorted by name, oldest date first
 	if err != nil {
 		return err
 	}
 	var older []os.FileInfo
-	total := nextSize
+	total := nextSize + diagCursorFileMax // reserve bounded sequence-state storage
 	for _, entry := range entries {
 		name := entry.Name()
 		if entry.IsDir() || name == keep || !strings.HasPrefix(name, "diag-") || !strings.HasSuffix(name, ".log") {
@@ -106,138 +105,91 @@ func pruneDiagLogs(directory, keep string, now time.Time, nextSize int64) error 
 }
 
 func appendDiagLog(dir, source, device string, lines []string, now time.Time) error {
-	diagLogMu.Lock()
-	defer diagLogMu.Unlock()
+	h := &publicHub{stateDir: dir}
+	input := diagUpload{Source: source, Device: device, Lines: lines}
+	records, _, err := input.records(now)
+	if err != nil {
+		return err
+	}
+	_, err = h.appendDiagRecords(records, "", now)
+	return err
+}
+
+func appendDiagDataLocked(dir string, data []byte, now time.Time) error {
 	if dir == "" {
 		return errors.New("日志目录不可用")
+	}
+	if len(data) > diagLogFileMax {
+		return errors.New("diagnostic batch exceeds daily quota")
 	}
 	directory := filepath.Join(dir, "diag-logs")
 	if err := os.MkdirAll(directory, 0755); err != nil {
 		return err
 	}
-	if err := os.Chmod(directory, 0755); err != nil {
-		return err
-	}
-	file := "diag-" + now.Format("20060102") + ".log"
+	file := "diag-" + now.UTC().Format("20060102") + ".log"
 	path := filepath.Join(directory, file)
-	source, device = safeDiagLabel(source, 32), safeDiagLabel(device, 48)
-	var b strings.Builder
-	for _, line := range lines {
-		clean := scrubViewerLine(line)
-		if clean == "" {
-			continue
-		}
-		row := fmt.Sprintf("%s [%s/%s] %s\n", now.Format("15:04:05.000"), source, device, clean)
-		if b.Len()+len(row) > diagLogFileMax {
-			continue
-		}
-		b.WriteString(row)
-	}
-	if b.Len() == 0 {
-		return nil
-	}
 	info, err := os.Stat(path)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	nextSize := int64(b.Len())
+	var oldSize int64
 	if info != nil {
-		nextSize += info.Size()
+		oldSize = info.Size()
 	}
-	// Preserve the newest complete rows. Leave space for more uploads so
-	// we do not have to compact on every request once the daily file fills.
+	nextSize := oldSize + int64(len(data))
 	if nextSize > diagLogFileMax {
 		old, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}
-		cut := len(old) - min(3*diagLogFileMax/4, diagLogFileMax-b.Len())
+		cut := len(old) - min(3*diagLogFileMax/4, diagLogFileMax-len(data))
 		if i := bytes.IndexByte(old[cut:], '\n'); i >= 0 {
 			old = old[cut+i+1:]
 		} else {
 			old = nil
 		}
-		data := append(old, b.String()...)
-		if err := pruneDiagLogs(directory, file, now, int64(len(data))); err != nil {
+		combined := append(old, data...)
+		if err := pruneDiagLogs(directory, file, now.UTC(), int64(len(combined))); err != nil {
 			return err
 		}
-		if err := os.WriteFile(path+".new", data, 0644); err != nil {
-			return err
-		}
-		return replacePrivateFile(path+".new", path)
+		return writeDiagAtomic(path, combined)
 	}
-	if err := pruneDiagLogs(directory, file, now, nextSize); err != nil {
+	if err := pruneDiagLogs(directory, file, now.UTC(), nextSize); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
-	_, err = f.WriteString(b.String())
+	n, err := f.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	if err == nil {
+		err = f.Sync()
+	}
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
+		// Remove a partial batch before it can be retried. A failed rollback is
+		// returned as well and the next request rebuilds state from complete rows.
+		if rollback := os.Truncate(path, oldSize); rollback != nil {
+			return errors.Join(err, rollback)
+		}
 		return err
 	}
-	return os.Chmod(path, 0644)
+	return nil
 }
 
 func readDiagLogTail(dir string, maxLines int, now time.Time) (string, error) {
-	diagLogMu.Lock()
-	defer diagLogMu.Unlock()
-	if maxLines < 1 {
-		maxLines = 1
-	}
-	if maxLines > 1000 {
-		maxLines = 1000
-	}
-	directory := filepath.Join(dir, "diag-logs")
-	entries, err := os.ReadDir(directory)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "", nil
-		}
-		return "", err
-	}
-	cutoff := now.AddDate(0, 0, 1-diagLogDays).Format("20060102")
-	names := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasPrefix(entry.Name(), "diag-") && strings.HasSuffix(entry.Name(), ".log") {
-			date := strings.TrimSuffix(strings.TrimPrefix(entry.Name(), "diag-"), ".log")
-			if date >= cutoff {
-				names = append(names, entry.Name())
-			}
-		}
-	}
-	sort.Sort(sort.Reverse(sort.StringSlice(names)))
-	var tail []string
-	for _, name := range names {
-		data, e := os.ReadFile(filepath.Join(directory, name))
-		if e != nil {
-			return "", e
-		}
-		rows := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
-		for i := len(rows) - 1; i >= 0 && len(tail) < maxLines; i-- {
-			tail = append(tail, rows[i])
-		}
-		if len(tail) >= maxLines {
-			break
-		}
-	}
-	for i, j := 0, len(tail)-1; i < j; i, j = i+1, j-1 {
-		tail[i], tail[j] = tail[j], tail[i]
-	}
-	if len(tail) == 0 {
-		return "", nil
-	}
-	return strings.Join(tail, "\n") + "\n", nil
+	return readDiagLogFiltered(dir, maxLines, now, diagFilter{})
 }
 
 func scrubViewerLine(line string) string {
 	var b strings.Builder
 	for _, r := range line {
-		if r >= ' ' && r != 0x7f {
+		if unicode.IsPrint(r) {
 			b.WriteRune(r)
 		}
 	}
@@ -331,18 +283,15 @@ type viewerRecent struct {
 	At     int64  `json:"at"`
 }
 type viewerPrefs struct {
-	Quality string `json:"quality"`
-	Network string `json:"network"`
-	// Rdpt: "auto" (RDPT video when the host offers it) or "off" (WebRTC video only).
-	Rdpt   string         `json:"rdpt"`
-	Recent []viewerRecent `json:"recent,omitempty"`
+	Quality string         `json:"quality"`
+	Network string         `json:"network"`
+	Recent  []viewerRecent `json:"recent,omitempty"`
 }
 
 var (
 	qualityCatalog = loadQualityCatalog()
 	qualityChoices = catalogQualityChoices()
 	networkChoices = map[string]bool{"auto": true, "fixed": true, "cellular": true}
-	rdptChoices    = map[string]bool{"auto": true, "off": true}
 )
 
 type qualityTierCatalog struct {
@@ -387,7 +336,7 @@ func catalogQualityChoices() map[string]bool {
 }
 
 func readViewerPrefs(dir string) viewerPrefs {
-	p := viewerPrefs{Quality: qualityCatalog.Default, Network: "auto", Rdpt: "auto"}
+	p := viewerPrefs{Quality: qualityCatalog.Default, Network: "auto"}
 	var stored viewerPrefs
 	if b, e := os.ReadFile(filepath.Join(dir, "prefs.json")); e == nil && json.Unmarshal(b, &stored) == nil {
 		if qualityChoices[stored.Quality] {
@@ -397,9 +346,6 @@ func readViewerPrefs(dir string) viewerPrefs {
 		}
 		if networkChoices[stored.Network] {
 			p.Network = stored.Network
-		}
-		if rdptChoices[stored.Rdpt] {
-			p.Rdpt = stored.Rdpt
 		}
 		for _, recent := range stored.Recent {
 			if entry := cleanRecent(recent); entry != nil {
@@ -438,7 +384,7 @@ func cleanRecent(recent viewerRecent) *viewerRecent {
 
 // The page origin changes with every launch (random local port), so browser storage
 // would forget these; the bridge keeps them next to the profile.
-func updateViewerPrefs(dir, quality, network, rdpt string, recent *viewerRecent) (viewerPrefs, error) {
+func updateViewerPrefs(dir, quality, network string, recent *viewerRecent) (viewerPrefs, error) {
 	p := readViewerPrefs(dir)
 	changed := false
 	if quality != "" {
@@ -456,15 +402,6 @@ func updateViewerPrefs(dir, quality, network, rdpt string, recent *viewerRecent)
 		}
 		if p.Network != network {
 			p.Network = network
-			changed = true
-		}
-	}
-	if rdpt != "" {
-		if !rdptChoices[rdpt] {
-			return p, errors.New("抗丢包传输选项无效")
-		}
-		if p.Rdpt != rdpt {
-			p.Rdpt = rdpt
 			changed = true
 		}
 	}

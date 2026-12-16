@@ -32,6 +32,7 @@ internal class RdptReceiver(private val session: Long) {
     companion object {
         const val GIVE_UP_US = 250_000L
         const val RFI_TIMEOUT_US = 500_000L
+        const val STALE_QUEUE_MS = 180
     }
     class Frame(val id: Long, val key: Boolean, val data: ByteArray, val captureMs: Long, val recovery: Boolean = false)
     private class Block(val k: Int) { var shards: Array<ByteArray?>? = arrayOfNulls(ReedSolomon.MAX_SHARDS); var count = 0; var done = false; var data: Array<ByteArray>? = null }
@@ -45,11 +46,16 @@ internal class RdptReceiver(private val session: Long) {
     private var started = false; private var deliveredAny = false
     @Volatile var rfiEnabled = false
     @Volatile var rttMs = 60.0
+    private var queueDelayMs = 0
     var keyNeeded = true; private set
     var recoveryNeeded = false; private set
     private var recoveryRequestedAt = 0L
     var recoveredShards = 0L; private set
     var droppedFrames = 0L; private set
+
+    /** Excess one-way delay measured by RdptLink's clock-offset-independent QueueDelay. */
+    fun setQueueDelay(delayMs: Int) { queueDelayMs = delayMs.coerceAtLeast(0) }
+    fun resetPathDelay() { queueDelayMs = 0 }
 
     fun onPacket(nowUs: Long, p: ByteArray, n: Int = p.size, countLoss: Boolean = true): List<Frame> {
         val out = ArrayList<Frame>()
@@ -119,6 +125,7 @@ internal class RdptReceiver(private val session: Long) {
         pf.blocks.forEach { it.data = null }
     }
     private fun isUseless(pf: Pending) = (keyNeeded && !pf.key) || (recoveryNeeded && !pf.key && !pf.recovery)
+    private fun isStale(pf: Pending) = deliveredAny && pf.done && queueDelayMs > STALE_QUEUE_MS
     private fun drop(id: Long) { frames.remove(id); next = id + 1 }
     private fun effectiveGiveUpUs(): Long =
         if (rfiEnabled && deliveredAny) (rttMs * 1800.0).toLong().coerceIn(80_000L, 180_000L) else GIVE_UP_US
@@ -141,7 +148,8 @@ internal class RdptReceiver(private val session: Long) {
             // An RFI frame is usable only with the reference we asked the encoder to keep.
             if ((pf == null || !pf.done || isUseless(pf)) && frames.isNotEmpty() && frames.lastKey() > next) {
                 val ready = frames.entries.firstOrNull { (_, candidate) ->
-                    candidate.done && (candidate.key || (recoveryNeeded && !keyNeeded && candidate.recovery))
+                    candidate.done && !isStale(candidate) &&
+                        (candidate.key || (recoveryNeeded && !keyNeeded && candidate.recovery))
                 }
                 if (ready != null) {
                     droppedFrames += ready.key - next
@@ -153,6 +161,12 @@ internal class RdptReceiver(private val session: Long) {
             if (pf != null) {
                 if (isUseless(pf)) { droppedFrames++; drop(next); continue }
                 if (pf.done) {
+                    if (isStale(pf)) {
+                        requestRepair(nowUs)
+                        droppedFrames++
+                        drop(next)
+                        continue
+                    }
                     if (pf.key || pf.recovery) { keyNeeded = false; recoveryNeeded = false; recoveryRequestedAt = 0L }
                     out.add(Frame(next, pf.key, pf.data!!, pf.captureMs, pf.recovery)); deliveredAny = true; lastDelivered = next; drop(next); continue
                 }

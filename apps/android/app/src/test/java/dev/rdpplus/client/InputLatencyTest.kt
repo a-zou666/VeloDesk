@@ -26,13 +26,13 @@ class InputLatencyTest {
         assertEquals(InputLatency.Summary(70.0, 70.0, 70.0, 1), latency.snapshot(1_160L).getValue(InputLatency.Path.PRIMARY))
     }
 
-    @Test fun pongCopiesFromPrimaryAndBackupHaveSeparateStatistics() {
+    @Test fun controlAndPointerAcknowledgementsHaveSeparateStatistics() {
         val latency = InputLatency()
         latency.pong(1_000L, 1_070L, InputLatency.Path.PRIMARY)
-        latency.pong(1_000L, 1_160L, InputLatency.Path.BACKUP)
+        latency.pong(1_000L, 1_160L, InputLatency.Path.POINTER)
         val snapshot = latency.snapshot(1_160L)
         assertEquals(InputLatency.Summary(70.0, 70.0, 70.0, 1), snapshot.getValue(InputLatency.Path.PRIMARY))
-        assertEquals(InputLatency.Summary(160.0, 160.0, 160.0, 1), snapshot.getValue(InputLatency.Path.BACKUP))
+        assertEquals(InputLatency.Summary(160.0, 160.0, 160.0, 1), snapshot.getValue(InputLatency.Path.POINTER))
     }
 
     @Test fun expiresAtFiveSecondsEvenWhenNoNewPongArrives() {
@@ -57,7 +57,7 @@ class InputLatencyTest {
 
     @Test fun keepsLongRoundTripsVisibleInsteadOfDiscardingThem() {
         val latency = InputLatency()
-        latency.pong(0L, 6_000L, InputLatency.Path.BACKUP)
-        assertEquals(InputLatency.Summary(6_000.0, 6_000.0, 6_000.0, 1), latency.snapshot(6_000L).getValue(InputLatency.Path.BACKUP))
+        latency.pong(0L, 6_000L, InputLatency.Path.POINTER)
+        assertEquals(InputLatency.Summary(6_000.0, 6_000.0, 6_000.0, 1), latency.snapshot(6_000L).getValue(InputLatency.Path.POINTER))
     }
 }

@@ -29,7 +29,7 @@ class UiPreviewActivity : Activity() {
         ui.viewport.addView(View(this).apply { setBackgroundColor(Color.rgb(243, 247, 250)) },
             FrameLayout.LayoutParams(UiTheme.dp(this, 360), UiTheme.dp(this, 220)).apply { leftMargin = UiTheme.dp(this@UiPreviewActivity, 80); topMargin = UiTheme.dp(this@UiPreviewActivity, 70) })
         ui.message("已连接 · 我的电脑")
-        ui.updateMetrics("RTT 38 ms · 60 FPS · 9.6 Mbps · 抗丢包线路 · 直连 IPv6\n原始丢包 3.2% · 已纠错 412 片 · 放弃 0 帧 · 排队 4 ms · c2.qti.avc.decoder.low_latency")
+        ui.updateMetrics("RTT 38 ms · 60 FPS · 9.6 Mbps · 抗丢包线路 · 经服务器中转\n原始丢包 3.2% · 已纠错 412 片 · 放弃 0 帧 · 排队 4 ms · c2.qti.avc.decoder.low_latency")
         if (intent.getBooleanExtra("tools", true)) ui.showTools(true)
         if (intent.getBooleanExtra("status", false)) ui.showStatus()
         if (intent.getBooleanExtra("more", false)) {

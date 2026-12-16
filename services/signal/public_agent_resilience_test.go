@@ -27,7 +27,7 @@ func resilienceHub(t *testing.T) (*publicHub, *pinnedRemote, string, *atomic.Boo
 		t.Fatal(err)
 	}
 	enrollment := secret()
-	hub := &publicHub{registry: reg, config: publicConfig{PublicIP: "203.0.113.7", TurnPort: 3478, EnrollmentToken: enrollment, TurnSecret: secret()}, rooms: make(map[string]*publicRoom)}
+	hub := &publicHub{registry: reg, config: publicConfig{PublicIP: "203.0.113.7", PublicIPv6: "2001:db8::7", TurnPort: 3478, EnrollmentToken: enrollment, TurnSecret: secret()}, rooms: make(map[string]*publicRoom)}
 	outage := &atomic.Bool{}
 	inner := hub.handler()
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -76,6 +76,13 @@ func TestPublicAgentReplacesForgottenRoom(t *testing.T) {
 		t.Fatal("fresh room", out.Code)
 	}
 	old := agent.current().Room
+	if link, _ := agent.link(); !strings.Contains(link, "relay=1") {
+		t.Fatal("public pairing did not require the relay", link)
+	}
+	ice := local("GET", "/v1/ice")
+	if ice.Code != http.StatusOK || !strings.Contains(ice.Body.String(), "\nrelay\nrdpt-relay 203.0.113.7:3478\nrdpt-relay [2001:db8::7]:3478\n") || strings.Contains(ice.Body.String(), "stun:") {
+		t.Fatal("public agent did not return relay-only ICE settings", ice.Code, ice.Body.String())
+	}
 	forgetRooms(hub)
 	if out := local("GET", "/v1/pending"); out.Code != 404 || lost != 1 {
 		t.Fatal("forgotten room not reported", out.Code, lost)

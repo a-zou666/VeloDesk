@@ -17,13 +17,10 @@ object Wire {
     const val TOUCH_UP = 2
     const val TOUCH_CANCEL = 3
     const val CAPABILITY_POINTER = 16
-    const val CAPABILITY_POINTER_TCP = 32
     /** Video over RDPT, the host's own UDP transport (rdpt/RdptVideo.kt). */
     const val CAPABILITY_RDPT = 64
     const val CAPABILITY_TOUCH = 128
     const val CAPABILITY_CURSOR_IMAGES = 4
-    // Host capability bit 8: a TCP-relayed backup connection may carry input and path signaling.
-    const val CAPABILITY_BACKUP_PATH = 8
     private val sizes = mapOf(1 to 8, 2 to 8, 3 to 10, 4 to 16, 5 to 4, 6 to 0, 7 to 20, 8 to 8, 9 to 8, 12 to 0, 13 to 16)
     fun payload(size: Int) = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
     fun encode(type: Int, epoch: Long, seq: Long, payload: ByteArray): ByteBuffer {

@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -59,7 +60,11 @@ func (p *pinnedRemote) request(method, path, token, body string) (int, string, e
 		return 0, "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/sdp")
+	if strings.SplitN(path, "?", 2)[0] == "/v1/diag-log" {
+		req.Header.Set("Content-Type", "application/json")
+	} else {
+		req.Header.Set("Content-Type", "application/sdp")
+	}
 	response, err := p.client.Do(req)
 	if err != nil {
 		return 0, "", err
@@ -120,6 +125,7 @@ func (a *publicAgent) link() (string, string) {
 		q[k] = v
 	}
 	q.Set("room", r.Room)
+	q.Set("relay", "1")
 	return "rdpplus://pair?" + q.Encode(), r.Room
 }
 
@@ -244,15 +250,23 @@ func (a *publicAgent) handler() http.Handler {
 		}
 		if code == 200 && r.URL.Path == "/v1/ice" {
 			var ice iceConfig
-			if err = json.Unmarshal([]byte(response), &ice); err != nil || len(ice.URLs) != 2 {
+			if err = json.Unmarshal([]byte(response), &ice); err != nil || len(ice.URLs) != 2 || len(ice.RdptRelay) > 2 {
 				http.Error(w, "Invalid relay configuration", 502)
 				return
 			}
-			mode := "all"
-			if a.remote.config.RelayOnly {
-				mode = "relay"
+			relayLines := make([]string, 0, len(ice.RdptRelay))
+			for _, entry := range ice.RdptRelay {
+				address, parseErr := netip.ParseAddrPort(entry)
+				if parseErr != nil || address.Port() == 0 {
+					http.Error(w, "Invalid RDPT relay configuration", 502)
+					return
+				}
+				relayLines = append(relayLines, "rdpt-relay "+address.String())
 			}
-			response = "rdpplus-ice-v1\n" + strings.Join(ice.URLs, "\n") + "\n" + ice.Username + "\n" + ice.Password + "\n" + mode + "\n"
+			response = "rdpplus-ice-v1\n" + strings.Join(ice.URLs, "\n") + "\n" + ice.Username + "\n" + ice.Password + "\nrelay\n"
+			if len(relayLines) > 0 {
+				response += strings.Join(relayLines, "\n") + "\n"
+			}
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(code)
@@ -305,9 +319,6 @@ func runPublicAgent(configFile, directory, profilePath string) error {
 		port = "443"
 	}
 	agent.linkQuery = url.Values{"host": {endpoint.Hostname()}, "port": {port}, "pin": {config.Pin}, "key": {agent.pairKey}}
-	if config.RelayOnly {
-		agent.linkQuery.Set("relay", "1")
-	}
 	agent.directory = directory
 	if err = os.WriteFile(filepath.Join(directory, "host.conf"), []byte("http://"+local.Addr().String()+"\n"+agent.localToken+"\npublic\n"), 0600); err != nil {
 		return err
@@ -327,6 +338,19 @@ func runPublicAgent(configFile, directory, profilePath string) error {
 		}
 	}
 	agent.roomLost = roomLost
+	telemetryContext, stopTelemetry := context.WithCancel(context.Background())
+	telemetryDone := make(chan struct{})
+	identityDirectory := filepath.Dir(profilePath)
+	if profilePath == "" {
+		identityDirectory = filepath.Dir(directory)
+	}
+	go func() {
+		defer close(telemetryDone)
+		if err := agent.runHostDiagnostics(telemetryContext, directory, identityDirectory); err != nil {
+			fmt.Println("HOST_DIAG stopped:", err)
+		}
+	}()
+	defer func() { stopTelemetry(); <-telemetryDone }()
 	if profilePath != "" {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()

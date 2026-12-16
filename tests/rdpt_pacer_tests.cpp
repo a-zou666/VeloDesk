@@ -7,9 +7,12 @@
 using namespace rdpplus::rdpt;
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "Failed %s:%d: %s\n", __FILE__, __LINE__, #expr); std::exit(1); } } while (0)
 
+#include "rdpt_test_relay.hpp"
+
 // A discarded batch never entered the network. A repair may also overtake a
 // long video queue. Neither event should inflate the receiver's loss feedback.
 int main() {
+  TestRelay relay("pw");
   {
     // A recovery frame repairs the decoder reference chain. When the rate budget
     // can admit only one shard, it must win over an older P-frame NACK.
@@ -39,8 +42,10 @@ int main() {
     if (arrived != 5) one_missing.add(shard->seq);
     ++arrived;
   }));
-  host.set_remote(client.local_candidates(true));
-  client.set_remote(host.local_candidates(true));
+  RelayToken token{}; token[0] = 87;
+  const std::vector<Candidate> relays = {{"127.0.0.1", relay.port()}};
+  CHECK(host.set_relay(relays, token, relay_host, "u", "pw"));
+  CHECK(client.set_relay(relays, token, relay_client, "u", "pw"));
   for (int i = 0; i < 200 && !(host.locked() && client.locked()); ++i)
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   CHECK(host.locked() && client.locked());

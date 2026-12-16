@@ -21,7 +21,6 @@
 #include <thread>
 #include <vector>
 #include "rdpplus/protocol.hpp"
-#include "rdpplus/media_request.hpp"
 #include "rdpplus/display.hpp"
 #include "rdpplus/quality.hpp"
 #include "rdpplus/path_policy.hpp"
@@ -92,19 +91,18 @@ static const bool system_host=running_as_system();
 class Http {
  public:
   explicit Http(const std::string& filename) {
-    std::ifstream in(filename);std::string address,mode;std::getline(in,address);std::getline(in,token_);std::getline(in,mode);public_=mode=="public";
-    if (!address.starts_with("http://127.0.0.1:") || token_.size()!=43) throw std::runtime_error("Invalid host.conf; launch the signal service first");
+    std::ifstream in(filename);std::string address,mode;std::getline(in,address);std::getline(in,token_);std::getline(in,mode);
+    if (!address.starts_with("http://127.0.0.1:") || token_.size()!=43 || mode!="public") throw std::runtime_error("Invalid relay host.conf; launch the signal service first");
     const int port=std::stoi(address.substr(17));
     if(port<1||port>65535)throw std::runtime_error("Invalid local signal port");
     session_=WinHttpOpen(L"RDPPlus/0.1",WINHTTP_ACCESS_TYPE_NO_PROXY,nullptr,nullptr,0);
     if(!session_)throw std::runtime_error("WinHttpOpen failed");
-    WinHttpSetTimeouts(session_,1000,1000,public_?12000:5000,public_?12000:5000);
+    WinHttpSetTimeouts(session_,1000,1000,12000,12000);
     connection_=WinHttpConnect(session_,L"127.0.0.1",INTERNET_PORT(port),0);
     if(!connection_)throw std::runtime_error("WinHttpConnect failed");
   }
   ~Http(){if(connection_)WinHttpCloseHandle(connection_);if(session_)WinHttpCloseHandle(session_);}
   IceConfig ice() {
-    if(!public_)return {};
     auto [code,body]=request(L"GET","/v1/ice");
     if(code!=200)throw std::runtime_error("Unable to obtain authenticated TURN credentials");
     return IceConfig::parse(body);
@@ -124,13 +122,17 @@ class Http {
     }
     WinHttpCloseHandle(req);return result;
   }
- bool is_public()const{return public_;}
- private:HINTERNET session_=nullptr,connection_=nullptr;std::string token_;bool public_=false;
+ private:HINTERNET session_=nullptr,connection_=nullptr;std::string token_;
 };
 
 class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCapturer::Callback {
  public:
-  explicit DesktopSource(bool synthetic=false,rp::Quality quality={}):VideoTrackSource(false),synthetic_(synthetic),quality_(quality){network_bps=0;}
+  explicit DesktopSource(bool synthetic=false,rp::Quality quality={}):VideoTrackSource(false),synthetic_(synthetic),quality_(quality){
+    network_bps=0;
+    const char* configured_floor=std::getenv("RDPPLUS_RDPT_MIN_RESOLUTION");
+    if(configured_floor&&*configured_floor)
+      if(auto parsed=rdpt_host_detail::parse_resolution_floor(configured_floor))rdpt_min_resolution_=*parsed;
+  }
   rp::Quality quality()const{return quality_;}
   ~DesktopSource() override { stop(); }
   bool is_screencast() const override {return true;}
@@ -243,6 +245,7 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
     return true;
   }
   void stop(){stopping_=true;if(thread_.joinable())thread_.join();}
+  void set_rdpt_active(bool active){rdpt_active_.store(active,std::memory_order_release);scale_reset_requested_.store(true,std::memory_order_release);}
   void cap_for_software(int max_w,int max_h,int max_fps){sw_cap_w_.store(max_w);sw_cap_h_.store(max_h);sw_cap_fps_.store(max_fps);}
   std::chrono::microseconds frame_interval()const{
     const int sw_fps=sw_cap_fps_.load();
@@ -279,14 +282,26 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
  private:
   // The encoded size follows the send rate (see scale_ladder.hpp); capture thread only.
   int scale_step(int base_width,int base_height){
+    if(scale_reset_requested_.exchange(false,std::memory_order_acq_rel))ladder_.reset();
     if(!ladder_||!ladder_->same_base(base_width,base_height))ladder_.emplace(base_width,base_height,quality_.fps,quality_.bitrate);
     static const uint32_t forced=[]{const char* v=std::getenv("RDPPLUS_TEST_TARGET_KBPS");return v?uint32_t(std::atoi(v))*1000u:0u;}();
     const uint32_t target=forced?forced:network_bps.load();
     const int previous=ladder_->level();
-    if(auto level=ladder_->update(now_ms(),target))std::cout<<"SCALE level="<<*level<<' '<<rp::ScaleLadder::percent[*level]<<"% "<<ladder_->width(*level)<<'x'<<ladder_->height(*level)<<" target_kbps="<<target/1000<<" reason="<<(*level<previous?"rate_recovered":"rate_sustained_low")<<'\n';
-    return ladder_->level();
+    ladder_->update(now_ms(),target);
+    int level=ladder_->level();
+    if(rdpt_active_.load(std::memory_order_acquire)){
+      const int sw_w=sw_cap_w_.load(),sw_h=sw_cap_h_.load();
+      const int maximum=rdpt_host_detail::maximum_scale_level_at_resolution_floor(
+          base_width,base_height,rdpt_min_resolution_,sw_w,sw_h,rp::ScaleLadder::levels,
+          [&](int candidate){return std::pair{rp::ScaleLadder::width(base_width,candidate),rp::ScaleLadder::width(base_height,candidate)};});
+      if(level>maximum){ladder_->hold(maximum);level=maximum;}
+    }
+    if(level!=previous)std::cout<<"SCALE level="<<level<<' '<<rp::ScaleLadder::percent[level]<<"% "<<ladder_->width(level)<<'x'<<ladder_->height(level)<<" target_kbps="<<target/1000<<" reason="<<(level<previous?"rate_recovered":"rate_sustained_low")<<'\n';
+    return level;
   }
   std::optional<rp::ScaleLadder> ladder_;
+  rdpt_host_detail::ResolutionFloor rdpt_min_resolution_;
+  std::atomic<bool> rdpt_active_{false},scale_reset_requested_{false};
   std::mutex geometry_mutex_;rp::DisplayGeometry geometry_;webrtc::VideoBroadcaster broadcaster_;std::thread thread_;std::atomic<bool> stopping_{false};std::atomic<int> sw_cap_fps_{0},sw_cap_w_{0},sw_cap_h_{0};bool synthetic_;rp::Quality quality_;int errors_=0;std::vector<uint8_t> scaled_;int64_t capture_started_us_=0;
 };
 
@@ -317,23 +332,6 @@ class ChannelEvents : public webrtc::DataChannelObserver {
 inline void log_candidate_error(const char* which,const std::string& url,int code){
   std::cout<<"CANDIDATE_ERROR "<<which<<' '<<(url.find("transport=tcp")!=std::string::npos?"TURN_TCP":url.find("transport=udp")!=std::string::npos?"TURN_UDP":"OTHER")<<' '<<code<<'\n';
 }
-// Events of the TCP-relayed backup connection, which carries input and path signaling.
-class BackupEvents : public webrtc::PeerConnectionObserver {
- public:
-  std::function<void(webrtc::scoped_refptr<webrtc::DataChannelInterface>)> channel;
-  std::function<void()> gathered;
-  const char* label="aux";
-  std::function<void(webrtc::PeerConnectionInterface::PeerConnectionState)> connection;
-  std::function<void(webrtc::scoped_refptr<webrtc::RtpReceiverInterface>)> add_track,remove_track;
-  void OnDataChannel(webrtc::scoped_refptr<webrtc::DataChannelInterface> dc)override{channel(dc);}
-  void OnIceGatheringChange(webrtc::PeerConnectionInterface::IceGatheringState state)override{if(state==webrtc::PeerConnectionInterface::kIceGatheringComplete)gathered();}
-  void OnConnectionChange(webrtc::PeerConnectionInterface::PeerConnectionState state)override{connection(state);}
-  void OnAddTrack(webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver,const std::vector<webrtc::scoped_refptr<webrtc::MediaStreamInterface>>& )override{if(add_track)add_track(receiver);}
-  void OnRemoveTrack(webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver)override{if(remove_track)remove_track(receiver);}
-  void OnSignalingChange(webrtc::PeerConnectionInterface::SignalingState)override{}
-  void OnIceCandidate(const webrtc::IceCandidateInterface*)override{}
-  void OnIceCandidateError(const std::string&,int,const std::string& url,int code,const std::string&)override{log_candidate_error(label,url,code);}
-};
 // One line of what congestion control sees on the media path, so a low rate
 // can be traced to loss, delay or the estimate itself. Holds no session state:
 // the report may arrive after the session is gone.
@@ -385,10 +383,9 @@ class RateStats : public webrtc::RTCStatsCollectorCallback {
  private:const char* path_;std::shared_ptr<std::atomic<int>> stable_;
 };
 
-// RDPT video (rdpt_host.hpp) prefers NVENC and falls back to Media Foundation H.264; RDPPLUS_RDPT=off keeps every session on WebRTC video.
+// RDPT video prefers NVENC and uses Media Foundation H.264 when needed.
 static bool rdpt_supported(){
   static const bool ok=[]{
-    const char* v=std::getenv("RDPPLUS_RDPT");if(v&&std::string(v)=="off")return false;
     if(media_test_host&&!std::getenv("RDPPLUS_TEST_RDPT"))return false;
     return NvEncoder::available()||MfH264Encoder::available();
   }();
@@ -401,9 +398,7 @@ inline std::string rdpt_reason(const std::string& text){
 class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataChannelObserver {
  public:
   HostSession(webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> factory,webrtc::scoped_refptr<DesktopSource> desktop,const std::string& offer,const IceConfig& ice={},bool require_rdpt=false):desktop_(std::move(desktop)),factory_(factory),ice_(ice),require_rdpt_(require_rdpt),rdpt_strict_(require_rdpt){
-    if(ice_.tcp_only())capabilities_|=8;
-    // 64: RDPT video over its own UDP path. Where the account forces relaying, RDPT still runs
-    // through the RDPT relay alone (no direct candidates), so only clients that bring one get it.
+    // 64: RDPT desktop video through the configured server relay.
     if(rdpt_supported())capabilities_|=64;
     webrtc::SdpParseError parse;auto description=webrtc::CreateSessionDescription(webrtc::SdpType::kOffer,offer,&parse);
     if(!description)throw std::runtime_error("Invalid SDP: "+parse.description);
@@ -452,10 +447,9 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     remote_cam_track_=nullptr;remote_mic_track_=nullptr;virtual_cam_.reset();
     if(pointer_){pointer_->UnregisterObserver();pointer_->Close();pointer_=nullptr;}
     if(rdpt_){rdpt_->stop();rdpt_.reset();}
+    desktop_->set_rdpt_active(false);
     fail("local_session_close");
-    for(auto& dc:{channel_,signal_,backup_,backup_signal_,pointer_,pointer_backup_,rdpt_channel_})if(dc){dc->UnregisterObserver();dc->Close();}
-    if(backup_pc_)backup_pc_->Close();
-    for(auto* link:{&media_,&pending_})if(*link)(*link)->pc->Close();
+    for(auto& dc:{channel_,pointer_,rdpt_channel_})if(dc){dc->UnregisterObserver();dc->Close();}
     if(pc_)pc_->Close();std::lock_guard lock(input_mutex_);release_all();
   }
   // Credentials for relay allocations made later in a long session.
@@ -465,7 +459,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   void takeover(){
     std::lock_guard lock(input_mutex_);release_all();fail("session_takeover");
     const std::string notice="session-takeover";
-    for(auto& dc:{channel_,backup_})if(open(dc))dc->Send(webrtc::DataBuffer(webrtc::CopyOnWriteBuffer(notice.data(),notice.size()),false));
+    if(open(channel_))channel_->Send(webrtc::DataBuffer(webrtc::CopyOnWriteBuffer(notice.data(),notice.size()),false));
   }
   void update_ice(const IceConfig& ice){ice_=ice;}
   std::string answer(){std::lock_guard lock(answer_mutex_);return answer_;}
@@ -478,8 +472,6 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     }
     clipboard_.tick();
     if(virtual_cam_)virtual_cam_->tick();
-    process_signals();
-    activate_media();
     process_rdpt();
     if(require_rdpt_&&welcomed_&&!rdpt_channel_&&now_ms()-welcomed_at_>10000){
       std::cout<<"RDPT_REQUIRED_MISSING\n";
@@ -489,17 +481,14 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     // While RDPT carries video, WebRTC video stats are idle and must not steer the path caps.
     if(ready&&!rdpt_video_&&!rdpt_strict_&&now_ms()-rate_logged_>=1000){
       rate_logged_=now_ms();
-      if(media_)media_->pc->GetStats(webrtc::make_ref_counted<RateStats>(media_->tcp?"tcp":"udp",stable_start_).get());
-      else pc_->GetStats(webrtc::make_ref_counted<RateStats>("first",stable_start_).get());
+      pc_->GetStats(webrtc::make_ref_counted<RateStats>("relay",stable_start_).get());
     }
     std::lock_guard lock(input_mutex_);
     if(failed)return;
     if(!media_test_host&&welcomed_)touch_injector_.tick(now_ms(),system_host,[]{return follow_input_desktop();});
-    // With the backup open, the client has time to move media to another connection;
-    // once media has moved, the first connection only carries a copy of input.
-    if(connection_grace_.expired(now_ms(),desktop_->quality().cellular?rp::ConnectionGrace::cellular_ms:rp::ConnectionGrace::fixed_ms)&&(!open(backup_)||(!media_&&now_ms()-media_lost_at_>60000))){fail("connection_recovery_timeout");release_all();return;}
-    if(welcomed_&&!open(channel_)&&!open(backup_)){fail("input_channel_closed");release_all();return;}
-    if(open(channel_)||(welcomed_&&open(backup_))){
+    if(connection_grace_.expired(now_ms(),desktop_->quality().cellular?rp::ConnectionGrace::cellular_ms:rp::ConnectionGrace::fixed_ms)){fail("connection_recovery_timeout");release_all();return;}
+    if(welcomed_&&!open(channel_)){fail("input_channel_closed");release_all();return;}
+    if(open(channel_)){
       auto geometry=desktop_->geometry();
       if(!welcomed_&&geometry.width>0){
         geometry_=geometry;
@@ -634,7 +623,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     const auto ack=rp::encode(rp::Type::pong,epoch_,msg->sequence,p.subspan(8,8));
     dc->Send(webrtc::DataBuffer(webrtc::CopyOnWriteBuffer(ack.data(),ack.size()),true));
   }
-  void OnStateChange()override{if(channel_&&channel_->state()==webrtc::DataChannelInterface::kClosed&&!open(backup_))fail("input_channel_closed");}
+  void OnStateChange()override{if(channel_&&channel_->state()==webrtc::DataChannelInterface::kClosed)fail("input_channel_closed");}
   void OnBufferedAmountChange(uint64_t)override{}
   void OnSignalingChange(webrtc::PeerConnectionInterface::SignalingState)override{}
   void OnDataChannel(webrtc::scoped_refptr<webrtc::DataChannelInterface> channel)override{
@@ -652,7 +641,6 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
       std::cout<<"RDPT_CHANNEL open\n";return;
     }
     if(channel->label()=="rdpplus-clipboard-v1"){if(!welcomed_||!clipboard_.attach(channel))fail("session_processing_failed");return;}
-    if(channel->label()=="rdpplus-signal-v1"){if(!welcomed_||signal_||!(capabilities_&8))fail("session_processing_failed");else signal_=watch(channel,false);return;}
     if(channel->label()=="rdpplus-pointer-v1"){
       const bool bounded = channel->maxRetransmitsOpt()==0 || channel->maxPacketLifeTime()==50;
       if(!welcomed_||pointer_||channel->ordered()||channel->reliable()||!bounded){fail("invalid_pointer_channel");return;}
@@ -701,10 +689,9 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   void OnIceCandidateError(const std::string&,int,const std::string& url,int code,const std::string&)override{log_candidate_error("first",url,code);}
   void OnConnectionChange(webrtc::PeerConnectionInterface::PeerConnectionState state)override{
     if(failed)return;
-    // While the backup carries input, the client moves media to another path instead.
-    if(state==webrtc::PeerConnectionInterface::PeerConnectionState::kFailed&&!open(backup_))fail("peer_failed");
-    else if(state==webrtc::PeerConnectionInterface::PeerConnectionState::kDisconnected||state==webrtc::PeerConnectionInterface::PeerConnectionState::kFailed){
-      if(connection_grace_.begin(now_ms())){media_lost_at_=now_ms();std::cout<<"CONNECTION_RECOVERY_WAIT "<<(open(backup_)?"60000":"3000")<<"ms\n";}
+    if(state==webrtc::PeerConnectionInterface::PeerConnectionState::kFailed)fail("peer_failed");
+    else if(state==webrtc::PeerConnectionInterface::PeerConnectionState::kDisconnected){
+      if(connection_grace_.begin(now_ms()))std::cout<<"CONNECTION_RECOVERY_WAIT\n";
     }else if(state==webrtc::PeerConnectionInterface::PeerConnectionState::kConnected){
       if(connection_grace_.clear())std::cout<<"CONNECTION_RECOVERED\n";
     }
@@ -771,14 +758,13 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     }
     cursor_handle_=handle;
   }
-  // Every message goes on each open input channel with one number; the client
-  // keeps the first copy. A stalled path is skipped while the other one flows.
+  // All control messages use the original relay connection.
   void send(rp::Type type,const std::vector<uint8_t>& payload){
-    if(!open(channel_)&&!open(backup_))return;
+    if(!open(channel_))return;
     auto bytes=rp::encode(type,epoch_,++out_sequence_,payload);
     webrtc::DataBuffer buffer(webrtc::CopyOnWriteBuffer(bytes.data(),bytes.size()),true);
     bool sent=false;
-    for(auto* dc:{&channel_,&backup_})if(open(*dc)&&(*dc)->buffered_amount()<=32768)sent=(*dc)->Send(buffer)||sent;
+    if(open(channel_)&&channel_->buffered_amount()<=32768)sent=channel_->Send(buffer);
     if(!sent)fail("input_send_backlog");
   }
   // Cursor state replaces itself, so it goes only when it changed (or once a second) and
@@ -790,84 +776,11 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     auto bytes=rp::encode(rp::Type::cursor,epoch_,out_sequence_+1,payload);
     webrtc::DataBuffer buffer(webrtc::CopyOnWriteBuffer(bytes.data(),bytes.size()),true);
     bool sent=false;
-    for(auto* dc:{&channel_,&backup_})if(open(*dc)&&(*dc)->buffered_amount()<=512)sent=(*dc)->Send(buffer)||sent;
+    if(open(channel_)&&channel_->buffered_amount()<=512)sent=channel_->Send(buffer);
     if(sent){++out_sequence_;cursor_sent_=payload;cursor_sent_at_=now_ms();}
   }
   bool open(const webrtc::scoped_refptr<webrtc::DataChannelInterface>& dc)const{return dc&&dc->state()==webrtc::DataChannelInterface::kOpen;}
-  uint64_t backlog()const{
-    uint64_t least=0;bool any=false;
-    for(auto* dc:{&channel_,&backup_})if(open(*dc)){least=any?std::min(least,(*dc)->buffered_amount()):(*dc)->buffered_amount();any=true;}
-    return least;
-  }
-  webrtc::scoped_refptr<webrtc::DataChannelInterface> watch(webrtc::scoped_refptr<webrtc::DataChannelInterface> dc,bool input){
-    auto events=std::make_unique<ChannelEvents>([this,dc,input](const webrtc::DataBuffer& buffer){
-      if(input){OnMessage(buffer);return;}
-      if(buffer.binary||buffer.size()>65536)return;
-      std::lock_guard lock(signal_mutex_);if(signals_.size()<8)signals_.emplace_back(dc,std::string(buffer.data.cdata<char>(),buffer.size()));
-    },[dc,input]{
-      auto state=dc->state();
-      if(state==webrtc::DataChannelInterface::kOpen||state==webrtc::DataChannelInterface::kClosed)
-        std::cout<<(input?"BACKUP_INPUT ":"SIGNAL_CHANNEL ")<<(state==webrtc::DataChannelInterface::kOpen?"open":"closed")<<'\n';
-    });
-    dc->RegisterObserver(events.get());observers_.push_back(std::move(events));return dc;
-  }
-  void reply(webrtc::scoped_refptr<webrtc::DataChannelInterface> dc,std::string text){std::lock_guard lock(signal_mutex_);replies_.emplace_back(std::move(dc),std::move(text));}
-  // Path signaling arrives inside the session; SDP work runs here, outside channel callbacks.
-  void process_signals(){
-    std::vector<std::pair<webrtc::scoped_refptr<webrtc::DataChannelInterface>,std::string>> incoming,outgoing;
-    {std::lock_guard lock(signal_mutex_);incoming.swap(signals_);outgoing.swap(replies_);}
-    for(auto& [dc,text]:outgoing)if(open(dc))dc->Send(webrtc::DataBuffer(text));
-    for(auto& [dc,text]:incoming){
-      auto split=text.find('\n');if(split==std::string::npos||failed)continue;
-      auto kind=text.substr(0,split);
-      if(kind=="control-offer")start_backup(dc,text.substr(split+1));
-      else if(kind=="media-offer tcp"||kind=="media-offer udp")start_media(dc,text.substr(split+1),kind.ends_with("tcp"));
-      else if(kind=="media-keyframe") {
-        const auto token=text.substr(split+1);
-        auto* link=pending_?pending_.get():media_.get();
-        if(link && link->request && token==std::to_string(*link->request))link->key_requested=true;
-      }
-    }
-  }
-  void close_backup(){
-    for(auto* dc:{&backup_,&backup_signal_,&pointer_backup_})if(*dc){(*dc)->UnregisterObserver();(*dc)->Close();*dc=nullptr;}
-    if(backup_pc_){backup_pc_->Close();backup_pc_=nullptr;}
-  }
-  // A second connection relayed over TCP at both ends. It carries a copy of all
-  // input and the signaling for media path changes, so UDP throttling of the
-  // media path no longer ends the session.
-  void start_backup(webrtc::scoped_refptr<webrtc::DataChannelInterface> answer_to,const std::string& offer){
-    auto tcp=ice_.tcp_only();
-    webrtc::SdpParseError parse;auto description=webrtc::CreateSessionDescription(webrtc::SdpType::kOffer,offer,&parse);
-    if(!tcp||!description){std::cout<<"BACKUP_REJECTED\n";return;}
-    close_backup();
-    webrtc::PeerConnectionInterface::RTCConfiguration config;config.sdp_semantics=webrtc::SdpSemantics::kUnifiedPlan;tcp->apply(config);
-    backup_events_=std::make_unique<BackupEvents>();backup_events_->label="backup";
-    backup_events_->channel=[this](webrtc::scoped_refptr<webrtc::DataChannelInterface> dc){
-      if(dc->label()=="rdpplus-input-tcp-v1"&&!backup_&&dc->ordered()&&dc->reliable())backup_=watch(dc,true);
-      else if(dc->label()=="rdpplus-signal-v1"&&!backup_signal_)backup_signal_=watch(dc,false);
-      else if(dc->label()=="rdpplus-pointer-v1"&&(capabilities_&32)&&!pointer_backup_&&!dc->ordered()&&dc->maxPacketLifeTime()==50){
-        auto events=std::make_unique<ChannelEvents>([this,dc](const webrtc::DataBuffer& b){receive_pointer(dc,b);},[]{});
-        dc->RegisterObserver(events.get());observers_.push_back(std::move(events));pointer_backup_=dc;
-      }
-      else dc->Close();
-    };
-    backup_events_->gathered=[this,answer_to]{if(backup_pc_){std::string s;backup_pc_->local_description()->ToString(&s);reply(answer_to,"control-answer\n"+s);std::cout<<"BACKUP_ANSWER\n";}};
-    backup_events_->connection=[](webrtc::PeerConnectionInterface::PeerConnectionState state){
-      if(state==webrtc::PeerConnectionInterface::PeerConnectionState::kConnected)std::cout<<"BACKUP_CONNECTED\n";
-      else if(state==webrtc::PeerConnectionInterface::PeerConnectionState::kFailed)std::cout<<"BACKUP_FAILED\n";
-    };
-    auto result=factory_->CreatePeerConnectionOrError(config,webrtc::PeerConnectionDependencies(backup_events_.get()));
-    if(!result.ok()){std::cout<<"BACKUP_REJECTED "<<result.error().message()<<'\n';return;}
-    auto pc=backup_pc_=result.MoveValue();
-    auto set=webrtc::make_ref_counted<SetDescription>([pc](bool ok){
-      if(!ok)return;
-      auto create=webrtc::make_ref_counted<CreateDescription>([pc](webrtc::SessionDescriptionInterface* sdp){
-        if(sdp)pc->SetLocalDescription(webrtc::make_ref_counted<SetDescription>([](bool){}).get(),sdp);
-      });pc->CreateAnswer(create.get(),webrtc::PeerConnectionInterface::RTCOfferAnswerOptions());
-    });pc->SetRemoteDescription(set.get(),description.release());
-    std::cout<<"BACKUP_OFFER\n";
-  }
+  uint64_t backlog()const{return open(channel_)?channel_->buffered_amount():0;}
   bool apply_quality(const webrtc::scoped_refptr<webrtc::PeerConnectionInterface>& pc,const webrtc::scoped_refptr<webrtc::RtpSenderInterface>& sender,int startup=0,bool key=false){
     auto params=sender->GetParameters();auto quality=desktop_->quality();
     webrtc::BitrateSettings bitrate;bitrate.start_bitrate_bps=startup?startup:rp::start_bitrate(quality);bitrate.max_bitrate_bps=quality.bitrate;if(rp::min_bitrate_bps>0)bitrate.min_bitrate_bps=std::min(rp::min_bitrate_bps,quality.bitrate);pc->SetBitrate(bitrate);
@@ -880,148 +793,18 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     auto error=sender->SetParameters(params);if(!error.ok())std::cerr<<"Video parameters: "<<error.message()<<'\n';
     return error.ok();
   }
-  // A fresh connection for media, relayed over TCP while UDP is throttled or over the
-  // usual path later. An ICE restart would not do: WebRTC keeps a higher-ranked old
-  // pair that still answers checks, even while it loses most packets.
-  void start_media(webrtc::scoped_refptr<webrtc::DataChannelInterface> answer_to,const std::string& offer,bool tcp){
-    webrtc::SdpParseError parse;auto description=webrtc::CreateSessionDescription(webrtc::SdpType::kOffer,offer,&parse);
-    auto chosen=tcp?ice_.tcp_only():std::optional<IceConfig>(ice_);
-    if(!description||!chosen){reply(answer_to,"media-reject\n");return;}
-    if(pending_){pending_->pc->Close();pending_=nullptr;}
-    auto link=std::make_unique<MediaLink>();link->tcp=tcp;link->request=rp::media_request(offer);
-    auto quality=desktop_->quality();
-    link->startup=rp::media_start_bitrate(quality,stable_start_->load());
-    webrtc::PeerConnectionInterface::RTCConfiguration config;config.sdp_semantics=webrtc::SdpSemantics::kUnifiedPlan;chosen->apply(config);
-    auto* raw=link.get();
-    link->events.label=tcp?"media_tcp":"media_udp";
-    link->events.channel=[](webrtc::scoped_refptr<webrtc::DataChannelInterface> dc){dc->Close();};
-    link->events.gathered=[this,raw,answer_to,request=rp::media_request(offer)]{if(pending_.get()==raw&&!raw->answer_sent){std::string s;raw->pc->local_description()->ToString(&s);if(request)s=rp::media_request_sdp(std::move(s),*request);raw->answer_sent=true;reply(answer_to,"media-answer\n"+s);}};
-    link->events.connection=[raw](webrtc::PeerConnectionInterface::PeerConnectionState state){
-      if(state==webrtc::PeerConnectionInterface::PeerConnectionState::kConnected)raw->connected=true;
-      else if(state==webrtc::PeerConnectionInterface::PeerConnectionState::kFailed)std::cout<<"MEDIA_LINK failed\n";
-    };
-    link->events.add_track=[this,raw](webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver){
-      auto track=receiver?receiver->track():nullptr;
-      if(!track)return;
-      if(track->kind()==webrtc::MediaStreamTrackInterface::kAudioKind){
-        raw->remote_mic=static_cast<webrtc::AudioTrackInterface*>(track.get());
-        if(media_.get()==raw){remote_mic_track_=raw->remote_mic;media_->pc->SetAudioPlayout(true);std::cout<<"REMOTE_MIC attached\n";}
-      }else if(track->kind()==webrtc::MediaStreamTrackInterface::kVideoKind){
-        raw->remote_cam=static_cast<webrtc::VideoTrackInterface*>(track.get());
-        if(media_.get()==raw){
-          if(remote_cam_track_&&virtual_cam_)remote_cam_track_->RemoveSink(virtual_cam_.get());
-          if(!virtual_cam_)virtual_cam_=std::make_unique<rp::host::ObsVirtualCamSink>();
-          remote_cam_track_=raw->remote_cam;
-          remote_cam_track_->AddOrUpdateSink(virtual_cam_.get(),webrtc::VideoSinkWants());
-          std::cout<<"REMOTE_CAM attached\n";
-        }
-      }
-    };
-    link->events.remove_track=[this,raw](webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver){
-      auto track=receiver?receiver->track():nullptr;
-      if(!track)return;
-      if(track.get()==raw->remote_mic.get()){
-        raw->remote_mic=nullptr;
-        if(media_.get()==raw&&track.get()==remote_mic_track_.get()){remote_mic_track_=nullptr;media_->pc->SetAudioPlayout(false);std::cout<<"REMOTE_MIC detached\n";}
-      }else if(track.get()==raw->remote_cam.get()){
-        raw->remote_cam=nullptr;
-        if(media_.get()==raw&&track.get()==remote_cam_track_.get()){
-          if(virtual_cam_){remote_cam_track_->RemoveSink(virtual_cam_.get());virtual_cam_->close();}
-          remote_cam_track_=nullptr;std::cout<<"REMOTE_CAM detached\n";
-        }
-      }
-    };
-    auto result=factory_->CreatePeerConnectionOrError(config,webrtc::PeerConnectionDependencies(&link->events));
-    if(!result.ok()){std::cout<<"MEDIA_LINK rejected "<<result.error().message()<<'\n';reply(answer_to,"media-reject\n");return;}
-    link->pc=result.MoveValue();
-    webrtc::BitrateSettings startup;startup.start_bitrate_bps=link->startup;startup.max_bitrate_bps=quality.bitrate;startup.min_bitrate_bps=std::min(rp::min_bitrate_bps,quality.bitrate);
-    link->pc->SetBitrate(startup);
-    std::cout<<"MEDIA_START "<<(tcp?"tcp":"udp")<<" start_bitrate_bps="<<link->startup<<" stable_reference_bps="<<stable_start_->load()<<" before_sdp=true\n";
-    auto video=link->pc->AddTrack(video_track_,{"desktop"});
-    if(!video.ok()||(audio_track_&&!link->pc->AddTrack(audio_track_,{"desktop"}).ok())){link->pc->Close();reply(answer_to,"media-reject\n");return;}
-    link->video=video.value();
-    link->pc->SetAudioPlayout(false);
-    auto pc=link->pc;pending_=std::move(link);
-    auto rejected=[this,raw,answer_to]{if(pending_.get()==raw){reply(answer_to,"media-reject\n");std::cout<<"MEDIA_LINK sdp_failed\n";}};
-    auto set=webrtc::make_ref_counted<SetDescription>([this,pc,rejected,raw](bool ok){
-      if(!ok){rejected();return;}
-      auto create=webrtc::make_ref_counted<CreateDescription>([this,pc,rejected,raw](webrtc::SessionDescriptionInterface* sdp){
-        if(!sdp){rejected();return;}
-        pc->SetLocalDescription(webrtc::make_ref_counted<SetDescription>([this,rejected,raw](bool done){if(!done)rejected();else if(pending_.get()==raw)raw->parameters_ready=true;}).get(),sdp);
-      });pc->CreateAnswer(create.get(),webrtc::PeerConnectionInterface::RTCOfferAnswerOptions());
-    });pc->SetRemoteDescription(set.get(),description.release());
-    std::cout<<"MEDIA_LINK "<<(tcp?"tcp":"udp")<<'\n';
-  }
-  // Once the new media connection is up, it alone carries video and audio.
-  void activate_media(){
-    if(pending_ && pending_->parameters_ready.exchange(false)) {
-      if(!apply_quality(pending_->pc,pending_->video,pending_->startup))fail("media_start_parameters_failed");
-      // A media connection made later in a strict session starts with its video sender paused (set_video_active runs again at MEDIA_ACTIVE).
-      else if(pause_webrtc_video())set_video_active(pending_->video,false);
-    }
-    if(media_ && media_->key_requested) {
-      media_->key_requested=false;
-      if(!apply_quality(media_->pc,media_->video,media_->startup,true))fail("media_keyframe_failed");
-      else if(pause_webrtc_video())set_video_active(media_->video,false);
-      std::cout<<"MEDIA_IDR_REQUEST receiver request="<<(media_->request?std::to_string(*media_->request):"legacy")<<'\n';
-    }
-    if(!pending_||!pending_->connected)return;
-    if(remote_cam_track_&&virtual_cam_)remote_cam_track_->RemoveSink(virtual_cam_.get());
-    remote_cam_track_=nullptr;remote_mic_track_=nullptr;
-    if(media_)media_->pc->Close();
-    else pc_->SetAudioPlayout(false);
-    media_=std::move(pending_);
-    if(!apply_quality(media_->pc,media_->video,media_->startup,true))fail("media_activation_parameters_failed");
-    media_->key_requested=false;
-    std::cout<<"MEDIA_IDR_REQUEST connected request="<<(media_->request?std::to_string(*media_->request):"legacy")<<'\n';
-    for(auto* sender:{&sender_,&audio_sender_})if(*sender){
-      auto params=(*sender)->GetParameters();for(auto& encoding:params.encodings)encoding.active=false;(*sender)->SetParameters(params);
-    }
-    if(media_->remote_cam){
-      if(!virtual_cam_)virtual_cam_=std::make_unique<rp::host::ObsVirtualCamSink>();
-      remote_cam_track_=media_->remote_cam;
-      remote_cam_track_->AddOrUpdateSink(virtual_cam_.get(),webrtc::VideoSinkWants());
-      std::cout<<"REMOTE_CAM migrated\n";
-    }else if(virtual_cam_)virtual_cam_->close();
-    if(media_->remote_mic){
-      remote_mic_track_=media_->remote_mic;
-      media_->pc->SetAudioPlayout(true);
-      std::cout<<"REMOTE_MIC migrated\n";
-    }
-    std::cout<<"MEDIA_ACTIVE "<<(media_->tcp?"tcp":"udp")<<'\n';
-    // RDPT keeps carrying video across WebRTC path changes; the new link stays paused.
-    if(pause_webrtc_video())set_video_active(media_->video,false);
-  }
   bool set_video_active(const webrtc::scoped_refptr<webrtc::RtpSenderInterface>& s,bool active){
     if(!s)return false;
     auto params=s->GetParameters();for(auto& e:params.encodings){e.active=active;e.request_key_frame=active;}
     auto r=s->SetParameters(params);if(!r.ok())std::cerr<<"Video pause: "<<r.message()<<'\n';return r.ok();
   }
   void rdpt_send(const std::string& text){if(open(rdpt_channel_))rdpt_channel_->Send(webrtc::DataBuffer(text));}
-  bool pause_webrtc_video() const { return (rdpt_strict_||rdpt_video_)&&!fallback_deadline_; }
-  bool set_fallback_video(bool active){
-    bool ok=set_video_active(media_?media_->video:sender_,active);
-    // A pending peer without negotiated encodings will inherit the state in apply_quality.
-    if(pending_&&!pending_->video->GetParameters().encodings.empty())
-      ok=set_video_active(pending_->video,active)&&ok;
-    return ok;
-  }
-  void cancel_fallback(const char* reason){
-    if(!fallback_deadline_)return;
-    fallback_deadline_=0;
-    if(!set_fallback_video(false))fail("fallback_pause_failed");
-    std::cout<<"RDPT_FALLBACK cancelled="<<reason<<'\n';
-  }
+  bool pause_webrtc_video() const { return rdpt_strict_||rdpt_ever_active_; }
   void stop_rdpt(const std::string& reason,bool tell){
     if(!rdpt_)return;
-    // A terminal encoder failure during handover must leave the resumed sender running.
-    if(fallback_deadline_){fallback_deadline_=0;rdpt_strict_=false;}
-    // Strict sessions have no WebRTC video to measure: a rebuilt attempt starts near the last RDPT rate, not at the 3 Mbps floor.
-    if(rdpt_strict_&&rdpt_->streaming())stable_start_->store(int(uint64_t(rdpt_->rate_bps())*4/5));
-    rdpt_->stop();rdpt_.reset();rdpt_start_wanted_=false;
-    desktop_->cap_for_software(0,0,0);
-    // A strict client takes video from RDPT only: WebRTC video stays paused even when RDPT is down.
-    if(rdpt_video_){rdpt_video_=false;if(!rdpt_strict_)set_video_active(media_?media_->video:sender_,true);path_fps=240;path_bps=0;}
+    if(rdpt_->streaming())stable_start_->store(int(uint64_t(rdpt_->rate_bps())*4/5));
+    rdpt_->stop();rdpt_.reset();rdpt_start_wanted_=false;desktop_->set_rdpt_active(false);
+    desktop_->cap_for_software(0,0,0);rdpt_video_=false;path_fps=240;path_bps=0;
     if(tell)rdpt_send("rdpt-stop "+reason);
     std::cout<<"RDPT_STOP reason="<<reason<<'\n';
   }
@@ -1031,73 +814,46 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     for(auto& text:inbox){
       const auto kind=rp::rdpt::control_kind(text);
       if(kind=="rdpt-offer"){
-        cancel_fallback("reoffer");
+        if(rdpt_ever_active_||webrtc_selected_){rdpt_send("rdpt-reject session_locked");continue;}
         stop_rdpt("reoffer",false);
         auto offer=rp::rdpt::decode_offer(text);
         if(!offer||failed){rdpt_send("rdpt-reject invalid_offer");std::cout<<"RDPT_REJECT invalid_offer\n";continue;}
         auto quality=desktop_->quality();
-        std::vector<std::pair<std::string,uint16_t>> stun;
-        for(const auto& url:ice_.urls)if(auto s=rp::rdpt::stun_server_from_url(url);s&&std::find(stun.begin(),stun.end(),*s)==stun.end())stun.push_back(*s);
         const auto max_bps=uint32_t(std::max(1000000,quality.bitrate));
         const auto recovered_start=uint32_t(std::max(0,stable_start_->load()));
         const auto start=rp::rdpt::rdpt_start_rate_bps(max_bps,recovered_start);
-        RdptRelaySetup relay;relay.only=ice_.relay_only;
-        if(offer->relay&&!ice_.username.empty()){
-          // Only relays on this host's own TURN server/port: a client cannot point the host elsewhere.
-          for(const auto& r:offer->relays)for(const auto& s:stun)if(r.port==s.second&&(r.ip.find(':')!=std::string::npos||r.ip==s.first)){relay.relays.push_back(r);break;}
+        RdptRelaySetup relay;
+        if(!ice_.username.empty()){
+            // Only the exact configured server endpoints are allowed. Matching any IPv6
+            // address by port alone would let a client redirect the host's authenticated bind.
+            for(const auto& r:offer->relays)if(ice_.allows_rdpt_relay(r))relay.relays.push_back(r);
           relay.username=ice_.username;relay.password=ice_.password;
         }
-        if(relay.only&&relay.relays.empty()){rdpt_send("rdpt-reject relay_required");std::cout<<"RDPT_REJECT relay_required\n";continue;}
-        rdpt_=std::make_unique<RdptHost>(*offer,desktop_.get(),quality.fps,start,max_bps,stun,relay);
-        if(!rdpt_->open()){rdpt_.reset();rdpt_send("rdpt-reject socket");std::cout<<"RDPT_REJECT socket\n";continue;}
-        std::cout<<"RDPT_OFFER candidates="<<offer->candidates.size()<<" stun_servers="<<stun.size()<<" start_kbps="<<start/1000<<" max_kbps="<<max_bps/1000<<" relays="<<relay.relays.size()<<(relay.only?" relay_only=1":"")<<'\n';
+        if(relay.relays.empty()){rdpt_send("rdpt-reject relay_required");std::cout<<"RDPT_REJECT relay_required\n";continue;}
+        desktop_->set_rdpt_active(true);
+        rdpt_=std::make_unique<RdptHost>(*offer,desktop_.get(),quality.fps,start,max_bps,relay);
+        if(!rdpt_->open()){rdpt_.reset();desktop_->set_rdpt_active(false);rdpt_send("rdpt-reject socket");std::cout<<"RDPT_REJECT socket\n";continue;}
+        std::cout<<"RDPT_OFFER start_kbps="<<start/1000<<" max_kbps="<<max_bps/1000<<" relays="<<relay.relays.size()<<'\n';
       }else if(kind=="rdpt-start"){
         // The client's proof of the path can arrive after this text; wait for it (dead() bounds the wait).
         if(rdpt_)rdpt_start_wanted_=true;else rdpt_send("rdpt-stop no_path");
       }else if(kind=="rdpt-strict"){
-        if(!rdpt_strict_){rdpt_strict_=true;set_video_active(media_?media_->video:sender_,false);if(pending_)set_video_active(pending_->video,false);path_fps=240;path_bps=0;std::cout<<"RDPT_STRICT webrtc_video=paused\n";}
+        if(!webrtc_selected_){rdpt_strict_=true;if(!set_video_active(sender_,false))fail("rdpt_pause_failed");path_fps=240;path_bps=0;}
       }else if(kind=="rdpt-active"){
-        if(rdpt_&&rdpt_->streaming()&&!rdpt_video_){
-          rdpt_video_=true;if(pause_webrtc_video())set_video_active(media_?media_->video:sender_,false);path_fps=240;path_bps=0;
+        if(!webrtc_selected_&&rdpt_&&rdpt_->streaming()){
+          rdpt_video_=true;rdpt_ever_active_=true;rdpt_strict_=true;
+          if(!set_video_active(sender_,false))fail("rdpt_pause_failed");path_fps=240;path_bps=0;
           std::cout<<"RDPT_ACTIVE webrtc_video=paused path="<<rdpt_->peer()<<'\n';
         }
-      }else if(kind=="rdpt-second"){
-        if(auto cands=rp::rdpt::decode_second(text);cands&&rdpt_){rdpt_->second_network(*cands);std::cout<<"RDPT_SECOND candidates="<<cands->size()<<'\n';}
-      }else if(text=="rdpt-fallback prepare"&&rdpt_&&rdpt_->streaming()){
-        // Only an upgraded viewer sends prepare. Keep RDPT alive until its WebRTC
-        // decoder confirms a frame. A lost commit cannot leave two encoders running.
-        if(!fallback_deadline_)fallback_deadline_=now_ms()+12000;
-        if(set_fallback_video(true)){
-          rdpt_send("rdpt-fallback-ready staged");
-          std::cout<<"RDPT_FALLBACK prepared\n";
-        }else{
-          cancel_fallback("sender");
-          rdpt_send("rdpt-fallback-rejected");
-        }
-      }else if(text=="rdpt-fallback cancel"){
-        cancel_fallback("recovered");
-      }else if(text=="rdpt-fallback commit"){
-        if(fallback_deadline_){
-          fallback_deadline_=0;
-          // Do not request a second key frame after the first decoded frame.
-          stop_rdpt("fallback_confirmed",false);
-          rdpt_strict_=false;
-          std::cout<<"RDPT_FALLBACK committed\n";
-        }
-      }else if(text=="rdpt-fallback"||text=="rdpt-fallback prepare"){
-        rdpt_strict_=false;
-        if(rdpt_)stop_rdpt("client_fallback",false);
-        const auto active=set_fallback_video(true);
-        path_fps=240;path_bps=0;
+      }else if(text=="rdpt-fallback"){
+        if(rdpt_ever_active_){rdpt_send("rdpt-fallback-rejected");continue;}
+        stop_rdpt("startup_compatibility",false);rdpt_strict_=false;
+        const auto active=set_video_active(sender_,true);webrtc_selected_=active;path_fps=240;path_bps=0;
         rdpt_send(active?"rdpt-fallback-ready":"rdpt-fallback-rejected");
-        std::cout<<"RDPT_FALLBACK video="<<(active?"ready":"unavailable")<<'\n';
+        std::cout<<"RDPT_STARTUP_COMPATIBILITY video="<<(active?"ready":"unavailable")<<'\n';
       }else if(kind=="rdpt-stop"){
         stop_rdpt("client_"+rdpt_reason(text.size()>10?text.substr(10):""),false);
       }
-    }
-    if(fallback_deadline_&&now_ms()>=fallback_deadline_){
-      cancel_fallback("timeout");
-      rdpt_send("rdpt-fallback-rejected");
     }
     if(!rdpt_)return;
     if(auto answer=rdpt_->take_answer())rdpt_send(*answer);
@@ -1113,38 +869,31 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   webrtc::scoped_refptr<webrtc::VideoTrackInterface> video_track_,remote_cam_track_;
   webrtc::scoped_refptr<webrtc::AudioTrackInterface> audio_track_,remote_mic_track_;
   std::unique_ptr<rp::host::ObsVirtualCamSink> virtual_cam_;
-  struct MediaLink{webrtc::scoped_refptr<webrtc::PeerConnectionInterface> pc;BackupEvents events;webrtc::scoped_refptr<webrtc::RtpSenderInterface> video;webrtc::scoped_refptr<webrtc::VideoTrackInterface> remote_cam;webrtc::scoped_refptr<webrtc::AudioTrackInterface> remote_mic;std::atomic<bool> connected{false},parameters_ready{false};bool tcp=false,answer_sent=false,key_requested=false;int startup=0;std::optional<uint64_t> request;};
   std::shared_ptr<std::atomic<int>> stable_start_=std::make_shared<std::atomic<int>>(0);
-  std::unique_ptr<MediaLink> media_,pending_;
   std::atomic<bool> parameters_ready_{false};
   webrtc::scoped_refptr<webrtc::DataChannelInterface> channel_;
   webrtc::scoped_refptr<DesktopSource> desktop_;
   webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> factory_;
   IceConfig ice_;
-  webrtc::scoped_refptr<webrtc::PeerConnectionInterface> backup_pc_;
-  std::unique_ptr<BackupEvents> backup_events_;
-  webrtc::scoped_refptr<webrtc::DataChannelInterface> signal_,backup_,backup_signal_;
   std::vector<std::unique_ptr<ChannelEvents>> observers_;
   webrtc::scoped_refptr<webrtc::DataChannelInterface> rdpt_channel_;
   std::vector<std::string> rdpt_inbox_;
   std::unique_ptr<RdptHost> rdpt_;
-  bool require_rdpt_=false,rdpt_video_=false,rdpt_start_wanted_=false,rdpt_strict_=false;
-  int64_t fallback_deadline_=0;
-  std::mutex signal_mutex_;std::vector<std::pair<webrtc::scoped_refptr<webrtc::DataChannelInterface>,std::string>> signals_,replies_;
-  int64_t media_lost_at_=0,rate_logged_=0,welcomed_at_=0;
+  bool require_rdpt_=false,rdpt_video_=false,rdpt_start_wanted_=false,rdpt_strict_=false,rdpt_ever_active_=false,webrtc_selected_=false;
+  std::mutex signal_mutex_;
+  int64_t rate_logged_=0,welcomed_at_=0;
   std::mutex input_mutex_,answer_mutex_;std::string answer_;
   uint64_t epoch_=0,out_sequence_=0;rp::InputSequence input_sequence_;
   int test_x_=320,test_y_=180;
   // Capabilities: 1 text, 2 clipboard, 4 cursor images.
-  // 8: a TCP-relayed backup connection may be added (public mode only).
 #ifdef RDPPLUS_TEST_LEGACY_HOST
   uint16_t capabilities_=7;
 #else
-  uint16_t capabilities_=7|16|32|128;
+  uint16_t capabilities_=7|16|128;
 #endif
   TouchInjector touch_injector_;
   rp::PointerSequence pointer_sequence_;
-  webrtc::scoped_refptr<webrtc::DataChannelInterface> pointer_,pointer_backup_;
+  webrtc::scoped_refptr<webrtc::DataChannelInterface> pointer_;
   std::vector<uint8_t> cursor_sent_;int64_t cursor_sent_at_=0;
   bool cursor_subscribed_=false;HCURSOR cursor_handle_=nullptr;uint32_t cursor_selected_=0;rp::CursorCacheMirror cursor_cache_;
   bool welcomed_=false,silence_released_=false,buttons_[5]={};rp::DisplayGeometry geometry_;std::set<uint16_t> keys_;int64_t last_received_=0;
@@ -1219,9 +968,8 @@ int main(int argc,char** argv){
     network->Start();worker->Start();signal->Start();
     auto audio=webrtc::make_ref_counted<LoopbackAudio>(media_test_host||std::string(argv[1]).find("self-test")!=std::string::npos);
     // FlexFEC repairs scattered loss without waiting a round trip for retransmission.
-    // LossBasedBweV2 and recovery probes were selected on one unchanged UDP
-    // connection. Ordinary NACK/FEC remain enabled; encoder protection overhead
-    // is capped at 25%. The client switches paths after 20% loss for 5 seconds.
+    // LossBasedBweV2 and recovery probes operate on the configured TURN relay.
+    // Ordinary NACK/FEC remain enabled; encoder protection overhead is capped at 25%.
     // The packaged library only exports the process-wide setter; the string must outlive the factory.
     webrtc::DeprecatedGlobalFieldTrials::Set(rp::congestion_trials);
     // Same dependencies as CreatePeerConnectionFactory, plus the host FEC controller (fec_controller.hpp).
@@ -1242,13 +990,13 @@ int main(int argc,char** argv){
     if(!factory)throw std::runtime_error("WebRTC factory failed");
     if(relayTest||std::string(argv[1])=="--self-test"||std::string(argv[1])=="--desktop-self-test"){
       IceConfig ice;
-      if(relayTest){std::ifstream in(argv[2]);std::string contents((std::istreambuf_iterator<char>(in)),{});ice=IceConfig::parse(contents);ice.relay_only=true;}
+      if(relayTest){std::ifstream in(argv[2]);std::string contents((std::istreambuf_iterator<char>(in)),{});ice=IceConfig::parse(contents);}
       bool ok=run_self_test(factory,signal.get(),!media_test_host&&std::string(argv[1])=="--desktop-self-test",ice);factory=nullptr;
       signal->Stop();worker->Stop();network->Stop();webrtc::CleanupSSL();return ok?0:1;
     }
     Http http(argv[1]);
     controller.status("waiting");
-    std::cout<<"RDPPlus LAN host: waiting for a paired client. Ctrl+C stops control.\n";
+    std::cout<<"VeloDesk relay host: waiting for a paired client. Ctrl+C stops control.\n";
     std::cout<<"Media path: DesktopCapturer + I420 conversion; NVENC H264 when available, software codec fallback.\n";
     if(media_test_host)std::cout<<"TEST FIXTURE: synthetic 640x360 video, keyboard/mouse injection disabled.\n";
     int poll_error_code=0;int64_t poll_error_logged=0;
@@ -1269,7 +1017,7 @@ int main(int argc,char** argv){
         auto quality=rp::quality_from_offer(pending.substr(split+1));
         clamp_quality_for_mf(quality);
         // Long high-rate UDP flows invite carrier throttling; desktop content rarely needs more.
-        if(http.is_public())quality.bitrate=std::min(quality.bitrate,12000000);
+        quality.bitrate=std::min(quality.bitrate,12000000);
         auto desktop=webrtc::make_ref_counted<DesktopSource>(media_test_host,quality);desktop->start();
         std::cout<<"CLIENT kind="<<quality.client<<'\n';
         std::cout<<"Video target "<<quality.width<<"x"<<quality.height<<" "<<quality.fps<<" fps, "<<quality.bitrate<<" bps"<<(quality.cellular?", cellular client":"")<<"\n";
@@ -1305,8 +1053,8 @@ int main(int argc,char** argv){
                 }
               }else if(next_code!=204){std::cerr<<"TAKEOVER_POLL status="<<next_code<<'\n';}
             }
-            // Relay credentials last three hours; later path changes need current ones.
-            if(http.is_public()&&!fresh.valid()&&now_ms()-ice_at>20*60*1000){ice_at=now_ms();fresh=std::async(std::launch::async,[conf=std::string(argv[1])]{return Http(conf).ice();});}
+            // Renew relay credentials for authenticated allocations in later sessions.
+            if(!fresh.valid()&&now_ms()-ice_at>20*60*1000){ice_at=now_ms();fresh=std::async(std::launch::async,[conf=std::string(argv[1])]{return Http(conf).ice();});}
             if(fresh.valid()&&fresh.wait_for(0s)==std::future_status::ready){
               try{auto ice=fresh.get();signal->BlockingCall([&]{session->update_ice(ice);});}catch(const std::exception&){std::cout<<"ICE_REFRESH failed\n";}
             }

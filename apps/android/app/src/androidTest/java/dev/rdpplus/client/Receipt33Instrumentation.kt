@@ -17,7 +17,7 @@ import kotlin.math.abs
 
 /**
  * #33 acceptance: fullscreen geometry screenshots plus a 60-second simulated
- * session proving that status/network/path changes never open an overlay.
+ * session proving that passive network status changes never open an overlay.
  */
 class Receipt33Instrumentation : Instrumentation() {
     private lateinit var options: Bundle
@@ -107,12 +107,10 @@ class Receipt33Instrumentation : Instrumentation() {
             val reconnect=field(ui,"reconnectIndicator") as View
             check(statusCard.visibility==View.GONE){"Status auto-opened on connect"}
             check(reconnect.visibility==View.GONE){"Reconnect pill visible while healthy"}
-            // 600 x 100 ms = 60 s of passive session events: quality swings and path switching.
+            // 600 x 100 ms = 60 s of passive session events with varying quality on one relay.
             for(i in 0..599) {
                 val rtt=if(i%3==0)35 else if(i%3==1)140 else 260
-                val path=if(i%120<60)"udp" else "tcp"
-                ui.updateMetrics("RTT $rtt ms · ${40+i%40} FPS · 最近 5 s：— · $path")
-                if(i%120==0)ui.message(if(path=="udp")"已切回 UDP 线路" else "已切换到 TCP 线路")
+                ui.updateMetrics("RTT $rtt ms · ${40+i%40} FPS · 最近 5 s：— · 经服务器中转")
                 ui.hint(if(i%50==0)"网络波动，正在等待恢复…" else "已连接")
                 if(i%20==0)check(statusCard.visibility==View.GONE){"Status auto-opened during 60 s simulation at $i"}
                 if(i%20==0)check(reconnect.visibility==View.GONE){"Reconnect pill appeared while healthy at $i"}

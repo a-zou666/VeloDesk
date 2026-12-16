@@ -18,9 +18,8 @@ function deviceIcon() {
   svg.setAttribute("viewBox","0 0 24 24");svg.setAttribute("aria-hidden","true");path.setAttribute("d","M3 4h18v13H3ZM8 21h8M12 17v4");svg.append(path);box.append(svg);return box;
 }
 function explainSharingLogin() {
-  modal("开启远程协助",[node("p","跨网络共享需要登录账号；同一 Wi-Fi 下可勾选“仅局域网”，无需登录。"),
-    button("登录",()=>{$("dialog").close();$("account").click();},"primary"),
-    button("改用局域网",()=>{$("dialog").close();$("lan").checked=true;$("share").click();})],null);
+  modal("开启远程协助",[node("p","共享电脑需要登录账号。"),
+    button("登录",()=>{$("dialog").close();$("account").click();},"primary")],null);
 }
 let windowChecked=false;
 function updateSharingExperience(previousCode) {
@@ -84,7 +83,7 @@ window.addEventListener("DOMContentLoaded",()=>{
   $("adminHelp").onclick=()=>modal("管理员窗口",[node("p","开启后可操作以管理员身份运行的应用。Windows 会在这台电脑弹出确认，需要本机用户同意；请只向信任的人共享。")],null);
   $("rotateCode").onclick=attempt(async()=>{
     if(!confirm("换一个验证码会停止当前共享连接，并重新开启远程协助。继续？"))return;
-    const lan=$("lan").checked,admin=$("adminControl").checked;
-    await api("stop");await api("share",{lan,admin});await refresh();$("codeUpdated").hidden=false;
+    const admin=$("adminControl").checked;
+    await api("stop");await api("share",{admin});await refresh();$("codeUpdated").hidden=false;
   });
 });

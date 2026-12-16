@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -8,6 +9,20 @@ import (
 	"testing"
 	"time"
 )
+
+func TestSharingRequiresAccountForLegacyLANRequest(t *testing.T) {
+	d := &desktopBridge{profilePath: filepath.Join(t.TempDir(), "profile")}
+	var request desktopRequest
+	if err := json.Unmarshal([]byte(`{"action":"share","lan":true}`), &request); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.action(request); err == nil || err.Error() != "请先登录账号" {
+		t.Fatalf("legacy LAN request bypassed account requirement: %v", err)
+	}
+	if d.signal != nil || d.host != nil || d.sessionDir != "" {
+		t.Fatal("unauthenticated sharing started a session")
+	}
+}
 
 func TestTrayWindowLifetime(t *testing.T) {
 	dir := t.TempDir()

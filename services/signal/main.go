@@ -12,18 +12,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/pem"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"math/big"
-	"net"
 	"net/http"
-	"net/url"
-	"os"
-	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 )
@@ -155,16 +149,6 @@ func certificateFor(lifetime time.Duration) (tls.Certificate, string, error) {
 	pin := sha256.Sum256(der)
 	return cert, hex.EncodeToString(pin[:]), err
 }
-func localIPs() []string {
-	out := []string{}
-	addrs, _ := net.InterfaceAddrs()
-	for _, a := range addrs {
-		if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && !n.IP.IsLoopback() {
-			out = append(out, n.IP.String())
-		}
-	}
-	return out
-}
 func (b *broker) hostHandler(hostToken string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !authorized(r, hostToken) {
@@ -181,7 +165,6 @@ var version = "dev"
 
 func main() {
 	watchSignalParent()
-	port := flag.Int("port", 8443, "LAN HTTPS port")
 	out := flag.String("session-dir", "session", "Private ephemeral session output directory")
 	publicFile := flag.String("public-config", "", "Public server or Windows enrollment configuration")
 	servePublic := flag.Bool("serve-public", false, "Run the public signaling and TURN server")
@@ -227,46 +210,5 @@ func main() {
 		log.Fatal(runPublicAgent(*publicFile, *out, *profile))
 		return
 	}
-	cert, pin, err := certificate()
-	if err != nil {
-		log.Fatal(err)
-	}
-	pairToken, hostToken := secret(), secret()
-	shared := &broker{token: pairToken}
-	// The loopback endpoint authenticates a different host-only capability.
-	hostHandler := shared.hostHandler(hostToken)
-	local, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		log.Fatal(err)
-	}
-	remote, err := net.Listen("tcp4", fmt.Sprintf(":%d", *port))
-	if err != nil {
-		log.Fatal(err)
-	}
-	if err = os.MkdirAll(*out, 0700); err != nil {
-		log.Fatal(err)
-	}
-	hostConfig := "http://" + local.Addr().String() + "\n" + hostToken + "\n"
-	if err = os.WriteFile(filepath.Join(*out, "host.conf"), []byte(hostConfig), 0600); err != nil {
-		log.Fatal(err)
-	}
-	uris := []string{}
-	for _, ip := range localIPs() {
-		q := url.Values{"host": {ip}, "port": {fmt.Sprint(*port)}, "pin": {pin}, "key": {pairToken}}
-		uris = append(uris, "rdpplus://pair?"+q.Encode())
-	}
-	if err = os.WriteFile(filepath.Join(*out, "pairing.txt"), []byte(strings.Join(uris, "\n")), 0600); err != nil {
-		log.Fatal(err)
-	}
-	fmt.Println("RDPPlus: pairing links saved in", filepath.Join(*out, "pairing.txt"))
-	fmt.Println("Share a link only with the device you want to control this desktop. Links expire on restart.")
-	serve := func(h http.Handler) *http.Server {
-		return &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192}
-	}
-	go func() {
-		if err := serve(hostHandler).Serve(local); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatal(err)
-		}
-	}()
-	log.Fatal(serve(shared.handler(false)).Serve(tls.NewListener(remote, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})))
+	log.Fatal("桌面共享需要通过 --public-config 配置服务器中继，旧的局域网直连模式已移除")
 }

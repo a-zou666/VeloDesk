@@ -48,17 +48,19 @@ struct Frame {
 };
 
 // RDPT receiver. Rebuilds frames from any k shards per block and hands them out strictly in
-// order. A frame that cannot be completed within 250 ms of its first shard (or that never shows
-// up while later ones do) is given up; FEEDBACK then asks for Reference Frame Invalidation
-// relative to the last delivered frame (falling back to IDR if no reference is available).
-// FEEDBACK every 10 ms carries loss counts and per-block NACKs.
+// order. A frame that cannot be completed within its assembly deadline is given up. Completed
+// frames that have accumulated excessive queueing delay are discarded instead of being queued
+// for stale display, and FEEDBACK asks for reference recovery. FEEDBACK every 10 ms carries loss
+// counts and per-block NACKs.
 class Receiver {
  public:
   static constexpr int64_t give_up_us = 250000;
   static constexpr int64_t rfi_timeout_us = 500000;
+  static constexpr uint16_t stale_queue_ms = 180;
   explicit Receiver(uint32_t session, bool rfi_enabled = false) : session_(session), rfi_enabled_(rfi_enabled) {}
   void set_rfi_enabled(bool enabled) { rfi_enabled_ = enabled; }
   void set_rtt_ms(double rtt_ms) { if (rtt_ms > 0) rtt_ms_ = rtt_ms; }
+  void set_queue_delay_ms(uint16_t queue_ms) { queue_delay_ms_ = queue_ms; }
   void require_key() { need_key_ = true; need_recovery_ = false; recovery_requested_at_ = 0; }
 
   std::vector<Frame> on_packet(int64_t now_us, const uint8_t* p, size_t n, bool count_loss = true) {
@@ -126,6 +128,7 @@ class Receiver {
   bool recovery_needed() const { return need_recovery_; }
   uint64_t recovered_shards() const { return recovered_; }
   uint64_t dropped_frames() const { return dropped_; }
+  uint16_t queue_delay_ms() const { return queue_delay_ms_; }
 
  private:
   struct Block {
@@ -165,6 +168,11 @@ class Receiver {
   bool is_useless(const Pending& pf) const {
     return (need_key_ && !pf.key) || (need_recovery_ && !pf.key && !pf.recovery);
   }
+  bool is_stale(const Pending& pf) const {
+    // Keep startup capable of displaying its first complete key frame. There is no prior image
+    // to preserve and its first shards may be spread over several pacing intervals.
+    return delivered_any_ && pf.done && queue_delay_ms_ > stale_queue_ms;
+  }
   void drop(uint32_t id) { frames_.erase(id); next_ = id + 1; }
   int64_t effective_give_up_us() const {
     if (rfi_enabled_ && delivered_any_) return std::clamp<int64_t>(int64_t(rtt_ms_ * 1800.0), 80000, 180000);
@@ -189,7 +197,8 @@ class Receiver {
       // Normal delta frames still wait for their references or the normal recovery deadline.
       if (it == frames_.end() || !it->second.done || is_useless(it->second)) {
         auto usable = std::find_if(frames_.upper_bound(next_), frames_.end(), [&](const auto& entry) {
-          return entry.second.done && (entry.second.key || (need_recovery_ && entry.second.recovery));
+          return entry.second.done && !is_stale(entry.second) &&
+                 (entry.second.key || (need_recovery_ && entry.second.recovery));
         });
         if (usable != frames_.end()) {
           dropped_ += usable->first - next_;
@@ -202,6 +211,12 @@ class Receiver {
         auto& pf = it->second;
         if (is_useless(pf)) { ++dropped_; drop(next_); continue; }
         if (pf.done) {
+          if (is_stale(pf)) {
+            request_repair(now_us);
+            ++dropped_;
+            drop(next_);
+            continue;
+          }
           if (pf.key || pf.recovery) {
             need_key_ = false;
             need_recovery_ = false;
@@ -234,6 +249,7 @@ class Receiver {
   int64_t recovery_requested_at_ = 0;
   std::map<uint32_t, Pending> frames_;
   LossWindow loss_;
+  uint16_t queue_delay_ms_ = 0;
   uint64_t recovered_ = 0, dropped_ = 0;
 };
 }  // namespace rdpplus::rdpt

@@ -34,28 +34,12 @@ open class Receipt30Instrumentation : Instrumentation() {
             val xField=MainActivity::class.java.getDeclaredField("x").apply{isAccessible=true}
             val yField=MainActivity::class.java.getDeclaredField("y").apply{isAccessible=true}
             fun send(type:Int,payload:ByteArray)=sendMethod.invoke(a,type,payload) as Boolean
-            var moves=0;var keys=0;var nextKey=5000L;var scrollDone=false;var watchConfigured=false;var warmupConfigured=false;var switchForced=false
+            var moves=0;var keys=0;var nextKey=5000L;var scrollDone=false
             while(SystemClock.elapsedRealtime()-start < seconds*1000) {
                 main {
                     val epoch=field(a,"epoch") as Long
                     val session=field(a,"session") as RemoteSession?
                     if(epoch!=0L && session!=null) {
-                        if(args.getString("switch_at")!=null && !switchForced && SystemClock.elapsedRealtime()-start>=args.getString("switch_at")!!.toLong()*1000) {
-                            RemoteSession::class.java.getDeclaredMethod("switchMedia",String::class.java,String::class.java,Boolean::class.javaPrimitiveType)
-                                .apply {isAccessible=true}.invoke(session,"tcp","receipt31_controlled_switch",false)
-                            switchForced=true
-                        }
-                        if(!warmupConfigured){
-                            RemoteSession::class.java.getDeclaredField("bufferWatch").apply{isAccessible=true}.set(session,BufferWatch(Double.POSITIVE_INFINITY,1000))
-                            RemoteSession::class.java.getDeclaredField("videoStallWatch").apply{isAccessible=true}.set(session,VideoStallWatch(Long.MAX_VALUE))
-                            warmupConfigured=true
-                        }
-                        if(!watchConfigured && SystemClock.elapsedRealtime()-start>=15000){
-                            val limit=args.getString("threshold")!!.toDouble()
-                            RemoteSession::class.java.getDeclaredField("bufferWatch").apply{isAccessible=true}.set(session,BufferWatch(limit,if(limit==250.0)500 else 1000))
-                            RemoteSession::class.java.getDeclaredField("videoStallWatch").apply{isAccessible=true}.set(session,VideoStallWatch().also {it.frame(SystemClock.elapsedRealtime())})
-                            watchConfigured=true
-                        }
                         xField.setFloat(a,(320+moves%300).toFloat());yField.setFloat(a,180f);moveMethod.invoke(a)
                         moves++
                         val elapsed=SystemClock.elapsedRealtime()-start
@@ -74,7 +58,7 @@ open class Receipt30Instrumentation : Instrumentation() {
             check((field(a,"epoch") as Long)!=0L){"Session ended before fixture deadline"}
             check(moves>100);check(scroll.contains("wheel_sends=")&&!Regex("wheel_sends=0(?: |$)").containsMatchIn(scroll.substringAfterLast("SCROLL ")))
             check(wheelsBeforeLift.get()>=2){"Scheduled smooth remainder did not send before pointer lift"}
-            out.writeText("quality=saver emulator_software_decode=true receiver_warmup_ms=15000 moves=$moves key_pairs=$keys wheels_before_lift=${wheelsBeforeLift.get()}\n${diagnostics.snapshot()}\n$scroll\nPASS\n")
+            out.writeText("quality=saver emulator_software_decode=true fixed_relay=true moves=$moves key_pairs=$keys wheels_before_lift=${wheelsBeforeLift.get()}\n${diagnostics.snapshot()}\n$scroll\nPASS\n")
             finish(0,Bundle().apply { putString("stream","PASS receipt-30 moves=$moves key_pairs=$keys\n") })
         } catch(e:Throwable) {
             out.writeText("FAIL ${e.stackTraceToString()}\n${app?.let{(field(it,"connectionDiagnostics") as? ConnectionDiagnostics)?.snapshot()}}")

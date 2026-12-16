@@ -13,10 +13,6 @@ class LatencyMetricsTest {
         assertNull(LatencyMetrics.averageMs(now,now,"seconds","samples"))
         assertNull(LatencyMetrics.averageMs(mapOf("seconds" to Double.NaN,"samples" to 300),now,"seconds","samples"))
     }
-    @Test fun derivesStunWithoutAnotherServerOrLeakingCredentials() {
-        assertEquals(listOf("stun:192.0.2.1:3478","stun:[2001:db8::1]:3478"),IceServers.stunUrls(listOf("turn:192.0.2.1:3478?transport=udp","turn:192.0.2.1:3478?transport=tcp","turn:[2001:db8::1]:3478?transport=udp","turn:192.0.2.1:3478","turn:user@host:3478","turns:example.test:5349")))
-        assertEquals(listOf("turn:192.0.2.1:3478?transport=tcp"),IceServers.tcpUrls(listOf("turn:192.0.2.1:3478?transport=udp","turn:192.0.2.1:3478?transport=tcp","stun:192.0.2.1:3478?transport=tcp")))
-    }
     @Test fun frameIntervalJitterIsIntervalStandardDeviation() {
         val before=mapOf("totalInterFrameDelay" to 1.0,"totalSquaredInterFrameDelay" to 0.01,"framesDecoded" to 100)
         // Four intervals of 5 ms and 15 ms alternate: mean 10 ms, deviation 5 ms.

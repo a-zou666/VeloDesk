@@ -1,81 +1,80 @@
-#include <cstdlib>
-#include <iostream>
 #include "rdpplus/rdpt/udp_link.hpp"
+#include <cstdio>
+#include <cstdlib>
+using namespace rdpplus::rdpt;
+#define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "Failed %s:%d: %s\n", __FILE__, __LINE__, #expr); std::exit(1); } } while (0)
+#include "rdpt_test_relay.hpp"
 
-using rdpplus::rdpt::path_change_is_mature;
-using rdpplus::rdpt::ipv6_direct_allowed;
-using rdpplus::rdpt::relay_path_is_verified;
-using rdpplus::rdpt::remote_candidate_allowed;
-using rdpplus::rdpt::relay_reply_matches_active;
-using rdpplus::rdpt::media_ingress_allowed;
-using rdpplus::rdpt::to_sockaddr;
-
-namespace {
-void check(bool ok, const char* message) {
-  if (!ok) { std::cerr << message; std::exit(1); }
-}
+template<class Predicate> bool wait_for(int ms, Predicate predicate) {
+  const auto until = link_now_us() + int64_t(ms) * 1000;
+  while (link_now_us() < until) {
+    if (predicate()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return predicate();
 }
 
 int main() {
-  constexpr int64_t path_switch_us = 300'000;
-  constexpr int64_t failover_us = 1'500'000;
-
-  check(path_change_is_mature(false, false, 100, 0, failover_us),
-        "initial candidate selection was delayed");
-  check(path_change_is_mature(true, true, 100, 100, failover_us),
-        "packets from the selected peer were incorrectly gated");
-  check(!path_change_is_mature(true, false, 200'000, 100, path_switch_us),
-        "a short quiet spell allowed an alternate candidate to replace a live route");
-  check(path_change_is_mature(true, false, 300'100, 100, path_switch_us),
-        "a quiet direct route could not migrate to a replacement address");
-  check(!path_change_is_mature(true, false, 1'000'000, 100, failover_us),
-        "a relay displaced a direct route before direct failure was established");
-  check(path_change_is_mature(true, false, 1'500'100, 100, failover_us),
-        "a verified relay could not replace a failed direct route");
-  check(!relay_path_is_verified(false, true, 200'000, 100'000, 750'000),
-        "an unbound relay was treated as a proven media path");
-  check(!relay_path_is_verified(true, false, 200'000, 100'000, 750'000),
-        "a relay without its peer binding was treated as a proven media path");
-  check(relay_path_is_verified(true, true, 200'000, 100'000, 750'000),
-        "a fresh authenticated relay round trip was rejected");
-  check(!relay_path_is_verified(true, true, 850'001, 100'000, 750'000),
-        "a stale relay round trip was accepted as proof");
-  check(relay_reply_matches_active(false, false),
-        "the first valid relay reply could not select the active relay");
-  check(relay_reply_matches_active(true, true),
-        "the active relay reply was rejected");
-  check(!relay_reply_matches_active(true, false),
-        "a standby relay reply could overwrite active relay readiness");
-  check(!media_ingress_allowed(false, false, true),
-        "a relay probe could lock a peer before the direct preference window started");
-  check(!media_ingress_allowed(false, false, false),
-        "direct ingress was accepted before the remote candidate plan was published");
-  check(!media_ingress_allowed(true, false, false),
-        "unsolicited direct ingress was accepted in relay-only mode");
-  check(media_ingress_allowed(true, true, false),
-        "direct ingress was rejected when direct candidates were published");
-  check(media_ingress_allowed(true, false, true),
-        "relay ingress was rejected in relay-only mode");
-
-  const auto public_v4 = to_sockaddr({"203.0.113.8", 4000});
-  const auto lan_v4 = to_sockaddr({"192.168.1.8", 4000});
-  const auto public_v6 = to_sockaddr({"2001:db8::8", 4000});
-  check(public_v4 && remote_candidate_allowed(*public_v4, false),
-        "public IPv4 direct candidate was discarded when relay was available");
-  check(lan_v4 && remote_candidate_allowed(*lan_v4, false),
-        "LAN IPv4 direct candidate was discarded when relay was available");
-  check(public_v6 && !remote_candidate_allowed(*public_v6, false),
-        "IPv6 was enabled while IPv6 direct transport was disabled");
-  check(public_v6 && remote_candidate_allowed(*public_v6, true),
-        "explicit IPv6 direct mode discarded IPv6 candidate");
-  check(!ipv6_direct_allowed(false, true, true),
-        "IPv6 direct candidate was allowed despite IPv4 being available and policy being disabled");
-  check(ipv6_direct_allowed(true, true, true),
-        "explicit IPv6 direct policy was ignored");
-  check(ipv6_direct_allowed(false, false, false),
-        "IPv6-only peer without a relay lost its fallback candidate");
-  check(!ipv6_direct_allowed(false, false, true),
-        "IPv6 direct candidate was allowed when only a relay was configured");
-
-  std::cout << "RDPT path stability checks passed" << std::endl;
+  std::array<uint8_t, 32> key{}; RelayToken token{}; token[0] = 13;
+  {
+    TestRelay relay("pw");
+    UdpLink bad(key, to_host, to_client);
+    CHECK(bad.open([](const uint8_t*, size_t) {}));
+    CHECK(bad.set_relay({{"127.0.0.1", relay.port()}}, token, relay_client, "u", "wrong"));
+    CHECK(wait_for(1000, [&] { return bad.relay_refused() != 0; }));
+    CHECK(bad.relay_refused() == 1 && !bad.locked());
+  }
+  {
+    TestRelay relay("pw");
+    UdpLink single(key, to_host, to_client);
+    std::atomic<int> received{0};
+    CHECK(single.open([&](const uint8_t*, size_t) { ++received; }));
+    CHECK(single.set_relay({{"127.0.0.1", relay.port()}}, token, relay_client, "u", "pw"));
+    CHECK(wait_for(1000, [&] { return single.relay_bound(); }));
+    CHECK(!single.locked() && !single.relay_peer_bound());
+    Aead aead(key);
+    auto ping = encode_ping(Type::pong, 0, 1, uint32_t(link_now_us()));
+    CHECK(relay.inject(relay_client, aead.seal(to_client, 100, ping.data(), ping.size())));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(!single.locked() && received == 0);
+    CHECK(!single.send_now(ping));
+  }
+  {
+    TestRelay primary("pw"), alternate("pw");
+    alternate.set_forwarding(false);
+    std::atomic<int> received{0};
+    UdpLink host(key, to_client, to_host), client(key, to_host, to_client);
+    CHECK(host.open([](const uint8_t*, size_t) {}));
+    CHECK(client.open([&](const uint8_t*, size_t) { ++received; }));
+    const std::vector<Candidate> relays = {{"127.0.0.1", primary.port()}, {"127.0.0.1", alternate.port()}};
+    CHECK(host.set_relay(relays, token, relay_host, "u", "pw"));
+    CHECK(client.set_relay(relays, token, relay_client, "u", "pw"));
+    CHECK(wait_for(2000, [&] { return host.locked() && client.locked(); }));
+    CHECK(host.relayed() && client.relayed());
+    CHECK(host.peer()->port == primary.port() && client.peer()->port == primary.port());
+    CHECK(host.last_relay_verified_us() > 0 && client.last_relay_verified_us() > 0);
+    CHECK(!host.set_relay({{"127.0.0.1", alternate.port()}}, token, relay_host, "u", "pw"));
+    Feedback fb; fb.session = 13;
+    CHECK(host.send_now(encode_feedback(fb)));
+    CHECK(wait_for(500, [&] { return received > 0; }));
+    primary.set_forwarding(false); alternate.set_forwarding(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto before = received.load();
+    Aead aead(key);
+    for (uint64_t i = 10000; i < 10010; ++i) {
+      auto pong = encode_ping(Type::pong, 0, 2, uint32_t(link_now_us()));
+      CHECK(alternate.inject(relay_client, aead.seal(to_client, i, pong.data(), pong.size())));
+      auto media = encode_feedback(fb);
+      CHECK(alternate.inject(relay_client, aead.seal(to_client, i + 10, media.data(), media.size())));
+      host.send_now(media);
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    CHECK(received == before);
+    CHECK(host.peer()->port == primary.port() && client.peer()->port == primary.port());
+    CHECK(alternate.forwarded() == 0);
+    primary.set_forwarding(true);
+    CHECK(host.send_now(encode_feedback(fb)));
+    CHECK(wait_for(1500, [&] { return received > before; }));
+  }
+  std::puts("RDPT fixed relay checks passed");
 }

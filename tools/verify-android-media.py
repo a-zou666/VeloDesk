@@ -24,7 +24,6 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser()
     parser.add_argument("--serial", default="emulator-5580")
-    parser.add_argument("--relay-only", action="store_true")
     parser.add_argument("--release", action="store_true")
     args = parser.parse_args()
     if not args.serial.startswith("emulator-"):
@@ -45,7 +44,6 @@ def main():
     security = "$ErrorActionPreference='Stop';$s=New-Object System.Security.AccessControl.DirectorySecurity;$s.SetAccessRuleProtection($true,$false);$s.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.WindowsIdentity]::GetCurrent().User,'FullControl','ContainerInherit,ObjectInherit','None','Allow'));Set-Acl -LiteralPath '" + quoted + "' -AclObject $s"
     subprocess.run(["pwsh.exe", "-NoProfile", "-Command", security], check=True, capture_output=True)
     configuration = json.loads((ROOT / "output/server/public-server.json").read_text(encoding="utf-8-sig"))
-    configuration["relayOnly"] = args.relay_only
     config_path = directory / "test-server.json"
     config_path.write_text(json.dumps(configuration), encoding="utf-8")
     signal = host = None
@@ -79,7 +77,7 @@ def main():
         if args.release:
             # Seed test data while debuggable, then upgrade to the real distribution
             # APK. The signed instrumentation runs without run-as or reflection.
-            adb("install", "-r", str(ROOT / "output/android/RDPPlus-0.3.11.apk"), capture_output=True)
+            adb("install", "-r", str(ROOT / "apps/android/app/build/outputs/apk/release/app-release.apk"), capture_output=True)
             runner="ReleaseMediaInstrumentation"
         result = adb("shell", "am", "instrument", "-w", "dev.rdpplus.client.test/dev.rdpplus.client."+runner, capture_output=True, timeout=200)
         output = result.stdout.decode("utf-8", errors="replace")
@@ -94,12 +92,8 @@ def main():
         if "CURSOR_IMAGE_INVALID" in output:
             raise RuntimeError("Android rejected a cursor image")
         if not args.release:
-            # The TCP-relayed backup carries input; media moved to TCP and back to UDP.
-            for marker in ("BACKUP_CONNECTED", "BACKUP_INPUT open", "MEDIA_LINK tcp", "MEDIA_ACTIVE tcp", "MEDIA_LINK udp", "MEDIA_ACTIVE udp"):
-                if marker not in host_events:
-                    raise RuntimeError("Host missed " + marker)
-            if "MEDIA_LINK failed" in host_events or "MEDIA_LINK rejected" in host_events or "MEDIA_LINK sdp_failed" in host_events:
-                raise RuntimeError("Host rejected a media path change")
+            if not re.search(r"TRANSPORT peer_connections=1 topology=relay carrier=(rdpt|webrtc)", output):
+                raise RuntimeError("Android did not confirm one relayed connection and one selected video carrier")
         if args.release:
             host_log.flush()
             events=host_text((directory/'host.log').read_text(encoding='utf-8'))

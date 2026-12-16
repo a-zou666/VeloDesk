@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod backend;
 mod bridge;
+mod diagnostics;
 mod keyboard;
 mod native;
 mod qa;
@@ -611,7 +612,6 @@ fn run() -> Result<()> {
     let ui = Workbench::new().map_err(|e| e.to_string())?;
     ui.set_viewer_ready(!args.iter().any(|s| s == "--exercise-report"));
     ui.set_admin(preferences.borrow().admin);
-    ui.set_lan(preferences.borrow().lan);
     ui.set_can_restart(!backend.external);
     let tray = AppTray::new().map_err(|e| e.to_string())?;
     let brand = icon();
@@ -658,7 +658,7 @@ fn run() -> Result<()> {
                     Request::Shutdown => Reply::Shutdown(backend.shutdown()),
                     Request::Action(v,key) => {
                         let a = v["action"].as_str().expect("action");
-                        let result=bridge::Bridge::from_file(&window_file).and_then(|b|if a=="rotate-code"{b.call(&json!({"action":"stop"})).and_then(|_|b.call(&json!({"action":"share","lan":v["lan"],"admin":v["admin"]})))}else{b.call(&v)});
+                        let result=bridge::Bridge::from_file(&window_file).and_then(|b|if a=="rotate-code"{b.call(&json!({"action":"stop"})).and_then(|_|b.call(&json!({"action":"share","admin":v["admin"]})))}else{b.call(&v)});
                         Reply::Action(a.into(),key,result)
                     }
                 };
@@ -738,9 +738,9 @@ fn run() -> Result<()> {
     let command_ops=operations.clone();let command_inflight=inflight.clone();
     ui.on_command(move|action,param|{
         let u=weak.unwrap();let a=action.as_str();u.set_feedback("".into());u.set_feedback_error(false);u.set_modal_error("".into());
-        if a.starts_with("confirm-"){let action=&a[8..];let selected=c.borrow().selected_device.clone();c.borrow_mut().confirm=Some(json!({"action":action,"grant":param.as_str(),"device":selected,"lan":u.get_lan(),"admin":u.get_admin()}));u.set_modal_text(if action=="rotate-code"{"更换验证码会停止当前连接，并重新开启远程协助。确认继续？"}else if action=="logout"{"退出登录会停止本机远程协助。确认退出？"}else if action=="forget"{"仅从常用列表移除，不撤销远端授权。"}else{"确认撤销授权？此设备下次连接需要重新验证。"}.into());u.set_modal("confirm".into());return;}
+        if a.starts_with("confirm-"){let action=&a[8..];let selected=c.borrow().selected_device.clone();c.borrow_mut().confirm=Some(json!({"action":action,"grant":param.as_str(),"device":selected,"admin":u.get_admin()}));u.set_modal_text(if action=="rotate-code"{"更换验证码会停止当前连接，并重新开启远程协助。确认继续？"}else if action=="logout"{"退出登录会停止本机远程协助。确认退出？"}else if action=="forget"{"仅从常用列表移除，不撤销远端授权。"}else{"确认撤销授权？此设备下次连接需要重新验证。"}.into());u.set_modal("confirm".into());return;}
         if a=="copy-share" {let result=clipboard_win::set_clipboard_string(&format!("VeloDesk 设备码：{}\n验证码：{}",u.get_my_device(),u.get_my_code()));u.set_feedback_error(result.is_err());u.set_feedback(match result{Ok(())=>"已复制".into(),Err(e)=>format!("复制失败：{e}").into()});return;}
-        if a=="share"{command_prefs.borrow_mut().admin=u.get_admin();command_prefs.borrow_mut().lan=u.get_lan();if let Err(e)=native::save(&command_path,&command_prefs.borrow()){u.set_feedback_error(true);u.set_feedback(e.into());return;}}
+        if a=="share"{command_prefs.borrow_mut().admin=u.get_admin();if let Err(e)=native::save(&command_path,&command_prefs.borrow()){u.set_feedback_error(true);u.set_feedback(e.into());return;}}
         if a=="restart-backend"{if !command_ops.borrow_mut().start("refresh"){return;}sync_busy(&u,&command_ops.borrow());command_inflight.set(true);send.send(Request::StartBackend).expect("start backend");return;}
         if a=="refresh" {if live && !command_inflight.get() {command_ops.borrow_mut().start("refresh");sync_busy(&u,&command_ops.borrow());command_inflight.set(true);send.send(Request::Refresh(true,Some("refresh".into()))).expect("refresh worker");}return;}
         let payload=match a {
@@ -774,8 +774,8 @@ fn run() -> Result<()> {
                 u.set_pin_input(normalized_pin.clone().into());
                 json!({"action":"configure","config":{"server":server,"pin":normalized_pin,"enrollmentToken":token}})
             },
-            "share"=>json!({"action":"share","lan":u.get_lan(),"admin":u.get_admin()}),
-            "prefs"=>json!({"action":"prefs","quality":quality_catalog()["tiers"][u.get_quality_index() as usize]["value"],"network":(["auto","fixed","cellular"][u.get_network_index() as usize]),"rdpt":"auto"}),
+            "share"=>json!({"action":"share","admin":u.get_admin()}),
+            "prefs"=>json!({"action":"prefs","quality":quality_catalog()["tiers"][u.get_quality_index() as usize]["value"],"network":(["auto","fixed","cellular"][u.get_network_index() as usize])}),
             "grants"=>{if param.is_empty(){c.borrow_mut().selected_device=String::new();}u.set_grants(rows(vec![]));u.set_modal_text("正在读取授权…".into());u.set_modal("grants".into());json!({"action":a,"device":c.borrow().selected_device})},
             "qr"=>{u.set_qr_image(slint::Image::default());u.set_modal("qr".into());u.set_modal_error("正在生成…".into());json!({"action":"qr"})},
             "resolve"=>json!({"action":"resolve","device":u.get_device_input().chars().filter(|c|c.is_ascii_digit()).collect::<String>(),"code":u.get_code_input().chars().filter(|c|c.is_ascii_digit()).collect::<String>(),"remember":u.get_remember()}),
@@ -893,7 +893,7 @@ fn run() -> Result<()> {
 Ok(())})();if let Err(e)=result{*tick_native_errors.borrow_mut()=Some(e);slint::quit_event_loop().expect("native setup error");return;}native_initialized=true;}
         if start.elapsed()<Duration::from_millis(700){if let (Some(w),Some(h))=(&requested_size.0,&requested_size.1){let w=w.parse::<u32>().expect("fixture width");let h=h.parse::<u32>().expect("fixture height");u.window().with_winit_window(|window|{let _=window.request_inner_size(slint::winit_030::winit::dpi::PhysicalSize::new(w,h));});}}
             if let Some(p)=native::placement(&u){window_preferences.borrow_mut().placement=Some(p);}
-            if last_saved.elapsed()>Duration::from_secs(1){window_preferences.borrow_mut().admin=u.get_admin();window_preferences.borrow_mut().lan=u.get_lan();if let Err(e)=native::save(&tick_path,&window_preferences.borrow()){eprintln!("窗口偏好保存失败：{e}");}last_saved=Instant::now();}
+            if last_saved.elapsed()>Duration::from_secs(1){window_preferences.borrow_mut().admin=u.get_admin();if let Err(e)=native::save(&tick_path,&window_preferences.borrow()){eprintln!("窗口偏好保存失败：{e}");}last_saved=Instant::now();}
 let size=u.window().size();let scale=u.window().scale_factor();u.set_compact(size.height as f32/scale<480.);u.set_wide(size.width as f32/scale>=880.);
         if unsafe{WaitForSingleObject(instance.wake,0)}.0==0 {u.show().expect("wake workbench");u.window().with_winit_window(|w|{w.set_minimized(false);w.focus_window();});}
         while let Ok(reply)=reply_rx.try_recv(){match reply {
@@ -937,7 +937,6 @@ let size=u.window().size();let scale=u.window().scale_factor();u.set_compact(siz
         return Err(e);
     }
     preferences.borrow_mut().admin = ui.get_admin();
-    preferences.borrow_mut().lan = ui.get_lan();
     if let Err(e) = native::save(&local_path, &preferences.borrow()) {
         eprintln!("窗口偏好保存失败：{e}");
     }

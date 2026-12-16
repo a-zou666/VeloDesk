@@ -172,32 +172,12 @@ begin
   end;
 end;
 
-{ The rule covers every protocol of rdpplus-host.exe: WebRTC media and the RDPT UDP socket
-  (dual-stack, random port). The host logs RDPT_GATHERED firewall=allowed|missing|off.
-  The host runs as SYSTEM, where Windows cannot ask the user to allow network
-  access, so without a rule the firewall drops direct connections and every
-  session falls back to the relay. The old rule is removed first so upgrades
-  don't stack copies. }
-function AllowInbound(Name, Exe: String): Boolean;
-var
-  ResultCode: Integer;
-begin
-  Exec(ExpandConstant('{sys}\netsh.exe'), 'advfirewall firewall delete rule name="' + Name + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Result := Exec(ExpandConstant('{sys}\netsh.exe'),
-    'advfirewall firewall add rule name="' + Name + '" dir=in action=allow enable=yes profile=any program="' + Exe + '"',
-    '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
-end;
-
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
 begin
   if CurStep <> ssPostInstall then Exit;
 #ifndef LifecycleTest
-  { Media connects directly to the host; LAN pairing reaches the signal service. }
-  if not AllowInbound('RDPPlus Host', ExpandConstant('{app}\rdpplus-host.exe')) or
-     not AllowInbound('RDPPlus Signal', ExpandConstant('{app}\rdpplus-signal.exe')) then
-    MsgBox('防火墙规则未能添加。远程控制仍可经服务器中转连接，但无法直连，抗丢包传输（RDPT）也只能走中转。可稍后在 Windows 防火墙中允许 rdpplus-host.exe。', mbInformation, MB_OK);
   if not Exec(ExpandConstant('{app}\rdpplus-service.exe'), '--install', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
     MsgBox('管理员控制助手未能注册。普通远程控制不受影响，但无法操作 UAC 提示和锁屏。', mbInformation, MB_OK);
 #if (Arch == "x64") && FileExists("..\..\deps\virtual-av\NOTICE.txt")

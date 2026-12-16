@@ -35,7 +35,7 @@ class QueueDelay {
   }
   // Current estimate in ms, 0..65535.
   uint16_t value() const { return uint16_t(std::clamp<int64_t>(last_, 0, 65535)); }
-  // Reset baseline on path switch (e.g. direct <-> relay) so RTT changes don't look like queueing.
+  // A receiver reset starts a fresh capture-clock baseline.
   void reset() { base_.clear(); window_start_ = 0; window_min_ = 0; last_ = 0; started_ = false; }
  private:
   void close(int64_t now_ms) {
@@ -59,17 +59,6 @@ class RateController {
   void set_max(uint32_t max_bps) { max_ = std::max(min_, double(max_bps)); rate_ = std::min(rate_, max_); }
   void cap_rate(uint32_t cap_bps) { rate_ = std::min(rate_, std::max(min_, double(cap_bps))); }
   void on_rtt(double rtt_ms) { if (rtt_ms > 0) { rtt_ = rtt_ms; min_rtt_ = std::min(min_rtt_, rtt_ms); } }
-  // Reset path-specific delay/policer state when switching network paths (direct <-> relay/cell).
-  void on_path_change() {
-    queue_ = 0; min_rtt_ = 1e9; rtt_ = 60; loss_ = 0; state_ = "start";
-    good_rate_ = 0; congested_since_ = 0;
-    policer_cap_ = 0; policer_cap_until_ = 0; policer_high_loss_since_ = 0; policer_cooldown_until_ = 0;
-    policer_probe_misses_ = 0;
-    probe_down_active_ = false; wait_loss_sum_ = 0; wait_loss_n_ = 0; probe_loss_sum_ = 0; probe_loss_n_ = 0;
-    queue_sample_started_ = false;
-    last_update_ = last_cut_ = INT64_MIN / 2;
-    hold_until_ = 0;
-  }
   // queue_ms from the receiver; loss = smoothed loss (with peak); raw_loss = peak-free window loss for Probe-Down.
   void on_feedback(int64_t now_us, uint16_t queue_ms, double loss, double raw_loss = -1.0,
                    bool fresh_delivery = true) {
@@ -89,7 +78,6 @@ class RateController {
       queue_ += alpha * (double(queue_ms) - queue_);
       last_queue_sample_ = now_us;
     }
-    loss_ = loss;
     const double instant_loss = raw_loss >= 0.0 ? raw_loss : loss;
     if (now_us - last_update_ < 100000) return;
     const double control_dt_us = last_update_ == INT64_MIN / 2 ? 100000.0 : std::min(500000.0, double(now_us - last_update_));
@@ -97,12 +85,11 @@ class RateController {
     if (policer_cap_ > 0 && now_us >= policer_cap_until_) policer_cap_ = 0;
     const double effective_max = policer_cap_ > 0 ? std::min(max_, policer_cap_) : max_;
     const double high = std::clamp(0.5 * std::min(min_rtt_, 400.0) + 25.0, 35.0, 90.0);
-    const bool heavy_loss = loss_ > 0.3 && instant_loss > 0.3;
     if (queue_ < 15 && instant_loss < 0.05) {
       if (good_rate_ <= 0) good_rate_ = rate_;
       else if (rate_ > good_rate_) good_rate_ += 0.25 * (rate_ - good_rate_);
       congested_since_ = 0;
-    } else if (queue_ > high || heavy_loss) {
+    } else if (queue_ > high) {
       if (congested_since_ == 0) congested_since_ = now_us;
       else if (now_us - congested_since_ >= 5000000) {
         good_rate_ *= 0.92;
@@ -110,8 +97,11 @@ class RateController {
       }
     }
     const bool recent_cut = now_us - last_cut_ < 8000000;
-    if (queue_ > high && queue_ms > high &&
-        now_us - last_cut_ > int64_t(std::max(250.0, rtt_ * 1.5) * 1000)) {
+    // Keep a dead band above the hold threshold. A recovered path with alternating
+    // delay samples can hover just over high_ for one sample without sustained queuing.
+    if (queue_ > high * 1.15 && queue_ms > high &&
+        now_us - last_cut_ > int64_t(std::max(250.0, rtt_ * 1.5) * 1000) &&
+        now_us >= hold_until_) {
       probe_down_active_ = false;
       policer_high_loss_since_ = 0;
       wait_loss_sum_ = 0; wait_loss_n_ = 0;
@@ -151,7 +141,8 @@ class RateController {
         // Random wireless loss ignores bitrate cuts; back off future probes and let FEC handle it.
         rate_ = std::min(effective_max, probe_down_pre_rate_);
         ++policer_probe_misses_;
-        const int64_t cooldown_us = policer_probe_misses_ == 1 ? 15000000LL
+        const int64_t cooldown_us = policer_probe_misses_ == 1
+                                  ? (probe_down_pre_loss_ > 0.30 ? 120000000LL : 15000000LL)
                                   : policer_probe_misses_ == 2 ? 45000000LL
                                   : policer_probe_misses_ == 3 ? 120000000LL
                                                                : 300000000LL;
@@ -160,19 +151,10 @@ class RateController {
       }
       return;
     }
-    const int64_t heavy_gap = (instant_loss > 0.5 && queue_ < 15) ? 350000 : 450000;
-    if (heavy_loss && now_us - last_cut_ > heavy_gap) {
-      policer_high_loss_since_ = 0;
-      wait_loss_sum_ = 0; wait_loss_n_ = 0;
-      const double cut = (instant_loss > 0.5 && queue_ < 15) ? 0.72
-                       : instant_loss > 0.5 ? 0.80
-                       : instant_loss > 0.4 ? 0.88 : 0.92;
-      const double cut_interval_us = last_cut_ == INT64_MIN / 2 ? 400000.0 : std::min(500000.0, double(now_us - last_cut_));
-      rate_ = std::max(min_, rate_ * std::pow(cut, cut_interval_us / 400000.0));
-      last_cut_ = now_us; hold_until_ = now_us + 800000; state_ = "heavy_loss"; ++cuts_;
-      return;
-    }
-    if (queue_ < 12 && instant_loss >= 0.105 && instant_loss <= 0.30 && rate_ > min_ * 1.25 &&
+    // Loss without queue growth is ambiguous. It can be a UDP policer, which merits a
+    // controlled probe-down, or random radio loss, which bitrate cuts cannot fix and FEC
+    // should handle. Require continuous evidence before probing, including for severe loss.
+    if (queue_ < 12 && instant_loss >= 0.105 && rate_ > min_ * 1.25 &&
         now_us >= hold_until_ && now_us >= policer_cooldown_until_) {
       if (policer_high_loss_since_ == 0) {
         policer_high_loss_since_ = now_us;
@@ -186,17 +168,21 @@ class RateController {
         probe_down_pre_loss_ = wait_loss_n_ > 0 ? (wait_loss_sum_ / double(wait_loss_n_)) : instant_loss;
         wait_loss_sum_ = 0; wait_loss_n_ = 0;
         probe_loss_sum_ = 0; probe_loss_n_ = 0;
-        rate_ = std::max(min_, rate_ * 0.78);
+        // Large sustained loss needs a useful experiment. A 22% nudge can stay above a
+        // real relay policer ceiling and falsely look like random loss. Cut below half for
+        // this short probe, then restore the learned rate when delivery does not improve.
+        const double probe_factor = probe_down_pre_loss_ > 0.30 ? 0.45 : 0.78;
+        rate_ = std::max(min_, rate_ * probe_factor);
         probe_down_until_ = now_us + 900000;
         state_ = "policer_probe";
         return;
       }
       state_ = "policer_wait";
       return;
-    } else if (instant_loss < 0.05) {
+    } else if (instant_loss < 0.105) {
       policer_high_loss_since_ = 0;
-      policer_probe_misses_ = 0;
       wait_loss_sum_ = 0; wait_loss_n_ = 0;
+      if (instant_loss < 0.05) policer_probe_misses_ = 0;
     }
     if (queue_ < 12 && queue_ms < 15 && now_us >= hold_until_ && instant_loss < 0.04 &&
         good_rate_ > 0 && rate_ < good_rate_ * 0.82) {
@@ -207,7 +193,12 @@ class RateController {
       state_ = "recover";
       return;
     }
-    if (queue_ < 0.55 * high && now_us >= hold_until_ && (instant_loss < 0.105 || now_us < policer_cooldown_until_)) {
+    // A failed policer experiment on persistent severe loss means bitrate did not
+    // improve delivery. Do not spend its cooldown ramping the sender straight back
+    // above the same loss regime. Moderate random loss keeps its gentle recovery probe.
+    const bool loss_recovery_allowed = instant_loss < 0.105 ||
+        (instant_loss <= 0.30 && now_us < policer_cooldown_until_);
+    if (queue_ < 0.55 * high && now_us >= hold_until_ && loss_recovery_allowed) {
       rate_ = std::min(effective_max, rate_ * std::pow(recent_cut ? 1.008 : 1.018, control_dt_us / 100000.0));
       state_ = rate_ >= effective_max ? (policer_cap_ > 0 ? "policer_cap" : "max") : "probe";
     } else if ((queue_ >= 0.55 * high && queue_ <= high) || now_us >= hold_until_) {
@@ -222,7 +213,7 @@ class RateController {
  private:
   double rate_, min_, max_, good_rate_ = 0;
   static constexpr double queue_tau_us_ = 280000.0;
-  double rtt_ = 60, min_rtt_ = 1e9, queue_ = 0, loss_ = 0;
+  double rtt_ = 60, min_rtt_ = 1e9, queue_ = 0;
   double policer_cap_ = 0, probe_down_pre_rate_ = 0, probe_down_pre_loss_ = 0;
   double wait_loss_sum_ = 0, probe_loss_sum_ = 0;
   int wait_loss_n_ = 0, probe_loss_n_ = 0, policer_probe_misses_ = 0;

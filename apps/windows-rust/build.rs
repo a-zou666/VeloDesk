@@ -117,12 +117,6 @@ fn main() {
         "../../core/include/rdpplus/rdpt/receiver.hpp",
         "../../core/include/rdpplus/rdpt/rate.hpp",
         "../../core/include/rdpplus/rdpt/wire.hpp",
-        "../../core/include/rdpplus/rdpt/stun.hpp",
-        "viewer-core/media_path.hpp",
-        "viewer-core/deadline_transformer.hpp",
-        "../../core/include/rdpplus/buffer_watch.hpp",
-        "../../core/include/rdpplus/frame_deadline.hpp",
-        "../../core/include/rdpplus/media_request.hpp",
         "../../core/include/rdpplus/protocol.hpp",
         "viewer-core/include/rdpplus_viewer.h",
     ] {

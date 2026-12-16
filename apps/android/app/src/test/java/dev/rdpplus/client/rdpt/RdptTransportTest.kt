@@ -33,32 +33,18 @@ class RdptTransportTest {
     }
 
     @Test fun controlTextRoundTrips() {
-        val offer = RdptControl.encodeOffer(key, 77, listOf(RdptControl.Candidate("192.168.1.20", 50000), RdptControl.Candidate("2001:db8::5", 50001)))
-        assertEquals("rdpt-offer 1\nkey " + hex(key) + "\nsession 77\ncand 192.168.1.20 50000\ncand 2001:db8::5 50001\nrfi 1\n", offer)
+        val token = ByteArray(16) { it.toByte() }
+        val relays = listOf(RdptControl.Candidate("203.0.113.10", 3478), RdptControl.Candidate("2001:db8::5", 50001))
+        val offer = RdptControl.encodeOffer(key, 77, token, relays)
+        assertEquals("rdpt-offer 1\nkey " + hex(key) + "\nsession 77\nrelay " + hex(token) +
+            "\nrcand 203.0.113.10 3478\nrcand 2001:db8::5 50001\nrfi 1\n", offer)
         assertEquals("rdpt-offer", RdptControl.kind(offer))
-        assertEquals(listOf(RdptControl.Candidate("10.0.0.2", 4000)), RdptControl.decodeAnswer("rdpt-answer 1\ncand 10.0.0.2 4000\ncand bad;ip 5\n"))
-        assertFalse(RdptControl.answerRfi("rdpt-answer 1\ncand 10.0.0.2 4000\n"))
-        assertTrue(RdptControl.answerRfi("rdpt-answer 1\ncand 10.0.0.2 4000\nrfi 1\n"))
+        assertTrue(RdptControl.decodeAnswer("rdpt-answer 1\nrelay 1\nrfi 1\n")!!.rfi)
+        assertFalse(RdptControl.decodeAnswer("rdpt-answer 1\nrelay 1\n")!!.rfi)
         assertNull(RdptControl.decodeAnswer("rdpt-answer 1\n"))
+        assertNull(RdptControl.decodeAnswer("rdpt-answer 1\nrelay 1\ncand 10.0.0.2 4000\n"))
+        assertEquals(RdptControl.Candidate("10.0.0.2", 4000), RdptControl.parseCandidate("10.0.0.2 4000"))
         assertNull(RdptControl.parseCandidate("1.2.3.4 70000"))
-        assertEquals("lan4", RdptControl.addressClass("192.168.3.4")); assertEquals("cgnat4", RdptControl.addressClass("100.80.1.1"))
-        assertEquals("wan4", RdptControl.addressClass("8.8.8.8")); assertEquals("ipv6", RdptControl.addressClass("2408:8000::1"))
-        assertEquals("relay.example.com" to 3478, RdptControl.stunServer("turn:relay.example.com:3478?transport=udp"))
-        assertNull(RdptControl.stunServer("turn:relay.example.com:443?transport=tcp"))
-        assertEquals("2001:db8::1" to 5349, RdptControl.stunServer("turn:[2001:db8::1]:5349"))
-        assertEquals(3478, RdptControl.stunServer("stun:1.2.3.4")!!.second)
-    }
-
-    @Test fun stunMappedAddress() {
-        val txn = ByteArray(12) { (it + 1).toByte() }
-        assertEquals(20, Stun.request(txn).size)
-        val v4 = unhex("010100182112a4420102030405060708090a0b0c802200056162636465000000002000080001f523ea12d547")
-        assertEquals(RdptControl.Candidate("203.0.113.5", 54321), Stun.mapped(v4, v4.size, txn))
-        val v6 = unhex("010100182112a4420102030405060708090a0b0c002000140002f5230113a9fa0102030405060708090a0b0d")
-        val m = Stun.mapped(v6, v6.size, txn)!!
-        assertEquals(54321, m.port); assertTrue(m.ip.startsWith("2001:db8")); assertTrue(m.ip.endsWith(":1"))
-        val other = txn.copyOf().also { it[0] = 9 }
-        assertNull(Stun.mapped(v4, v4.size, other))
     }
 
     @Test fun feedbackCarriesQueueDelayAndVideoHeaderParses() {

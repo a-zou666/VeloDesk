@@ -21,13 +21,12 @@ internal static class UiPalette
     public static readonly Color Disabled = Color.FromArgb(238, 242, 246);
 }
 internal enum UiVariant { Primary, Soft, Ghost, Danger, Chip }
-internal enum UiIcon { None, Cloud, Lan, Monitor, Chevron, Shield, Copy }
+internal enum UiIcon { None, Cloud, Monitor, Chevron, Shield, Copy }
 
 internal sealed partial class HostWindow
 {
-    Label modeDescription, serverSummary, addressLabel;
-    Button lanChoice, cloudChoice;
-    Panel advanced, serverSetup, pageScroll;
+    Label serverSummary;
+    Panel pageScroll;
     Panel step1Card, step2Card, step3Card;
     bool serverConfigured;
     string serverAddress;
@@ -65,7 +64,7 @@ internal sealed partial class HostWindow
         brand.Controls.Add(brandText,1,0);Row(head,brand,0,14);
         var stepper=Strip(3);
         for(int i=0;i<3;i++)stepper.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,33.33F));
-        string[] chipText={"1   选择方式","2   开启连接","3   复制链接"};
+        string[] chipText={"1   设置服务器","2   开启连接","3   复制链接"};
         Panel[] cards=new Panel[3];
         for(int i=0;i<3;i++) {
             var chip=new ActionButton();StyleChip(chip,chipText[i]);
@@ -76,22 +75,13 @@ internal sealed partial class HostWindow
         Row(head,stepper,0,0);Row(root,header,0,16);
 
         // ---- Step 1 ----
-        TableLayoutPanel network;step1Card=Step("1","选择连接方式",out network);Row(root,step1Card,0,12);cards[0]=step1Card;
-        var modes=TwoColumns();cloudChoice=new ActionButton();lanChoice=new ActionButton();
-        StyleButton(cloudChoice,"公网连接 / 移动数据",false);StyleButton(lanChoice,"同一 Wi-Fi / 局域网",false);
-        Mode((ActionButton)cloudChoice,UiIcon.Cloud);Mode((ActionButton)lanChoice,UiIcon.Lan);
-        cloudChoice.Margin=Pad(0,0,5,0);lanChoice.Margin=Pad(5,0,0,0);
-        modes.Controls.Add(cloudChoice,0,0);modes.Controls.Add(lanChoice,1,0);Row(network,modes,12,8);
-        modeDescription=Paragraph("",10,false,muted);Row(network,modeDescription,0,0);
-        serverSetup=new Panel { Dock=DockStyle.Top,AutoSize=true,AutoSizeMode=AutoSizeMode.GrowAndShrink,BackColor=Color.Transparent,Margin=Padding.Empty };
-        var setup=Column();serverSetup.Controls.Add(setup);
+        TableLayoutPanel setup;step1Card=Step("1","设置服务器",out setup);Row(root,step1Card,0,12);cards[0]=step1Card;
+        Row(setup,Paragraph("所有设备统一通过服务器中继连接。",10,false,muted),12,0);
         serverSummary=Paragraph("",10,true,ink);Row(setup,serverSummary,12,8);
         StyleButton(importServer,"选择服务器配置文件…",false);Row(setup,importServer,0,6);
-        Row(setup,Paragraph("选择提供的 public-server.json 文件，只需设置一次。",9.5F,false,muted),0,0);Row(network,serverSetup,0,0);
+        Row(setup,Paragraph("选择提供的 public-server.json 文件，只需设置一次。",9.5F,false,muted),0,0);
         importServer.Click+=delegate { ImportServer(); };
-        ReadServerStatus();publicMode.Checked=true;
-        cloudChoice.Click+=delegate { publicMode.Checked=true; };lanChoice.Click+=delegate { publicMode.Checked=false; };
-        publicMode.CheckedChanged+=delegate { if(phase==Phase.Stopped && failure==null)SetStoppedHint();UpdateControls();UpdatePairHint(); };
+        ReadServerStatus();
 
         // ---- Step 2 ----
         TableLayoutPanel enable;step2Card=Step("2","开启电脑端连接",out enable);Row(root,step2Card,0,12);cards[1]=step2Card;
@@ -102,28 +92,17 @@ internal sealed partial class HostWindow
 
         // ---- Step 3 ----
         TableLayoutPanel pairing;step3Card=Step("3","把连接链接复制到手机",out pairing);Row(root,step3Card,0,12);cards[2]=step3Card;
-        addressLabel=Paragraph("电脑地址（已优先选择常用网络）",9.5F,false,muted);Row(pairing,addressLabel,10,5);
-        StyleCombo(addresses);addresses.AccessibleName="手机可以访问的电脑地址";Row(pairing,addresses,0,8);
         PrepareLabel(pairHint,10,false,muted);Row(pairing,pairHint,10,10);
         StyleButton(copy,"复制手机连接链接",true);Row(pairing,copy,0,8);
         Row(pairing,Paragraph("手机打开 RDPPlus → 粘贴链接 → 连接电脑。",10,true,ink),0,0);
         copy.Click+=delegate {
-            var item=addresses.SelectedItem as AddressChoice;if(item==null || phase!=Phase.Running)return;
-            try { Clipboard.SetText(item.Link);copiedUntil=DateTime.UtcNow.AddSeconds(4);copy.Text="已复制 ✓";pairHint.Text="把完整链接发到自己的手机，再在 RDPPlus 中粘贴。"; }
+            if(String.IsNullOrEmpty(pairingLink) || phase!=Phase.Running)return;
+            try { Clipboard.SetText(pairingLink);copiedUntil=DateTime.UtcNow.AddSeconds(4);copy.Text="已复制 ✓";pairHint.Text="把完整链接发到自己的手机，再在 RDPPlus 中粘贴。"; }
             catch(ExternalException) { pairHint.Text="剪贴板暂时忙，请再点一次复制。"; }
         };
-        addresses.SelectedIndexChanged+=delegate { copiedUntil=DateTime.MinValue;UpdatePairHint(); };
 
-        // ---- Advanced ----
-        var toggle=new ActionButton();StyleButton(toggle,"高级设置（可选）  ▾",false);SetVariant(toggle,UiVariant.Ghost);
-        Row(root,toggle,4,8);
-        advanced=new Panel { Dock=DockStyle.Top,AutoSize=true,AutoSizeMode=AutoSizeMode.GrowAndShrink,BackColor=Color.Transparent,Visible=false,Margin=Padding.Empty };
-        var settings=Column();settings.Padding=Pad(12,6,12,12);advanced.Controls.Add(settings);Row(root,advanced,0,0);
-        Row(settings,Paragraph("局域网端口：仅在提示端口被占用时修改。",9.5F,false,muted),0,6);
-        port.Minimum=1024;port.Maximum=65535;port.Value=8443;StyleNumber(port);port.AccessibleName="局域网连接端口";Row(settings,port,0,10);
-        StyleButton(logs,"查看本次运行日志",false);Row(settings,logs,0,0);
+        StyleButton(logs,"查看本次运行日志",false);Row(root,logs,4,8);
         logs.Click+=delegate { if(directory!=null && Directory.Exists(directory))System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(directory) { UseShellExecute=true }); };
-        toggle.Click+=delegate { advanced.Visible=!advanced.Visible;toggle.Text=advanced.Visible?"收起高级设置  ▴":"高级设置（可选）  ▾"; };
         Row(root,Paragraph("此为旧版窗口，关闭会停止远程协助；默认主界面关闭后仍在托盘运行。",9.5F,false,muted),4,0);
         tips.OwnerDraw=true;tips.BackColor=Color.White;tips.ForeColor=ink;
         tips.Draw+=delegate(object sender,DrawToolTipEventArgs e) {
@@ -143,7 +122,7 @@ internal sealed partial class HostWindow
     }
     void SetStoppedHint()
     {
-        SetState("尚未开启",publicMode.Checked && !serverConfigured?"先完成第 1 步：选择服务器配置文件。":"点击“开启远程协助”，然后继续第 3 步。",false);
+        SetState("尚未开启",!serverConfigured?"请先选择服务器配置文件，完成第 1 步。":"点击“开启远程协助”，然后继续第 3 步。",false);
     }
     void ShowNextAction(Control action)
     {
@@ -159,15 +138,8 @@ internal sealed partial class HostWindow
         try { var uri=ServerConfiguration.ParseAddress(File.ReadAllText(path));serverAddress=uri.IsDefaultPort?uri.Host:uri.Host+":"+uri.Port;serverConfigured=true; }
         catch(Exception) { serverAddress="配置文件无效，请重新选择。"; }
     }
-    void UpdateModeDesign()
+    void UpdateServerDesign()
     {
-        foreach(var button in new[]{cloudChoice,lanChoice}) {
-            bool selected=(button==cloudChoice)==publicMode.Checked;
-            var a=button as ActionButton;if(a!=null)a.Selected=selected;
-            button.ForeColor=selected?accent:muted;button.AccessibleDescription=selected?"已选择":"未选择";
-        }
-        modeDescription.Text=publicMode.Checked?"手机用移动数据，或与电脑不在同一个网络时选这一项。":"手机和电脑需要连接同一个 Wi-Fi，或能互相访问的局域网。";
-        serverSetup.Visible=publicMode.Checked;
         serverSummary.Text=serverConfigured?"服务器已设置："+serverAddress:(serverAddress??"还没有设置服务器，请点击下面的按钮。");
         importServer.Text=serverConfigured?"更换服务器配置…":"选择服务器配置文件…";
     }
@@ -178,10 +150,6 @@ internal sealed partial class HostWindow
     {
         var c=new TableLayoutPanel { Dock=DockStyle.Top,AutoSize=true,AutoSizeMode=AutoSizeMode.GrowAndShrink,ColumnCount=1,Margin=Padding.Empty,BackColor=Color.Transparent };
         c.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));return c;
-    }
-    TableLayoutPanel TwoColumns()
-    {
-        var c=Strip(2);c.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));c.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));return c;
     }
     TableLayoutPanel Strip(int count)
     {
@@ -225,26 +193,6 @@ internal sealed partial class HostWindow
     }
     void SetVariant(Button button,UiVariant value) { var a=button as ActionButton;if(a!=null)a.Variant=value; }
     void SetIcon(Button button,UiIcon value) { var a=button as ActionButton;if(a!=null)a.Icon=value; }
-    void Mode(ActionButton button,UiIcon icon) { button.Icon=icon;button.Variant=UiVariant.Soft; }
-    // Native-looking ComboBox / NumericUpDown still need the shared light palette.
-    void StyleCombo(ComboBox combo)
-    {
-        combo.DropDownStyle=ComboBoxStyle.DropDownList;combo.Dock=DockStyle.Top;combo.FlatStyle=FlatStyle.Flat;
-        combo.Font=UiFont(10,false);combo.BackColor=Color.White;combo.ForeColor=ink;
-        combo.DrawMode=DrawMode.OwnerDrawFixed;combo.ItemHeight=D(28);
-        combo.DrawItem+=delegate(object sender,DrawItemEventArgs e) {
-            if(e.Index<0)return;
-            var g=e.Graphics;var bounds=e.Bounds;bool selected=(e.State & DrawItemState.Selected)!=0;
-            using(var brush=new SolidBrush(selected?UiPalette.Soft:Color.White))g.FillRectangle(brush,bounds);
-            using(var pen=new Pen(UiPalette.Line))g.DrawRectangle(pen,bounds.X,bounds.Y,bounds.Width-1,bounds.Height-1);
-            var rect=new Rectangle(bounds.X+D(10),bounds.Y,Math.Max(1,bounds.Width-D(20)),bounds.Height);
-            TextRenderer.DrawText(g,combo.Items[e.Index].ToString(),combo.Font,rect,selected?UiPalette.Accent:UiPalette.Ink,TextFormatFlags.VerticalCenter|TextFormatFlags.NoPrefix|TextFormatFlags.EndEllipsis);
-        };
-    }
-    void StyleNumber(NumericUpDown field)
-    {
-        field.Font=UiFont(10,false);field.BackColor=Color.White;field.ForeColor=ink;field.BorderStyle=BorderStyle.FixedSingle;
-    }
 }
 
 internal class RoundedSurface : Panel
@@ -312,7 +260,6 @@ internal sealed class ActionButton : Button
     bool hover;
     public UiVariant Variant=UiVariant.Soft;
     public UiIcon Icon=UiIcon.None;
-    public bool Selected;
     public ActionButton() { DoubleBuffered=true;SetStyle(ControlStyles.AllPaintingInWmPaint|ControlStyles.UserPaint,true); }
     protected override void OnMouseEnter(EventArgs e) { hover=true;Invalidate();base.OnMouseEnter(e); }
     protected override void OnMouseLeave(EventArgs e) { hover=false;Invalidate();base.OnMouseLeave(e); }
@@ -320,7 +267,7 @@ internal sealed class ActionButton : Button
     {
         int width=proposed.Width>Padding.Horizontal+4?proposed.Width-Padding.Horizontal:10000;
         var size=TextRenderer.MeasureText(Text,Font,new Size(width,int.MaxValue),TextFormatFlags.WordBreak|TextFormatFlags.NoPrefix);
-        int extra=(Icon!=UiIcon.None?Dp(20):0)+(Selected?Dp(16):0);
+        int extra=Icon!=UiIcon.None?Dp(20):0;
         return new Size(Math.Max(MinimumSize.Width,size.Width+Padding.Horizontal+extra),Math.Max(MinimumSize.Height,size.Height+Padding.Vertical));
     }
     int Dp(int v) { return Math.Max(1,(int)Math.Round(v*Font.Height/14F)); }
@@ -337,7 +284,6 @@ internal sealed class ActionButton : Button
             case UiVariant.Chip: fill=UiPalette.Soft;border=Color.FromArgb(206,232,225);text=UiPalette.Accent;break;
             default: fill=Color.White;border=UiPalette.Line;text=UiPalette.Ink;break;
         }
-        if(Enabled && Selected && Variant!=UiVariant.Primary) { fill=UiPalette.Soft;border=UiPalette.Accent;text=UiPalette.Accent; }
         if(Enabled && hover && Variant!=UiVariant.Primary)fill=ControlPaint.Light(fill,.35f);
         var rect=new RectangleF(1,1,Width-3,Height-3);
         using(var path=RoundedSurface.Round(rect,Math.Max(6,Font.Height/3F))) {
@@ -347,13 +293,8 @@ internal sealed class ActionButton : Button
         }
         int padL=Padding.Left,padR=Padding.Right;
         if(Icon!=UiIcon.None && Enabled) { DrawIcon(g,padL,Height/2F,text);padL+=Dp(20); }
-        if(Selected && Enabled)padR+=Dp(16);
         var box=new Rectangle(padL,Padding.Top,Math.Max(1,Width-padL-padR),Math.Max(1,Height-Padding.Vertical));
         TextRenderer.DrawText(g,Text,Font,box,Enabled?text:UiPalette.Muted,TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.WordBreak|TextFormatFlags.NoPrefix);
-        if(Selected && Enabled) {
-            float x=Width-Padding.Right-Dp(11),y=Height/2F,s=Dp(5);
-            using(var pen=new Pen(text,Math.Max(1.6F,Font.Height/12F))) { g.DrawLines(pen,new[]{new PointF(x-s,y),new PointF(x-s/3,y+s*0.7F),new PointF(x+s,y-s*0.8F)}); }
-        }
         if(Focused && ShowFocusCues)ControlPaint.DrawFocusRectangle(g,new Rectangle(5,5,Width-10,Height-10));
     }
     void DrawIcon(Graphics g,float x,float cy,Color color)
@@ -366,7 +307,6 @@ internal sealed class ActionButton : Button
                     g.DrawEllipse(pen,x+2,top+s*0.35F,s*0.42F,s*0.42F);
                     g.DrawEllipse(pen,x+s*0.3F,top+s*0.15F,s*0.5F,s*0.5F);
                     g.DrawLine(pen,x+2,top+s*0.78F,x+s*0.9F,top+s*0.78F);break;
-                case UiIcon.Lan:
                 case UiIcon.Monitor:
                     g.DrawRectangle(pen,x+1,top+s*0.12F,s*0.86F,s*0.56F);
                     g.DrawLine(pen,x+s*0.43F,top+s*0.68F,x+s*0.43F,top+s*0.85F);

@@ -13,6 +13,9 @@ tools/probe/*-report.html
 /build/
 /output/
 /tmp/
+/.tmp-rdpt-host-native/
+/.tmp-webrtc-aar/
+/apps/android/github_azhouVeloDesk.cachegradle/
 /autobuild/logs/
 /autobuild/processed/
 /autobuild/status.json

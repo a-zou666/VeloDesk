@@ -20,31 +20,27 @@ internal static class WindowsUiLayout
             using(var form=new HostWindow(scale)) {
                 var surface=form.Controls[0];form.Controls.Remove(surface);surface.Font=form.Font;surface.BackColor=form.BackColor;surface.Dock=DockStyle.None;
                 surface.Size=new Size((int)(width*scale),(int)(780*scale));surface.Visible=true;
-                Assert(!Get<Button>(form,"start").Enabled,"Unconfigured public mode must not start");
+                Assert(!Get<Button>(form,"start").Enabled,"An unconfigured server relay must not start");
                 Assert(Get<Button>(form,"importServer").Enabled,"First-step configuration action must be available");
-                Assert(!Get<ComboBox>(form,"addresses").Visible,"No empty address selector before pairing");
+                Assert(!Get<Button>(form,"copy").Enabled,"No copy action before a server pairing link exists");
                 Stable(surface);Check(surface);
                 if(width==760)Save(surface,"windows-flow-"+(int)(scale*100)+".png");
                 if(width==560 && scale==1.5F)Save(surface,"windows-flow-narrow-150.png");
                 Set(form,"serverConfigured",true);Set(form,"serverAddress","203.0.113.10:25565");Call(form,"SetStoppedHint");Call(form,"UpdateControls");
                 Assert(Get<Button>(form,"start").Enabled,"Configured host should offer its start action");
-                Get<CheckBox>(form,"publicMode").Checked=false;
-                Assert(Get<Button>(form,"start").Enabled,"LAN must not require server configuration");
-                Assert(!Get<Panel>(form,"serverSetup").Visible,"LAN hides irrelevant server setup");
                 var phaseType=typeof(HostWindow).GetNestedType("Phase",BindingFlags.NonPublic);
                 Set(form,"phase",Enum.Parse(phaseType,"Running"));
-                Get<ComboBox>(form,"addresses").Items.Add(new AddressChoice { Label="示例电脑地址  192.168.1.20",Link="rdpplus://pair?example-only" });
-                Get<ComboBox>(form,"addresses").SelectedIndex=0;Call(form,"UpdateControls");Call(form,"UpdatePairHint");
+                Set(form,"pairingLink","rdpplus://pair?example-only");Call(form,"UpdateControls");Call(form,"UpdatePairHint");
                 Assert(Get<Button>(form,"copy").Enabled && Get<Button>(form,"stop").Visible,"Running host offers copy and stop");
-                Assert(Get<ComboBox>(form,"addresses").Visible,"LAN pairing retains network selection");
+                Assert(!Get<Button>(form,"importServer").Enabled,"The running session keeps its configured server");
                 Get<Label>(form,"detail").Text="测试长提示：连接未完成。请确认服务器配置文件正确，并检查电脑网络后重试。此提示需要完整换行显示。";
-                Get<Panel>(form,"advanced").Visible=true;Stable(surface);Check(surface);
+                Stable(surface);Check(surface);
                 if(width==760 && scale==1.5F)Save(surface,"windows-flow-ready-150.png");
                 // Do not invoke shutdown against the synthetic Running fixture.
                 Set(form,"phase",Enum.Parse(phaseType,"Stopped"));Get<System.Windows.Forms.Timer>(form,"timer").Dispose();surface.Dispose();
             }
         }
-        Console.WriteLine("PASS: "+checks+" checks across 100/125/150/200% DPI, normal/narrow widths, missing configuration, configured, LAN and running states.");
+        Console.WriteLine("PASS with "+checks+" checks across 100/125/150/200% DPI, normal/narrow widths, missing server configuration, configured and running states.");
     }
     static T Get<T>(object target,string name) { return (T)target.GetType().GetField(name,Fields).GetValue(target); }
     static void Set(object target,string name,object value) { target.GetType().GetField(name,Fields).SetValue(target,value); }

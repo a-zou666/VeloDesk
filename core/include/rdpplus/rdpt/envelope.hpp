@@ -7,15 +7,12 @@
 
 namespace rdpplus::rdpt {
 // Every RDPT datagram on the wire is sealed with AES-256-GCM:
-//   u8 0xD7 | u8 direction (1 host->client, 2 client->host, 3 client->host via its second network) | u64 counter LE | ciphertext | 16-byte tag
+//   u8 0xD7 | u8 direction (1 host->client, 2 client->host) | u64 counter LE | ciphertext | 16-byte tag
 // nonce = direction, 0, 0, 0, counter LE; additional data = the 10 clear header bytes.
 // The counter never repeats for one key and direction, and the receiver rejects replays.
 constexpr uint8_t envelope_magic = 0xD7;
 constexpr size_t envelope_header = 10, envelope_tag = 16, envelope_overhead = envelope_header + envelope_tag;
 constexpr uint8_t to_client = 1, to_host = 2;
-// Client -> host over the client's second network (cellular next to Wi-Fi, docs/自研传输层设计.md):
-// its own nonce/counter space, so the host tells the two paths apart and keeps one replay window each.
-constexpr uint8_t to_host_alt = 3;
 
 struct EnvelopeHeader { uint8_t direction; uint64_t counter; };
 inline std::array<uint8_t, envelope_header> envelope_head(uint8_t direction, uint64_t counter) {
@@ -31,7 +28,7 @@ inline std::array<uint8_t, 12> envelope_nonce(uint8_t direction, uint64_t counte
   return n;
 }
 inline std::optional<EnvelopeHeader> decode_envelope_head(const uint8_t* p, size_t n) {
-  if (n < envelope_overhead || p[0] != envelope_magic || (p[1] != to_client && p[1] != to_host && p[1] != to_host_alt)) return std::nullopt;
+  if (n < envelope_overhead || p[0] != envelope_magic || (p[1] != to_client && p[1] != to_host)) return std::nullopt;
   uint64_t c = 0;
   for (int i = 0; i < 8; ++i) c |= uint64_t(p[2 + i]) << (8 * i);
   return EnvelopeHeader{p[1], c};

@@ -93,8 +93,14 @@ class MediaConnectionInstrumentation : Instrumentation() {
             val originalSession = field(app,"session") as RemoteSession
             val iceState = RemoteSession::class.java.getDeclaredMethod("handleIceState",org.webrtc.PeerConnection.IceConnectionState::class.java).apply { isAccessible=true }
             fun events() = (field(app,"connectionDiagnostics") as ConnectionDiagnostics).snapshot()
-            // The public host offers a TCP-relayed backup; a media path loss then moves media to TCP.
-            await(20000) { events().contains("BACKUP_INPUT OPEN") }
+            val history = (field(app,"connectionDiagnostics") as ConnectionDiagnostics).recentLines(240)
+            check(history.count { it.contains("PEER_CREATED topology=relay") } == 1) { events() }
+            check(history.count { it.contains("VIDEO_SELECTED carrier=") } == 1) { events() }
+            check(events().contains("MODE RELAY_ONLY")) { events() }
+            check(history.none { it.contains("BACKUP_") || it.contains("MEDIA_SWITCH") }) { events() }
+            val carrier = if (history.any { it.contains("VIDEO_SELECTED carrier=rdpt") }) "rdpt" else "webrtc"
+            sendStatus(1, Bundle().apply { putString("stream", "TRANSPORT peer_connections=1 topology=relay carrier=$carrier\n") })
+            // A transient interruption recovers on the same original relay connection.
             main { iceState.invoke(originalSession,org.webrtc.PeerConnection.IceConnectionState.DISCONNECTED) }
             SystemClock.sleep(300)
             main {
@@ -106,23 +112,6 @@ class MediaConnectionInstrumentation : Instrumentation() {
                 check(field(app,"session") === originalSession) { "A stale ICE timeout closed the recovered session" }
                 check(events().contains("ICE_RECOVERED"))
             }
-            await(20000) { events().contains("MEDIA_SWITCHED tcp") }
-            fun renderedAfterSwitch() {
-                val before=frames.get();framePending.set(false)
-                repeat(40) {
-                    if (frames.get() > before) return
-                    main { (field(app,"surface") as SurfaceViewRenderer).addFrameListener({ bitmap -> if (bitmap != null) { frames.incrementAndGet(); bitmap.recycle() } }, 0.1f) }
-                    SystemClock.sleep(250)
-                }
-                error("No video after media path switch: ${events()}")
-            }
-            renderedAfterSwitch()
-            await { ui.metrics.text.toString().contains("中继·TCP") }
-            val switchMedia = RemoteSession::class.java.getDeclaredMethod("switchMedia",String::class.java,String::class.java).apply { isAccessible=true }
-            main { switchMedia.invoke(originalSession,"udp","test") }
-            await(20000) { events().contains("MEDIA_SWITCHED udp") }
-            renderedAfterSwitch()
-            check(!events().contains("MEDIA_SWITCH_FAILED")) { events() }
             await { (field(app,"connectionDiagnostics") as ConnectionDiagnostics).snapshot().contains("CLIPBOARD_OPEN") }
             // The synthetic host sends one 24x24 cursor image after the client subscribes.
             await { (field(app,"cursor") as CursorView).let { it.image?.width==24 && it.bitmap!=null } }
@@ -363,8 +352,7 @@ class MediaConnectionInstrumentation : Instrumentation() {
             // only direct calls to Activity or a virtual shortcut helper.
             for(code in listOf(KeyEvent.KEYCODE_A,KeyEvent.KEYCODE_B,KeyEvent.KEYCODE_C,KeyEvent.KEYCODE_1,KeyEvent.KEYCODE_2,KeyEvent.KEYCODE_3,KeyEvent.KEYCODE_SPACE,KeyEvent.KEYCODE_ENTER,KeyEvent.KEYCODE_DEL,KeyEvent.KEYCODE_ESCAPE)) sendKeyDownUpSync(code)
             SystemClock.sleep(350)
-            // Without the backup, a lost media path still ends within the short grace period.
-            main { RemoteSession::class.java.getDeclaredMethod("dropBackup").apply { isAccessible=true }.invoke(originalSession) }
+            // A continuous interruption closes the original session within its fixed grace period.
             main { iceState.invoke(originalSession,org.webrtc.PeerConnection.IceConnectionState.DISCONNECTED) }
             SystemClock.sleep(2000)
             main { iceState.invoke(originalSession,org.webrtc.PeerConnection.IceConnectionState.DISCONNECTED) }
@@ -377,7 +365,7 @@ class MediaConnectionInstrumentation : Instrumentation() {
                 val diagnostics = field(app,"connectionDiagnostics") as ConnectionDiagnostics
                 sendStatus(1,Bundle().apply { putString("stream",diagnostics.snapshot() + "\n") })
             }
-            finish(Activity.RESULT_OK, Bundle().apply { putString("stream", "PASS: rendered=${frames.get()}, transient ICE recovery and bounded timeout, landscape/fullscreen, four-corner input, touch gestures, virtual chords, native IME, hardware Ctrl+C/Win+E/Alt+Tab/F11 through shortcut/pre-IME dispatch, captured deltas stay stable through stray/idle events, heartbeat and clean disconnect. Synthetic Windows peer records input only; no OS injection.") })
+            finish(Activity.RESULT_OK, Bundle().apply { putString("stream", "PASS: rendered=${frames.get()}, fixed relay, one original connection, fixed video selection, transient ICE recovery and bounded timeout, landscape/fullscreen, four-corner input, touch gestures, virtual chords, native IME, hardware Ctrl+C/Win+E/Alt+Tab/F11 through shortcut/pre-IME dispatch, captured deltas stay stable through stray/idle events, heartbeat and clean disconnect. Synthetic Windows peer records input only; no OS injection.") })
         } catch (e: Throwable) {
             val report = activity?.let { field(it,"connectionDiagnostics") as? ConnectionDiagnostics }?.snapshot().orEmpty()
             finish(Activity.RESULT_CANCELED, Bundle().apply { putString("stream", "FAIL: ${e.stackTraceToString()}\nLast status: $lastStatus\n$report") })

@@ -10,7 +10,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -41,13 +40,11 @@ type enrollmentConfig struct {
 	Server          string `json:"server"`
 	Pin             string `json:"pin"`
 	EnrollmentToken string `json:"enrollmentToken"`
-	RelayOnly       bool   `json:"relayOnly"`
 }
 type iceConfig struct {
-	URLs      []string `json:"urls"`
-	Username  string   `json:"username"`
-	Password  string   `json:"password"`
-	RelayOnly bool     `json:"relayOnly"`
+	URLs     []string `json:"urls"`
+	Username string   `json:"username"`
+	Password string   `json:"password"`
 	// RDPT relay entries ("ip:port"), on the TURN port (rdpt_relay.go). Older clients ignore it.
 	RdptRelay []string `json:"rdptRelay,omitempty"`
 }
@@ -106,6 +103,7 @@ type publicHub struct {
 	stateDir        string
 	rooms           map[string]*publicRoom
 	registry        *registry
+	diagCursors     map[string]diagCursor
 	turnMu          sync.Mutex
 	turnAllocations map[turnAllocationKey]struct{}
 }
@@ -147,83 +145,7 @@ func (h *publicHub) handler() http.Handler {
 			return
 		}
 		if r.URL.Path == "/v1/diag-log" {
-			token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if r.Method == http.MethodPost {
-				authorizedRequest := authorized(r, h.config.EnrollmentToken) || h.registry != nil && h.registry.validLogin(token) || h.validDiagRoomToken(token) || h.validDiagRoomToken(r.URL.Query().Get("token"))
-				if !authorizedRequest {
-					http.Error(w, "Unauthorized", http.StatusUnauthorized)
-					return
-				}
-				if h.stateDir == "" {
-					http.Error(w, "Diagnostic log storage unavailable", http.StatusServiceUnavailable)
-					return
-				}
-				data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
-				if err != nil {
-					var maxBytesErr *http.MaxBytesError
-					if errors.As(err, &maxBytesErr) {
-						http.Error(w, "Diagnostic log too large", http.StatusRequestEntityTooLarge)
-					} else {
-						http.Error(w, "Invalid diagnostic log", http.StatusBadRequest)
-					}
-					return
-				}
-				var input struct {
-					Source string   `json:"source"`
-					Device string   `json:"device"`
-					Lines  []string `json:"lines"`
-				}
-				if err := json.Unmarshal(data, &input); err != nil {
-					http.Error(w, "Invalid diagnostic log", http.StatusBadRequest)
-					return
-				}
-				if len(input.Lines) > viewerLogLines {
-					input.Lines = input.Lines[len(input.Lines)-viewerLogLines:]
-				}
-				if err := appendDiagLog(h.stateDir, input.Source, input.Device, input.Lines, time.Now()); err != nil {
-					http.Error(w, "Diagnostic log write failed", http.StatusInternalServerError)
-					return
-				}
-				for _, line := range input.Lines {
-					clean := scrubViewerLine(line)
-					if diagnosticEvent(clean) {
-						log.Printf("DIAG_EVENT source=%s line=%s", safeDiagLabel(input.Source, 32), clean)
-					}
-				}
-				w.WriteHeader(http.StatusNoContent)
-				return
-			}
-			if r.Method == http.MethodGet {
-				if !authorized(r, h.config.EnrollmentToken) && !(h.registry != nil && h.registry.validLogin(token)) {
-					http.Error(w, "Unauthorized", http.StatusUnauthorized)
-					return
-				}
-				if h.stateDir == "" {
-					http.Error(w, "Diagnostic log storage unavailable", http.StatusServiceUnavailable)
-					return
-				}
-				count := 200
-				if raw := r.URL.Query().Get("lines"); raw != "" {
-					if parsed, err := strconv.Atoi(raw); err == nil {
-						count = parsed
-					}
-				}
-				if count < 1 {
-					count = 1
-				}
-				if count > 1000 {
-					count = 1000
-				}
-				body, err := readDiagLogTail(h.stateDir, count, time.Now())
-				if err != nil {
-					http.Error(w, "Diagnostic log read failed", http.StatusInternalServerError)
-					return
-				}
-				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-				_, _ = io.WriteString(w, body)
-				return
-			}
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			h.diagLog(w, r)
 			return
 		}
 		if r.URL.Path == "/v1/register" && r.Method == "POST" {

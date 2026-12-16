@@ -1,4 +1,4 @@
-param([switch]$Android, [switch]$Windows, [switch]$CoreOnly, [switch]$Offline, [string]$InnoCompiler, [ValidateSet('x64','arm64')][string]$Arch = 'x64')
+param([switch]$Android, [switch]$Windows, [switch]$CoreOnly, [switch]$Offline, [switch]$PublicRelease, [string]$InnoCompiler, [ValidateSet('x64','arm64')][string]$Arch = 'x64')
 $ErrorActionPreference = 'Stop'
 # When the build's error output is captured by a caller (tools\autobuild.ps1), progress that cargo,
 # Gradle and others print on stderr reaches the caller as PowerShell error records and stops it.
@@ -13,6 +13,17 @@ if ([Console]::IsErrorRedirected) {
 }
 $projectRoot = Split-Path -Parent $PSScriptRoot
 Set-Location -LiteralPath $projectRoot
+if ($PublicRelease) {
+    foreach ($asset in @('services/signal/desktop/default-server.json', 'apps/android/app/src/main/assets/default-server.json')) {
+        $defaultConfig = Get-Content -LiteralPath $asset -Raw | ConvertFrom-Json
+        $configFields = @($defaultConfig.PSObject.Properties.Name)
+        if ($configFields.Count -ne 2 -or 'server' -notin $configFields -or 'pin' -notin $configFields -or
+            $defaultConfig.server -cne '' -or $defaultConfig.pin -cne '') {
+            throw "Public releases require an empty server and pin in $asset"
+        }
+    }
+    Write-Output 'Public release uses empty server configuration and excludes default-server.local.json'
+}
 if (-not $Android -and -not $Windows -and -not $CoreOnly) { $Android = $true; $Windows = $true }
 function Invoke-Checked([scriptblock]$Command) { & $Command; if ($LASTEXITCODE -ne 0) { throw "Build command failed ($LASTEXITCODE)" } }
 if ($Windows -or $Android) {
@@ -97,7 +108,7 @@ if ($Windows) {
     $desktopServerAsset = Join-Path $projectRoot 'services/signal/desktop/default-server.json'
     $localDesktopConfig = Join-Path $projectRoot 'default-server.local.json'
     $savedDesktopServer = $null
-    if (Test-Path -LiteralPath $localDesktopConfig) {
+    if (-not $PublicRelease -and (Test-Path -LiteralPath $localDesktopConfig)) {
         $savedDesktopServer = [System.IO.File]::ReadAllBytes($desktopServerAsset)
         Copy-Item -LiteralPath $localDesktopConfig -Destination $desktopServerAsset -Force
     }
@@ -168,7 +179,7 @@ if ($Android) {
     $defaultServerAsset = Join-Path $projectRoot 'apps/android/app/src/main/assets/default-server.json'
     $localServerConfig = Join-Path $projectRoot 'default-server.local.json'
     $savedDefaultServer = $null
-    if (Test-Path -LiteralPath $localServerConfig) {
+    if (-not $PublicRelease -and (Test-Path -LiteralPath $localServerConfig)) {
         $savedDefaultServer = [System.IO.File]::ReadAllBytes($defaultServerAsset)
         Copy-Item -LiteralPath $localServerConfig -Destination $defaultServerAsset -Force
     }
@@ -196,18 +207,5 @@ if ($Android) {
 }
 if ($Windows -or $Android) {
     if ($installArtifacts.Count -eq 0) { throw 'No install packages were produced for the selected build targets' }
-    $manifest = [pscustomobject]@{ product = 'VeloDesk'; generatedAtUtc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'); packages = @($installArtifacts) }
-    $manifest | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 output/SHA256.json
-    $instructions = [System.Collections.Generic.List[string]]::new()
-    $instructions.Add('# VeloDesk manual installation packages')
-    $instructions.Add('')
-    $instructions.Add('Install only the package matching your device. SHA-256 hashes are recorded in SHA256.json.')
-    $instructions.Add('')
-    foreach ($package in $installArtifacts) {
-        $instructions.Add("- $($package.platform) $($package.architecture) $($package.packageType): $($package.file)")
-    }
-    $instructions.Add('')
-    $instructions.Add('Windows setup installs VeloDesk. Android users can open the release APK on the device and approve installation when Android prompts.')
-    $instructions | Set-Content -Encoding utf8 output/INSTALL-MANUALLY.txt
-    Get-Content output/INSTALL-MANUALLY.txt
+    & (Join-Path $PSScriptRoot 'write-release-manifest.ps1')
 }

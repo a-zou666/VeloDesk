@@ -152,6 +152,7 @@ pub struct Stats {
     pub relayed: bool,
 }
 pub struct Shared {
+    diagnostics_upload: crate::diagnostics::Upload,
     pub frame: Mutex<Option<Frame>>,
     pub state: Mutex<Option<(u32, String)>>,
     pub stats: Mutex<Option<Stats>>,
@@ -165,6 +166,7 @@ unsafe fn shared<'a>(u: *mut c_void) -> &'a Shared {
     unsafe { &*(u.cast::<Shared>()) }
 }
 unsafe extern "C" fn on_state(u: *mut c_void, s: u32, e: Bytes) {
+    unsafe { shared(u) }.diagnostics_upload.record(format!("VIEWER_STATE state={s}"), true);
     let data = unsafe { e.owned() };
     let value = String::from_utf8(data).unwrap_or_else(|_| "core 返回无效错误文本".into());
     *unsafe { shared(u) }.state.lock().expect("state mutex") = Some((s, value));
@@ -210,6 +212,12 @@ unsafe extern "C" fn on_clipboard(u: *mut c_void, b: Bytes) {
 unsafe extern "C" fn on_stats(u: *mut c_void, b: *const CStats) {
     let b = unsafe { &*b };
     let s = unsafe { shared(u) };
+    s.diagnostics_upload.record(format!(
+        "VIEWER_MEDIA_SAMPLE rtt_ms={} fps={} mbps={} jitter_ms={} decode_ms={} input_ms={} lost={} packets={} dropped={} received={} presented={} width={} height={} path={}",
+        crate::diagnostics::metric(b.rtt), crate::diagnostics::metric(b.fps), crate::diagnostics::metric(b.mbps),
+        crate::diagnostics::metric(b.jitter), crate::diagnostics::metric(b.decode), crate::diagnostics::metric(b.input),
+        b.lost,b.packets,b.dropped,b.received,b.presented,b.width,b.height,if b.relayed!=0 {"relay"} else {"unknown"}
+    ), false);
     let path = String::from_utf8(unsafe { b.path.owned() }).expect("core UTF-8 path");
     let diagnostics =
         String::from_utf8(unsafe { b.diagnostics.owned() }).expect("core UTF-8 diagnostics");
@@ -245,10 +253,11 @@ pub struct Manager {
     owner: Option<thread::JoinHandle<()>>,
 }
 impl Manager {
-    pub fn start(bridge: Bridge, info: Value, quality: String, view_only: bool, audio_enabled: bool) -> Self {
+    pub fn start(bridge: Bridge, info: Value, quality: String, view_only: bool, audio_enabled: bool, diagnostics_upload: crate::diagnostics::Upload) -> Self {
         let (tx, rx) = mpsc::channel();
         let (signals, signal_rx) = mpsc::channel();
         let shared = Arc::new(Shared {
+            diagnostics_upload: diagnostics_upload.clone(),
             frame: Mutex::new(None),
             state: Mutex::new(None),
             stats: Mutex::new(None),
@@ -365,6 +374,7 @@ impl Manager {
             unsafe {
                 rpv_destroy(session);
             }
+            diagnostics_upload.finish();
             if let Err(e) = disconnect_bridge
                 .call(&serde_json::json!({"action":"disconnect","handle":disconnect_handle}))
             {

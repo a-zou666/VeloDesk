@@ -69,11 +69,9 @@ impl InfoPanel {
 
 /// Automatic recovery after the viewer core gives up on a session.
 ///
-/// The core already rides out short ICE drops (3 s, or 60 s while the TCP backup carries input).
-/// When it still reports a failure, a session that had been working is rebuilt over the same
-/// authenticated handle with a short back-off, so a Wi-Fi hand-over, sleep/wake or a router
-/// restart does not leave the user at a dead window. A session that never connected, a
-/// takeover by another device, or a credential/authorization error is shown to the user instead.
+/// When a previously working session reports a transient failure, rebuild it over the same
+/// authenticated handle with a short back-off. A session that never connected, a takeover by
+/// another device, an authorization error, or a failed compatibility resume is shown to the user.
 pub const RECONNECT_DELAYS_MS: [u64; 6] = [1000, 2000, 3000, 5000, 8000, 10000];
 /// Connected this long without a failure: the next failure starts a fresh back-off series.
 pub const RECONNECT_STABLE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -81,10 +79,11 @@ pub const RECONNECT_STABLE: std::time::Duration = std::time::Duration::from_secs
 pub const RECONNECT_STUCK: std::time::Duration = std::time::Duration::from_secs(12);
 
 pub fn reconnect_allowed(reason: &str) -> bool {
-    // The last four never change on a rebuild: host without RDPT, a refusing host, no UDP at all.
-    const TERMINAL: [&str; 14] = [
+    // These failures cannot improve by immediately repeating the same session negotiation.
+    const TERMINAL: [&str; 15] = [
         "接管", "验证", "凭证", "授权", "(401)", "(403)", "(404)", "(410)", "颜色转换", "诊断日志",
         "不支持抗丢包线路", "拒绝了抗丢包线路", "屏蔽了 UDP", "无法创建 UDP 通道",
+        "兼容连接未能建立",
     ];
     !TERMINAL.iter().any(|t| reason.contains(t))
 }
@@ -217,6 +216,7 @@ mod tests {
         r.connected(t0);
         assert_eq!(r.failed(t0, "会话已被另一台设备接管"), None);
         assert_eq!(r.failed(t0, "连接失败 (404)，请确认电脑正在共享且没有其他连接"), None);
+        assert_eq!(r.failed(t0, "抗丢包线路持续异常，兼容连接未能建立，请检查网络后手动重试。"), None);
         assert!(r.failed(t0, "信令请求失败：offer").is_some());
         assert!(reconnect_allowed("连接超时，请确认远端正在共享且没有其他连接"));
     }
@@ -235,10 +235,10 @@ mod tests {
     }
 
     #[test]
-    fn sixty_seconds_of_metrics_and_path_switches_open_nothing() {
+    fn sixty_seconds_of_relay_metrics_open_nothing() {
         let mut info = InfoPanel::new();
         for tick in 0..=600 {
-            let path = if (tick / 60) % 2 == 0 { "udp" } else { "tcp" };
+            let path = "relay";
             let rtt = match tick % 3 {
                 0 => 35.0,
                 1 => 140.0,

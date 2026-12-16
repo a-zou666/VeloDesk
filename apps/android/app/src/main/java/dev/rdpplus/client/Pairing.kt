@@ -21,9 +21,8 @@ class Pairing(link: String, private val diagnostics: ConnectionDiagnostics? = nu
     private val base: String
     private val key: String
     private val context: SSLContext
-    private val room: String?
-    val relayOnly: Boolean
-    val isPublic: Boolean get() = room != null
+    private val room: String
+    private val diagnosticScope: String
     init {
         val uri = URI(link.trim())
         require(uri.scheme == "rdpplus" && uri.host == "pair") { "请粘贴 Windows 端生成的完整连接链接" }
@@ -38,12 +37,13 @@ class Pairing(link: String, private val diagnostics: ConnectionDiagnostics? = nu
         require(port in 1..65535)
         key = values["key"] ?: error("缺少配对密钥")
         require(key.matches(Regex("[A-Za-z0-9_-]{43}"))) { "配对密钥不完整" }
-        room = values["room"]
-        require(room == null || room.matches(Regex("[A-Za-z0-9_-]{43}"))) { "公网会话标识不完整" }
-        relayOnly = values["relay"] == "1"
+        room = values["room"] ?: error("请使用电脑端生成的服务器连接链接")
+        require(room.matches(Regex("[A-Za-z0-9_-]{43}"))) { "公网会话标识不完整" }
         require(values["view"] != "1") { "手机画面分享已取消，请使用电脑端控制链接" }
         val pin = values["pin"] ?: error("缺少证书指纹")
         require(pin.matches(Regex("[a-fA-F0-9]{64}"))) { "证书指纹不完整" }
+        diagnosticScope = MessageDigest.getInstance("SHA-256").digest((host + ":" + port + "|" + pin.lowercase(java.util.Locale.ROOT)).toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
         val expected = pin.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         val trust = object : X509TrustManager {
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
@@ -58,10 +58,11 @@ class Pairing(link: String, private val diagnostics: ConnectionDiagnostics? = nu
         context = SSLContext.getInstance("TLS").apply { init(null, arrayOf<TrustManager>(trust), SecureRandom()) }
         base = "https://$host:$port"
     }
+    /** Server isolation key for durable diagnostics. It contains no pairing capability. */
+    internal fun diagnosticScope() = diagnosticScope
     /** [rdptRelay]: RDPT relay entries "ip:port" (services/signal/rdpt_relay.go); absent on older servers. */
     data class Ice(val urls: List<String>, val username: String, val password: String, val rdptRelay: List<String> = emptyList())
-    fun ice(budgetMs: Long = Long.MAX_VALUE): Ice? {
-        if (!isPublic) return null
+    fun ice(budgetMs: Long = Long.MAX_VALUE): Ice {
         val (code, body) = request("GET", "/v1/ice", budgetMs = budgetMs)
         if (code != 200) throw SignalHttpException(code)
         val json = JSONObject(body); val urls = json.getJSONArray("urls")
@@ -70,11 +71,11 @@ class Pairing(link: String, private val diagnostics: ConnectionDiagnostics? = nu
         val relay = json.optJSONArray("rdptRelay")?.let { r -> (0 until minOf(r.length(), 2)).map { r.optString(it) }.filter { it.isNotEmpty() && it.length < 64 } } ?: emptyList()
         return Ice(addresses,json.getString("username"),json.getString("password"),relay)
     }
-    fun request(method: String, path: String, text: String? = null, budgetMs: Long = Long.MAX_VALUE): Pair<Int, String> {
+    fun request(method: String, path: String, text: String? = null, budgetMs: Long = Long.MAX_VALUE, contentType: String = "application/sdp"): Pair<Int, String> {
         if (budgetMs <= 0) throw java.net.SocketTimeoutException()
         val started = System.nanoTime()
         var result = "exception=unknown"
-        val remotePath = if (room == null) path else path + (if ('?' in path) "&" else "?") + "room=$room"
+        val remotePath = path + (if ('?' in path) "&" else "?") + "room=$room"
         val c = URL(base + remotePath).openConnection() as HttpsURLConnection
         c.sslSocketFactory = context.socketFactory
         // Identity is the exact certificate pinned by the out-of-band pairing link.
@@ -82,11 +83,11 @@ class Pairing(link: String, private val diagnostics: ConnectionDiagnostics? = nu
         val timeout = minOf(REQUEST_TIMEOUT_MS.toLong(), maxOf(1, budgetMs / 2)).toInt()
         c.connectTimeout = timeout; c.readTimeout = timeout
         c.instanceFollowRedirects = false
-        c.requestMethod = method; c.setRequestProperty("Authorization", "Bearer ${if(isPublic) SdpAuth.capability(key) else key}")
-        c.setRequestProperty("Content-Type", "application/sdp")
+        c.requestMethod = method; c.setRequestProperty("Authorization", "Bearer ${SdpAuth.capability(key)}")
+        c.setRequestProperty("Content-Type", contentType)
         try {
             if (text != null) {
-                val body = if (isPublic && method == "POST" && path == "/v1/offer") SdpAuth.seal(key,"offer",SdpAuth.nonce(),text) else text
+                val body = if (method == "POST" && path == "/v1/offer") SdpAuth.seal(key,"offer",SdpAuth.nonce(),text) else text
                 c.doOutput = true; c.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             }
             val status = c.responseCode
@@ -100,7 +101,7 @@ class Pairing(link: String, private val diagnostics: ConnectionDiagnostics? = nu
                 }; out.toByteArray()
             } ?: byteArrayOf()
             var body = String(bytes, Charsets.UTF_8)
-            if (isPublic && status == 200 && method == "GET" && path.startsWith("/v1/answer?id=")) {
+            if (status == 200 && method == "GET" && path.startsWith("/v1/answer?id=")) {
                 body = SdpAuth.open(key,"answer",path.substringAfter("id="),body)
             }
             return status to body

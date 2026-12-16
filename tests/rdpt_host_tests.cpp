@@ -14,16 +14,85 @@
 #include <thread>
 #include <vector>
 #include "api/make_ref_counted.h"
+#include "api/peer_connection_interface.h"
 #include "api/video/i420_buffer.h"
 #include "api/video/video_frame.h"
 #include "api/video_codecs/builtin_video_encoder_factory.h"
 #include "media/base/video_broadcaster.h"
 #include "rtc_base/time_utils.h"
 #include "rdpt_host.hpp"
+#include "ice_config.hpp"
 #include "rdpplus/rdpt/receiver.hpp"
+#include "rdpplus/scale_ladder.hpp"
 #define CHECK(value) do { if (!(value)) { std::fprintf(stderr, "Failed %s:%d: %s\n", __FILE__, __LINE__, #value); std::exit(1); } } while (0)
 using namespace rdpplus::rdpt;
 #include "rdpt_test_relay.hpp"
+
+static void relay_config_tests() {
+  const auto relay_config=[](const std::string& first,const std::string& second) {
+    return "rdpplus-ice-v1\n"+first+"\n"+second+"\nuser\npassword\nrelay\n";
+  };
+  const std::string udp="turn:203.0.113.7:3478?transport=udp",tcp="turn:203.0.113.7:3478?transport=tcp";
+  const std::string base=relay_config(udp,tcp);
+  auto config=IceConfig::parse(base);
+  CHECK(config.urls==std::vector<std::string>({udp,tcp}));
+  CHECK(config.username=="user"&&config.password=="password");
+  CHECK(config.allows_rdpt_relay({"203.0.113.7",3478}));
+  CHECK(!config.allows_rdpt_relay({"203.0.113.8",3478}));
+  CHECK(!config.allows_rdpt_relay({"2001:db8::7",3478}));
+  CHECK(!config.allows_rdpt_relay({"203.0.113.7",3479}));
+  config=IceConfig::parse(base+"rdpt-relay 203.0.113.7:3478\nrdpt-relay [2001:0db8:0:0:0:0:0:7]:3478\n");
+  CHECK(config.rdpt_relays.size()==2);
+  CHECK(config.allows_rdpt_relay({"2001:db8::7",3478}));
+  CHECK(!config.allows_rdpt_relay({"2001:db8::8",3478}));
+  auto rejects=[](const std::string& text) {
+    try { IceConfig::parse(text); return false; }
+    catch(const std::runtime_error&) { return true; }
+  };
+  auto tcp_only=IceConfig::parse(relay_config(tcp,tcp));
+  CHECK(tcp_only.urls==std::vector<std::string>({tcp}));
+  CHECK(tcp_only.rdpt_relays.empty());
+  CHECK(!tcp_only.allows_rdpt_relay({"203.0.113.7",3478}));
+  webrtc::PeerConnectionInterface::RTCConfiguration tcp_rtc;tcp_only.apply(tcp_rtc);
+  CHECK(tcp_rtc.type==webrtc::PeerConnectionInterface::kRelay&&tcp_rtc.servers.size()==1);
+  CHECK(tcp_rtc.servers[0].urls==tcp_only.urls&&tcp_rtc.servers[0].username=="user"&&tcp_rtc.servers[0].password=="password");
+  tcp_only=IceConfig::parse(relay_config(tcp,"turn:[2001:db8::7]:5349?transport=tcp"));
+  CHECK(tcp_only.urls.size()==2&&tcp_only.rdpt_relays.empty());
+  auto mixed=IceConfig::parse(relay_config(tcp,"turn:[2001:0db8:0:0:0:0:0:7]:5349?transport=udp"));
+  CHECK(mixed.rdpt_relays.size()==1&&mixed.allows_rdpt_relay({"2001:db8::7",5349}));
+  CHECK(!mixed.allows_rdpt_relay({"203.0.113.7",3478}));
+  mixed=IceConfig::parse(relay_config(udp,"turn:[2001:db8::7]:5349?transport=udp"));
+  CHECK(mixed.rdpt_relays.size()==2&&mixed.allows_rdpt_relay({"203.0.113.7",3478})&&mixed.allows_rdpt_relay({"2001:db8::7",5349}));
+  mixed=IceConfig::parse(relay_config(tcp,tcp)+"rdpt-relay 203.0.113.8:3479\n");
+  CHECK(mixed.rdpt_relays.size()==1&&mixed.allows_rdpt_relay({"203.0.113.8",3479}));
+  CHECK(!mixed.allows_rdpt_relay({"203.0.113.7",3478}));
+  // TURN defaults to UDP and port 3478 when these optional fields are absent.
+  mixed=IceConfig::parse(relay_config("turn:203.0.113.7","turn:[2001:db8::7]?transport=tcp"));
+  CHECK(mixed.rdpt_relays.size()==1&&mixed.allows_rdpt_relay({"203.0.113.7",3478}));
+  for(const auto& invalid:std::vector<std::string>{
+      "stun:203.0.113.7:3478", "turns:203.0.113.7:5349?transport=tcp",
+      "turn:relay.example.com:3478?transport=tcp", "turn:203.0.113.999:3478?transport=udp",
+      "turn:203.0.113.7:0?transport=tcp", "turn:203.0.113.7:65536?transport=udp",
+      "turn:203.0.113.7:-1?transport=tcp", "turn:203.0.113.7:3478junk?transport=udp",
+      "turn:203.0.113.7:3478?transport=quic", "turn:203.0.113.7:3478?transport=",
+      "turn:203.0.113.7:3478?transport=udp&transport=tcp", "turn:203.0.113.7:3478?transport=tcp#fragment",
+      "turn:203.0.113.7:3478?Transport=udp", "turn:203.0.113.7:3478?",
+      "turn:[2001:db8::7:3478?transport=tcp", "turn:2001:db8::7:3478?transport=udp",
+      "turn:[2001:db8::invalid]:3478?transport=tcp", "turn:[203.0.113.7]:3478?transport=udp",
+      "turn:user@203.0.113.7:3478?transport=tcp", "turn:203.0.113.7:3478 ?transport=udp",
+      "turn:203.0.113.7:3478/path?transport=tcp", "turn:203.0.113.7:3478\t?transport=udp",
+      std::string("turn:203.0.113.7")+std::string(1,'\0')+":3478?transport=tcp"}) {
+    CHECK(rejects(relay_config(invalid,tcp)));
+    CHECK(rejects(relay_config(udp,invalid)));
+  }
+  CHECK(rejects(base+"rdpt-relay [::ffff:invalid]:3478\n"));
+  CHECK(rejects(base+"rdpt-relay relay.example.com:3478\n"));
+  CHECK(rejects(base+"rdpt-relay [2001:db8::7]:3478\nrdpt-relay [2001:db8::8]:3478\n"));
+  CHECK(rejects(base+"cand 192.168.1.1 3478\n"));
+  CHECK(rejects(base.substr(0,base.size()-6)+"all\n"));
+  webrtc::PeerConnectionInterface::RTCConfiguration rtc;config.apply(rtc);
+  CHECK(rtc.type==webrtc::PeerConnectionInterface::kRelay&&rtc.servers.size()==1);
+}
 
 static void admission_tests() {
   EncoderProgress progress;
@@ -68,31 +137,103 @@ static void admission_tests() {
 
 static void resolution_budget_tests() {
   constexpr double clarity_bpp = 0.028;
+  using rdpt_host_detail::ResolutionFloor;
+  const auto default_floor = rdpt_host_detail::parse_resolution_floor("1280x800");
+  CHECK(default_floor && default_floor->width == 1280 && default_floor->height == 800);
+  const auto normalized_floor = rdpt_host_detail::parse_resolution_floor("1279X799");
+  CHECK(normalized_floor && normalized_floor->width == 1280 && normalized_floor->height == 800);
+  CHECK(!rdpt_host_detail::parse_resolution_floor("0x800"));
+  CHECK(!rdpt_host_detail::parse_resolution_floor("1920x1080x2"));
+  CHECK(!rdpt_host_detail::parse_resolution_floor("1920x1080 "));
+  CHECK(!rdpt_host_detail::parse_resolution_floor("16385x720"));
+
   const auto healthy = rdpt_host_detail::adapt_resolution(1280, 720, 4000000, 60, clarity_bpp);
   CHECK(healthy.first == 1280 && healthy.second == 720);
+  CHECK(healthy.floor_width == 1280 && healthy.floor_height == 720 && !healthy.at_floor);
   CHECK(rdpt_host_detail::clarity_bpp_for_queue(clarity_bpp, 0) == clarity_bpp);
   const double queued_bpp = rdpt_host_detail::clarity_bpp_for_queue(clarity_bpp, 160);
   CHECK(queued_bpp > clarity_bpp);
-  const auto queued = rdpt_host_detail::adapt_resolution(1280, 720, 2500000, 60, queued_bpp);
-  CHECK(queued.first < 1280 && queued.second < 720);
+  const auto queued = rdpt_host_detail::adapt_resolution(2560, 1440, 2500000, 60, queued_bpp);
+  CHECK(queued.first >= 1280 && queued.second >= 720);
   CHECK(rdpt_host_detail::clarity_bpp_for_queue(clarity_bpp, 1000) == clarity_bpp * 4.0);
 
   const auto weak = rdpt_host_detail::adapt_resolution(1280, 720, 180000, 10, clarity_bpp);
-  CHECK(weak.first < 1280 && weak.second < 720);
+  CHECK(weak.first == 1280 && weak.second == 720 && weak.at_floor);
   CHECK((weak.first & 1) == 0 && (weak.second & 1) == 0);
-  CHECK(double(weak.first) * weak.second * clarity_bpp * 10 <= 180000);
+  CHECK(double(weak.first) * weak.second * clarity_bpp * 10 > 180000); // floor is honored when the budget is insufficient
 
   const auto recovered = rdpt_host_detail::adapt_resolution(1280, 720, 1200000, 30, clarity_bpp);
   CHECK(recovered.first >= weak.first && recovered.second >= weak.second);
-}
+  CHECK(!recovered.at_floor);
 
-static void direct_candidate_tests() {
-  const std::vector<Candidate> mapped = {
-      {"198.51.100.7", 41000}, {"2001:db8::7", 41000}, {"198.51.100.7", 41000}};
-  const auto paths = rdpt_host_detail::direct_candidates(mapped);
-  CHECK(paths.size() == 2);
-  CHECK(paths[0].ip == "198.51.100.7");
-  CHECK(paths[1].ip == "2001:db8::7");
+  const auto landscape = rdpt_host_detail::adapt_resolution(2560, 1600, 100000, 10, clarity_bpp);
+  CHECK(landscape.first == 1280 && landscape.second == 800 && landscape.at_floor);
+  const auto widescreen = rdpt_host_detail::adapt_resolution(2560, 1440, 100000, 10, clarity_bpp);
+  CHECK(widescreen.first == 1280 && widescreen.second == 720 && widescreen.at_floor);
+  const auto portrait = rdpt_host_detail::adapt_resolution(1600, 2560, 100000, 10, clarity_bpp);
+  CHECK(portrait.first == 800 && portrait.second == 1280 && portrait.at_floor);
+  const auto ultrawide = rdpt_host_detail::adapt_resolution(3440, 1440, 100000, 10, clarity_bpp);
+  CHECK(ultrawide.first == 1280 && ultrawide.second >= 536 && ultrawide.second <= 538 && ultrawide.at_floor);
+  const auto super_ultrawide = rdpt_host_detail::adapt_resolution(5120, 1440, 100000, 10, clarity_bpp);
+  CHECK(super_ultrawide.first == 1280 && super_ultrawide.second == 360 && super_ultrawide.at_floor);
+  const auto tall_portrait = rdpt_host_detail::adapt_resolution(360, 1280, 100000, 10, clarity_bpp);
+  CHECK(tall_portrait.first == 360 && tall_portrait.second == 1280 && tall_portrait.at_floor);
+  const auto small_source = rdpt_host_detail::adapt_resolution(800, 600, 100000, 10, clarity_bpp);
+  CHECK(small_source.first == 800 && small_source.second == 600 && small_source.at_floor);
+  const auto tiny_source = rdpt_host_detail::adapt_resolution(640, 360, 100000, 10, clarity_bpp);
+  CHECK(tiny_source.first == 640 && tiny_source.second == 360 && !tiny_source.at_floor);
+  const auto odd_source = rdpt_host_detail::adapt_resolution(1919, 1079, 4000000, 60, clarity_bpp);
+  CHECK(odd_source.first == 1918 && odd_source.second == 1078 && !odd_source.at_floor);
+  const auto odd_fit = rdpt_host_detail::fit_even_resolution(1919, 1079, 1281, 721);
+  CHECK(odd_fit.first == 1280 && odd_fit.second == 720);
+
+  const auto default_box = *default_floor;
+  auto scale_size = [](int w, int h, int level) {
+    return std::pair{rdpplus::ScaleLadder::width(w, level), rdpplus::ScaleLadder::width(h, level)};
+  };
+  CHECK(rdpt_host_detail::maximum_scale_level_at_resolution_floor(1280, 720, default_box, 0, 0,
+                                                                   rdpplus::ScaleLadder::levels,
+                                                                   [&](int level) { return scale_size(1280, 720, level); }) == 0);
+  CHECK(rdpt_host_detail::maximum_scale_level_at_resolution_floor(1920, 1080, default_box, 0, 0,
+                                                                   rdpplus::ScaleLadder::levels,
+                                                                   [&](int level) { return scale_size(1920, 1080, level); }) == 2);
+  CHECK(rdpt_host_detail::maximum_scale_level_at_resolution_floor(1600, 900, default_box, 0, 0,
+                                                                   rdpplus::ScaleLadder::levels,
+                                                                   [&](int level) { return scale_size(1600, 900, level); }) == 1);
+  CHECK(rdpt_host_detail::maximum_scale_level_at_resolution_floor(800, 600, default_box, 0, 0,
+                                                                   rdpplus::ScaleLadder::levels,
+                                                                   [&](int level) { return scale_size(800, 600, level); }) == 0);
+  // With a software encoder envelope, the realizable floor clips to the
+  // capped source. A large configured value never causes an upscale.
+  const auto software_capped = rdpt_host_detail::adapt_resolution(1280, 720, 100000, 10, clarity_bpp,
+                                                                  ResolutionFloor{2560, 1440});
+  CHECK(software_capped.first == 1280 && software_capped.second == 720 && software_capped.at_floor);
+  CHECK(rdpt_host_detail::maximum_scale_level_at_resolution_floor(1600, 900, default_box, 1280, 720,
+                                                                   rdpplus::ScaleLadder::levels,
+                                                                   [&](int level) { return scale_size(1600, 900, level); }) == 1);
+
+  const auto custom = rdpt_host_detail::adapt_resolution(2560, 1600, 50000, 10, clarity_bpp, ResolutionFloor{640, 480});
+  CHECK(custom.first == 640 && custom.second == 400 && custom.at_floor);
+
+  // Below the floor's frame budget, resolution remains pinned while the
+  // existing admission gate suppresses stale frames and permits a resync.
+  for (const uint32_t very_low_rate : {100000u, 120000u, 180000u}) {
+    const auto pinned = rdpt_host_detail::adapt_resolution(2560, 1600, very_low_rate, 10, clarity_bpp);
+    CHECK(pinned.first == 1280 && pinned.second == 800 && pinned.at_floor);
+  }
+  rdpt_host_detail::FrameAdmission gate;
+  using Decision = rdpt_host_detail::FrameAdmission::Decision;
+  int waited = 0, resyncs = 0, admitted = 0;
+  const int64_t debt = rdpt_host_detail::FrameAdmission::delay_us(2500, 100000);
+  for (int64_t now = 0; now <= 850000; now += 16667) {
+    const auto decision = gate.check(now, debt, 10);
+    waited += decision == Decision::wait;
+    resyncs += decision == Decision::resync;
+    admitted += decision == Decision::encode || decision == Decision::resync;
+  }
+  CHECK(waited >= 50); // output cadence can fall below the nominal 10 fps floor
+  CHECK(resyncs == 1 && admitted == 1); // stale backlog is cleared once, without changing resolution
+  CHECK(gate.check(866667, 0, 10) == Decision::encode);
 }
 
 class Source : public webrtc::VideoSourceInterface<webrtc::VideoFrame> {
@@ -119,7 +260,6 @@ static std::string relay_only_phase() {
   Offer offer;
   for (int i = 0; i < 32; ++i) offer.key[size_t(i)] = uint8_t(i * 3 + 9);
   offer.session = 777;
-  offer.relay = true;
   for (int i = 0; i < 16; ++i) offer.relay_token[size_t(i)] = uint8_t(0x60 + i);
   offer.relays = {{"127.0.0.1", relay.port()}};
   std::mutex mutex;
@@ -130,18 +270,15 @@ static std::string relay_only_phase() {
     std::lock_guard lock(mutex);
     delivered += int(receiver.on_packet(link_now_us(), p, n).size());
   }));
-  offer.candidates = client.local_candidates(true);
   client.set_relay(offer.relays, offer.relay_token, relay_client, "100:room:client", "pw");
-  client.set_remote({});
   Source source;
-  RdptRelaySetup setup{offer.relays, "100:room:host", "pw", true};
-  RdptHost host(offer, &source, 60, 4000000, 12000000, {}, setup);
+  RdptRelaySetup setup{offer.relays, "100:room:host", "pw"};
+  RdptHost host(offer, &source, 60, 4000000, 12000000, setup);
   CHECK(host.open());
   std::optional<std::string> answer;
   for (int i = 0; i < 300 && !answer; ++i) { answer = host.take_answer(); std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
-  CHECK(answer && answer_relay(*answer));
-  auto cands = decode_answer(*answer);
-  CHECK(cands && cands->empty());  // nothing about the host's addresses leaves it
+  CHECK(answer && decode_answer(*answer));
+  CHECK(answer->find("cand ") == std::string::npos);  // nothing about the host's addresses leaves it
   for (int i = 0; i < 400 && !(client.locked() && host.locked()); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
   CHECK(client.locked() && host.locked() && host.relayed() && host.peer() == "relay4");
   host.start();
@@ -199,26 +336,27 @@ static std::string relay_only_phase() {
   CHECK(resumed >= 4);
   host.stop(); client.stop();
   char line[200];
-  std::snprintf(line, sizeof line, "RDPT_HOST_RELAY relay-only answer_cands=0 path=relay4 delivered=%d/120 relayed_datagrams=%d firewall=%s\n", moving, relay.forwarded(), firewall_rule_state().c_str());
+  std::snprintf(line, sizeof line, "RDPT_HOST_RELAY answer_cands=0 path=relay4 delivered=%d/120 relayed_datagrams=%d\n", moving, relay.forwarded());
   std::fputs(line, stdout);
   CHECK(moving >= 100);
-  const auto fw = firewall_rule_state();
-  CHECK(fw == "allowed" || fw == "missing" || fw == "off" || fw == "unknown");
   return line;
 }
 
 int main(int argc, char** argv) {
+  relay_config_tests();
   admission_tests();
   resolution_budget_tests();
-  direct_candidate_tests();
   const char* enc_pref = std::getenv("RDPPLUS_RDPT_ENCODER");
   const bool force_mf = enc_pref && (std::string(enc_pref) == "mf" || std::string(enc_pref) == "software");
   const bool expect_rfi = !force_mf && NvEncoder::available();
   if (!NvEncoder::available() && !MfH264Encoder::available()) { std::puts("RDPT_HOST_TEST skipped: no NVENC or MF H264"); return 0; }
   const std::string relay_line = relay_only_phase();
+  TestRelay relay("pw");
   Offer offer;
   for (int i = 0; i < 32; ++i) offer.key[size_t(i)] = uint8_t(i * 7 + 1);
   offer.session = 4242;
+  offer.relays={{"127.0.0.1",relay.port()}};
+  for(size_t i=0;i<offer.relay_token.size();++i)offer.relay_token[i]=uint8_t(i+17);
   offer.rfi = true;
   std::mutex mutex;
   Receiver receiver(offer.session);
@@ -238,18 +376,16 @@ int main(int argc, char** argv) {
       ++delivered; keys += f.key;
     }
   }));
-  offer.candidates = client.local_candidates(true);
   Source source;
-  RdptHost host(offer, &source, 60, 4000000, 12000000, {});
+  CHECK(client.set_relay(offer.relays,offer.relay_token,relay_client,"100:room:client","pw"));
+  RdptHost host(offer, &source, 60, 4000000, 12000000, {offer.relays,"100:room:host","pw"});
   CHECK(host.open());
   std::optional<std::string> answer;
   for (int i = 0; i < 300 && !answer; ++i) { answer = host.take_answer(); std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
   CHECK(answer && control_kind(*answer) == "rdpt-answer");
-  auto cands = decode_answer(*answer);
-  CHECK(cands && !cands->empty() && answer_rfi(*answer) == expect_rfi);
-  receiver.set_rfi_enabled(answer_rfi(*answer));
-  cands->push_back({"127.0.0.1", (*cands)[0].port});
-  client.set_remote(*cands);
+  auto negotiated = decode_answer(*answer);
+  CHECK(negotiated && negotiated->rfi == expect_rfi);
+  receiver.set_rfi_enabled(negotiated->rfi);
   for (int i = 0; i < 300 && !(client.locked() && host.locked()); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
   CHECK(client.locked() && host.locked());
   client.simulate_loss(80, 2);

@@ -7,16 +7,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"testing"
 	"time"
 )
 
-func TestStunUsesSameUdpEndpointWithoutCredentialsOrTcpAddresses(t *testing.T) {
-	got := stunURLs([]string{"turn:192.0.2.1:3478?transport=udp", "turn:192.0.2.1:3478?transport=tcp", "turn:[2001:db8::1]:3478?transport=udp", "turn:192.0.2.1:3478", "turn:user@host:3478", "turns:example.test:5349"})
-	want := []string{"stun:192.0.2.1:3478", "stun:[2001:db8::1]:3478"}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("unexpected STUN URLs: %v", got)
+func TestBrowserViewerRejectsPairingWithoutServerRelay(t *testing.T) {
+	d := &desktopBridge{}
+	if _, err := d.viewerInfo("handle", &viewerPair{}); err == nil {
+		t.Fatal("pairing without a server relay was accepted")
 	}
 }
 

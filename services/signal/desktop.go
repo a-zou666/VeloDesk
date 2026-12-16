@@ -27,8 +27,8 @@ var desktopFiles embed.FS
 type viewerPair struct {
 	remote           *pinnedRemote
 	key, room        string
-	relay            bool
 	clipboardEnabled bool
+	diagnosticSession string
 }
 
 var capabilityPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
@@ -51,7 +51,7 @@ func parseViewerPair(link string) (*viewerPair, error) {
 	if e != nil {
 		return nil, e
 	}
-	return &viewerPair{remote: remote, key: key, room: room, relay: q.Get("relay") == "1"}, nil
+	return &viewerPair{remote: remote, key: key, room: room}, nil
 }
 func (p *viewerPair) request(method, path, body string) (int, string, error) {
 	token := p.key
@@ -111,6 +111,7 @@ func (c *managedChild) exited() bool {
 }
 
 type desktopBridge struct {
+ diagnosticUploads *desktopDiagnosticUploads
 	mu                                                sync.Mutex
 	token, origin, root, dir, profilePath, configPath string
 	signalExecutable, hostExecutable                  string
@@ -186,7 +187,7 @@ func (d *desktopBridge) stopSharing() error {
 	d.adminSharing = false
 	return nil
 }
-func (d *desktopBridge) startSharing(lan, admin bool) error {
+func (d *desktopBridge) startSharing(admin bool) error {
 	if d.host != nil && !d.host.exited() {
 		return nil
 	}
@@ -209,12 +210,7 @@ func (d *desktopBridge) startSharing(lan, admin bool) error {
 	if d.signalExecutable != "" {
 		executable = d.signalExecutable
 	}
-	args := []string{"--session-dir", directory}
-	if lan {
-		args = append(args, "--port", "8443")
-	} else {
-		args = append(args, "--public-config", d.configPath, "--profile", d.profilePath)
-	}
+	args := []string{"--session-dir", directory, "--public-config", d.configPath, "--profile", d.profilePath}
 	d.signal, e = launchChild(executable, directory, []string{fmt.Sprintf("RDPPLUS_SIGNAL_PARENT=%d", os.Getpid())}, args...)
 	if e != nil {
 		return e
@@ -227,7 +223,7 @@ func (d *desktopBridge) startSharing(lan, admin bool) error {
 		_, conf := os.Stat(filepath.Join(directory, "host.conf"))
 		_, pair := os.Stat(filepath.Join(directory, "pairing.txt"))
 		_, info := os.Stat(filepath.Join(directory, "sharing.json"))
-		if conf == nil && pair == nil && (lan || info == nil) {
+		if conf == nil && pair == nil && info == nil {
 			ready = true
 			break
 		}
@@ -306,14 +302,14 @@ type desktopRequest struct {
 	SDP      string           `json:"sdp"`
 	Text     string           `json:"text"`
 	Enabled  bool             `json:"enabled"`
-	LAN      bool             `json:"lan"`
 	Admin    bool             `json:"admin"`
 	Lines    []string         `json:"lines"`
 	Quality  string           `json:"quality"`
 	Network  string           `json:"network"`
-	Rdpt     string           `json:"rdpt"`
 	Recent   *viewerRecent    `json:"recent,omitempty"`
 	Config   enrollmentConfig `json:"config"`
+	Events []desktopDiagnosticEvent `json:"events"`
+	DiagnosticSession string `json:"session"`
 }
 
 func (d *desktopBridge) action(in desktopRequest) (any, error) {
@@ -341,7 +337,7 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 		return map[string]bool{"ok": true}, appendViewerLog(d.dir, in.Lines, time.Now())
 	}
 	if in.Action == "prefs" {
-		return updateViewerPrefs(d.dir, in.Quality, in.Network, in.Rdpt, in.Recent)
+		return updateViewerPrefs(d.dir, in.Quality, in.Network, in.Recent)
 	}
 	if in.Action == "diagnostics" {
 		return d.diagnostics()
@@ -467,10 +463,10 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 		p = clientProfile{Name: p.Name}
 		return result, saveProfile(d.profilePath, p)
 	case "share":
-		if !in.LAN && p.Token == "" && d.config.EnrollmentToken == "" {
+		if p.Token == "" && d.config.EnrollmentToken == "" {
 			return nil, errors.New("请先登录账号")
 		}
-		return result, d.startSharing(in.LAN, in.Admin)
+		return result, d.startSharing(in.Admin)
 	case "stop":
 		return result, d.stopSharing()
 	case "window-closed":
@@ -679,6 +675,8 @@ func (d *desktopBridge) newViewer(link string) (any, error) {
 	if e != nil {
 		return nil, e
 	}
+	pair.diagnosticSession, e = newDiagnosticUUID()
+	if e != nil { return nil, e }
 	handle := secret()
 	info, e := d.viewerInfo(handle, pair)
 	if e != nil {
@@ -701,34 +699,16 @@ func (d *desktopBridge) viewerInfo(handle string, pair *viewerPair) (any, error)
 		}
 		ice = append(ice, map[string]any{"urls": cfg.URLs, "username": cfg.Username, "credential": cfg.Password})
 		rdptRelay = cfg.RdptRelay
-		if !pair.relay {
-			if urls := stunURLs(cfg.URLs); len(urls) > 0 {
-				ice = append(ice, map[string]any{"urls": urls})
-			}
+		if len(cfg.URLs) == 0 {
+			return nil, errors.New("服务器没有提供中继线路")
 		}
+	}
+	if len(ice) == 0 {
+		return nil, errors.New("此连接需要配置服务器中继")
 	}
 	// rdptRelay: RDPT relay entries for the Windows viewer (rdpt_viewer.hpp); the TURN
 	// credentials above authenticate the viewer to it.
-	return map[string]any{"handle": handle, "iceServers": ice, "relay": pair.relay, "rdptRelay": rdptRelay}, nil
-}
-func stunURLs(turnURLs []string) []string {
-	result := []string{}
-	seen := map[string]bool{}
-	for _, value := range turnURLs {
-		if !strings.HasPrefix(value, "turn:") || strings.Contains(value, "transport=tcp") {
-			continue
-		}
-		address := strings.SplitN(strings.TrimPrefix(value, "turn:"), "?", 2)[0]
-		if address == "" || strings.ContainsAny(address, " /@\r\n") {
-			continue
-		}
-		stun := "stun:" + address
-		if !seen[stun] {
-			result = append(result, stun)
-			seen[stun] = true
-		}
-	}
-	return result
+	return map[string]any{"handle": handle, "diagnosticSession":pair.diagnosticSession, "diagnosticScope":diagnosticServerScope(pair.remote), "iceServers": ice, "relay": true, "rdptRelay": rdptRelay}, nil
 }
 func (d *desktopBridge) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -748,6 +728,13 @@ func (d *desktopBridge) handler() http.Handler {
 			var in desktopRequest
 			if e := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxSDP)).Decode(&in); e != nil {
 				http.Error(w, "Invalid request", 400)
+				return
+			}
+			if in.Action == "viewer-diag" {
+				out, err := d.uploadViewerDiagnostics(in)
+				w.Header().Set("Content-Type", "application/json")
+				if err != nil { w.WriteHeader(http.StatusBadRequest); json.NewEncoder(w).Encode(map[string]string{"error":err.Error()}); return }
+				json.NewEncoder(w).Encode(out)
 				return
 			}
 			d.mu.Lock()
@@ -831,6 +818,7 @@ func runDesktop(configFile, directory string) error {
 	defer listener.Close()
 	done := make(chan struct{})
 	defer close(done)
+ go d.runDesktopDiagnosticUploads(done)
 	d.origin = "http://" + listener.Addr().String()
 	server := &http.Server{Handler: d.handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 12 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 8192}
 	go func() {

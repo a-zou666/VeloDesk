@@ -24,24 +24,8 @@ let state = {},
   nativeSize = false,
   capabilities = 0,
   shareBusy = false;
-let signalDC = null,
-  backupPC = null,
-  backupInput = null,
-  backupSignal = null,
-  backupOfferSent = false,
-  backupAttempts = 0,
-  backupRetryTimer = null,
-  iceInfo = null,
-  mediaPeer = null,
-  pendingMedia = null,
-  pendingVideo = null,
-  pendingAudio = null,
-  restartMode = null,
-  restartOfferSent = false,
-  restartTimer = null,
-  graceStart = 0,
+let graceStart = 0,
   graceTimer = null,
-  mediaLostAt = 0,
   lastHeard = 0,
   silenceReleased = false,
   statusTimer = null,
@@ -99,41 +83,7 @@ async function flushLog() {
   }
 }
 
-const LOSS_PERCENT = 30,
-  BAD_SECONDS = 3,
-  STABLE_MS = 10 * 60000,
-  WAITS_MS = [2 * 60000, 5 * 60000, 15 * 60000, 30 * 60000];
-class MediaPath {
-  mode = "udp";
-  badSeconds = 0;
-  since = null;
-  retryAt = Infinity;
-  backoff = 0;
-  blockedUntil = 0;
-  sample(now, lossPercent) {
-    if (now < this.blockedUntil) return "none";
-    if (this.mode === "tcp") return now >= this.retryAt ? "udp" : "none";
-    this.badSeconds = (lossPercent ?? 0) >= LOSS_PERCENT ? this.badSeconds + 1 : 0;
-    return this.badSeconds >= BAD_SECONDS ? "tcp" : "none";
-  }
-  switched(now, mode) {
-    if (mode === "tcp" && this.mode === "udp") {
-      this.backoff = this.since != null && now - this.since < STABLE_MS ? Math.min(this.backoff + 1, WAITS_MS.length - 1) : 0;
-      this.retryAt = now + WAITS_MS[this.backoff];
-    }
-    if (mode === "udp") this.retryAt = Infinity;
-    this.mode = mode;
-    this.since = now;
-    this.badSeconds = 0;
-  }
-  failed(now, attempted) {
-    this.badSeconds = 0;
-    if (attempted === "udp") this.retryAt = now + WAITS_MS[this.backoff];
-    else this.blockedUntil = now + 10000;
-  }
-}
-let mediaPath = new MediaPath(),
-  candidatesLogged = false;
+let candidatesLogged = false;
 
 function notice(text, ms = 0) {
   const el = $("notice");
@@ -392,7 +342,6 @@ async function refresh(includeDevices = false) {
   $("sharingState").textContent = state.sharing ? (state.phase === "connected" ? "已连接" : "等待连接") : "未开启";
   $("sharingState").classList.toggle("on", state.sharing);
   if (!shareBusy) $("share").textContent = state.sharing ? "停止远程协助" : "开启远程协助";
-  $("lan").disabled = state.sharing;
   $("adminControl").disabled = state.sharing || shareBusy;
   if (state.sharing) $("adminControl").checked = !!state.adminSharing;
   $("adminHint").hidden = !$("adminControl").checked || state.sharing;
@@ -563,7 +512,7 @@ $("account").onclick = () => {
 /* ---------- Share ---------- */
 $("share").onclick = async () => {
   if (shareBusy) return;
-  if (!state.sharing && !$("lan").checked && !state.canShare) {
+  if (!state.sharing && !state.canShare) {
     explainSharingLogin();
     return;
   }
@@ -576,7 +525,7 @@ $("share").onclick = async () => {
   setError("shareError", "");
   btn.textContent = state.sharing ? "正在停止…" : $("adminControl").checked ? "请在电脑确认 Windows 提示…" : "正在开启共享…";
   try {
-    await api(state.sharing ? "stop" : "share", { lan: $("lan").checked, admin: $("adminControl").checked });
+    await api(state.sharing ? "stop" : "share", { admin: $("adminControl").checked });
     notice(state.sharing ? "远程协助已停止" : "远程协助已开启", 2500);
   } catch (e) {
     setError("shareError", userError(e));
@@ -618,9 +567,9 @@ $("qrButton").onclick = () => withBusy($("qrButton"), "生成中…", async () =
 $("rotateCode").onclick = () => {
   if (!confirm("换一个验证码会停止当前共享连接，并重新开启远程协助。继续？")) return;
   withBusy($("rotateCode"), "更新中…", async () => {
-    const lan = $("lan").checked, admin = $("adminControl").checked;
+    const admin = $("adminControl").checked;
     await api("stop");
-    await api("share", { lan, admin });
+    await api("share", { admin });
     await refresh(true);
     $("codeUpdated").hidden = false;
     notice("验证码已更新", 2500);
@@ -913,13 +862,10 @@ const scans = {
   MetaRight: 0x15c,
   ContextMenu: 0x15d,
 };
-// Every message goes on each open input channel with one number; the host keeps the first
-// copy. A stalled channel is skipped while the other one flows.
+// One ordered input channel shares the session's selected relay connection.
 function send(type, length = 0, fill = () => {}) {
-  const ready = [dc, backupInput].filter(isOpen);
-  if (!epoch || !ready.length) return false;
-  const usable = ready.filter((c) => c.bufferedAmount <= 32768);
-  if (!usable.length) {
+  if (!epoch || !isOpen(dc)) return false;
+  if (dc.bufferedAmount > 32768) {
     log("END_REASON INPUT_BACKLOG");
     stop("输入通道拥堵，请重新连接");
     return false;
@@ -933,18 +879,14 @@ function send(type, length = 0, fill = () => {}) {
   v.setBigUint64(8, epoch, true);
   v.setBigUint64(16, ++sequence, true);
   fill(new DataView(data, 24));
-  let sent = false;
-  for (const channel of usable) {
-    try {
-      channel.send(data);
-      sent = true;
-    } catch {}
-  }
-  if (!sent) {
-    log("END_REASON INPUT_SEND_FAILED");
+  try {
+    dc.send(data);
+    return true;
+  } catch (error) {
+    log(`END_REASON INPUT_SEND_FAILED ${String(error)}`);
     stop("输入通道已关闭");
+    return false;
   }
-  return sent;
 }
 function key(scan, down, repeat = false) {
   send(5, 4, (v) => {
@@ -1026,8 +968,7 @@ function receive(buffer, input = dc) {
     stop("输入状态失效，请重新连接");
     return;
   }
-  // The host sends each message on every open channel; the copy that arrives second is dropped.
-  // Numbers may skip: a stalled channel is left out while the other one carries everything.
+  // Sequence checks reject stale input acknowledgements.
   if (seq <= inSequence) return;
   inSequence = seq;
   lastHeard = performance.now();
@@ -1071,7 +1012,6 @@ function receive(buffer, input = dc) {
     if (capabilities !== p.getUint16(18, true)) log(`CAPABILITIES ${p.getUint16(18, true)}`);
     capabilities = p.getUint16(18, true);
     if(capabilities & 2) openClipboard();
-    if (capabilities & 8) enableBackup(pc, generation);
     updateViewerCapabilities();
     drawCursor(p.getInt32(8, true), p.getInt32(12, true), !!p.getUint8(17));
   }
@@ -1232,29 +1172,6 @@ function cellularNetwork() {
   const c = navigator.connection;
   return c?.type === "cellular" || !!c?.saveData;
 }
-function tcpUrls(urls) {
-  return (urls || []).filter((u) => u.startsWith("turn:") && u.includes("transport=tcp"));
-}
-function turnServer(info) {
-  return (info?.iceServers || []).find((s) => (s.urls || []).some((u) => u.startsWith("turn:")));
-}
-// UDP mode keeps the pairing's normal candidates; TCP mode uses only the TCP relay.
-function peerConfig(info, tcp) {
-  const turn = turnServer(info);
-  if (tcp) return { iceServers: [{ urls: tcpUrls(turn.urls), username: turn.username, credential: turn.credential }], iceTransportPolicy: "relay" };
-  return { iceServers: info.iceServers, iceTransportPolicy: info.relay ? "relay" : "all" };
-}
-// Relay allocations need an unexpired username, so later connections ask the bridge again.
-async function freshIce() {
-  const owner = handle;
-  try {
-    const info = await api("viewer-info", { handle: owner });
-    if (owner === handle) iceInfo = info;
-    return info;
-  } catch {
-    return null;
-  }
-}
 function describeSdp(stage, sdp) {
   const lines = sdp.split(/\r?\n/).filter((l) => l.startsWith("a=candidate:"));
   const count = (type) => lines.filter((l) => l.includes(" typ " + type)).length;
@@ -1278,115 +1195,10 @@ function showStatus(text, ms = 0) {
   $("connecting").hidden = false;
   if (ms) statusTimer = setTimeout(() => ($("connecting").hidden = true), ms);
 }
-function signalMessage(text) {
-  if (typeof text !== "string" || text.length > 65536) return;
-  const split = text.indexOf("\n"),
-    kind = split < 0 ? text : text.slice(0, split),
-    sdp = split < 0 ? "" : text.slice(split + 1);
-  if (kind === "control-answer") backupPC?.setRemoteDescription({ type: "answer", sdp }).catch(() => log("BACKUP_SDP_ERROR"));
-  else if (kind === "media-answer") pendingMedia?.setRemoteDescription({ type: "answer", sdp }).catch(() => restartFailed("answer"));
-  else if (kind === "media-reject") restartFailed("rejected");
-}
-function sendSignal(text) {
-  const channel = isOpen(backupSignal) ? backupSignal : isOpen(signalDC) ? signalDC : null;
-  if (!channel) return false;
-  try {
-    channel.send(text);
-    return true;
-  } catch {
-    return false;
-  }
-}
 function inputClosed() {
-  if (isOpen(dc) || isOpen(backupInput)) {
-    log("INPUT_PATH_CLOSED");
-    return;
-  }
+  if (isOpen(dc)) return;
   log("END_REASON INPUT_CHANNEL_CLOSED");
   stop("输入通道已关闭");
-}
-// Host capability 8: it accepts a TCP-relayed backup connection.
-function enableBackup(peer, current) {
-  if (signalDC || peer !== pc || !tcpUrls(turnServer(iceInfo)?.urls).length) return;
-  const channel = (signalDC = peer.createDataChannel("rdpplus-signal-v1", { ordered: true }));
-  channel.onopen = () => {
-    if (current === generation) startBackup(current);
-  };
-  channel.onmessage = (e) => {
-    if (current === generation) signalMessage(e.data);
-  };
-}
-async function startBackup(current) {
-  if (current !== generation || backupPC || backupAttempts >= 5 || !pc) return;
-  backupAttempts++;
-  log(`BACKUP_CREATE attempt=${backupAttempts}`);
-  const info = (await freshIce()) || iceInfo;
-  if (current === generation && !backupPC) createBackup(info, current);
-}
-function createBackup(info, current) {
-  if (!tcpUrls(turnServer(info)?.urls).length) return;
-  backupOfferSent = false;
-  let created;
-  try {
-    created = new RTCPeerConnection(peerConfig(info, true));
-  } catch {
-    log("BACKUP_CREATE_FAILED");
-    return;
-  }
-  backupPC = created;
-  const input = (backupInput = created.createDataChannel("rdpplus-input-tcp-v1", { ordered: true }));
-  input.binaryType = "arraybuffer";
-  input.onmessage = (e) => {
-    if (current === generation && backupPC === created) receive(e.data, input);
-  };
-  input.onopen = () => {
-    if (current === generation && backupPC === created) log("BACKUP_INPUT open");
-  };
-  input.onclose = () => {
-    if (current !== generation || backupPC !== created) return;
-    log("BACKUP_INPUT closed");
-    inputClosed();
-  };
-  const channel = (backupSignal = created.createDataChannel("rdpplus-signal-v1", { ordered: true }));
-  channel.onmessage = (e) => {
-    if (current === generation && backupPC === created) signalMessage(e.data);
-  };
-  created.onicegatheringstatechange = () => {
-    if (created.iceGatheringState === "complete") sendBackupOffer(created, current);
-  };
-  created.onconnectionstatechange = () => {
-    if (current !== generation || backupPC !== created) return;
-    log(`BACKUP ${created.connectionState}`);
-    if (created.connectionState === "failed") {
-      dropBackup();
-      backupRetryTimer = setTimeout(() => startBackup(current), 10000);
-    }
-  };
-  created.createOffer().then((offer) => created.setLocalDescription(offer)).catch(() => log("BACKUP_SDP_ERROR"));
-  // Some networks never report complete; a TCP relay candidate is enough.
-  setTimeout(() => sendBackupOffer(created, current), 8000);
-}
-function sendBackupOffer(created, current) {
-  const sdp = created.localDescription?.sdp;
-  if (current !== generation || backupPC !== created || backupOfferSent || !sdp || !sdp.includes(" typ relay")) return;
-  if (sendSignal("control-offer\n" + sdp)) {
-    backupOfferSent = true;
-    log("BACKUP_OFFER");
-  }
-}
-function dropBackup() {
-  for (const channel of [backupInput, backupSignal])
-    if (channel) {
-      channel.onopen = channel.onmessage = channel.onclose = null;
-      channel.close();
-    }
-  backupInput = backupSignal = null;
-  const peer = backupPC;
-  backupPC = null;
-  if (peer) {
-    peer.onicegatheringstatechange = peer.onconnectionstatechange = null;
-    peer.close();
-  }
 }
 function graceBegin() {
   if (graceStart) return false;
@@ -1400,10 +1212,8 @@ function graceClear() {
   graceTimer = null;
   return pending;
 }
-// With the backup carrying input, media gets a minute to move to another path.
 function graceTimeout() {
-  const now = performance.now();
-  if (graceStart && now - graceStart >= 3000 && (!isOpen(backupInput) || now - mediaLostAt >= 60000)) {
+  if (graceStart && performance.now() - graceStart >= 3000) {
     log("END_REASON ICE_RECOVERY_TIMEOUT");
     stop("网络通道未恢复，请重新连接");
   }
@@ -1415,150 +1225,21 @@ function recovered() {
 }
 function firstPathState(state) {
   if (state === "connected" || state === "completed") {
-    if (!mediaPeer) recovered();
-  } else if (state === "disconnected" || state === "failed") {
-    if (isOpen(backupInput)) {
-      // Input still flows over the backup; media moves to the TCP relay.
-      if (!mediaPeer) mediaLost(state);
-      else log(`FIRST_PATH ${state}`);
-    } else if (state === "failed") {
-      graceClear();
-      log("END_REASON ICE_FAILED");
-      stop("网络通道失败，请重新连接");
-    } else if (graceBegin()) {
-      mediaLostAt = performance.now();
-      log("ICE_RECOVERY_WAIT 3000ms");
-      showStatus("网络波动，正在等待恢复…");
-      graceTimer = setTimeout(graceTimeout, 3000);
-    }
+    recovered();
+  } else if (state === "failed") {
+    graceClear();
+    log("END_REASON ICE_FAILED");
+    stop("网络通道失败，请重新连接");
+  } else if (state === "disconnected" && graceBegin()) {
+    log("ICE_RECOVERY_WAIT 3000ms");
+    showStatus("网络波动，正在等待恢复…");
+    graceTimer = setTimeout(graceTimeout, 3000);
   }
-}
-// The connection carrying media lost its path while the backup still carries input.
-function mediaLost(reason) {
-  if (graceBegin()) {
-    mediaLostAt = performance.now();
-    log("ICE_RECOVERY_WAIT backup");
-    graceTimer = setTimeout(graceTimeout, 60000);
-  }
-  showStatus("网络波动，正在恢复…");
-  switchMedia("tcp", reason);
-}
-function choosePath(loss) {
-  if (restartMode || !isOpen(backupInput)) return;
-  const action = mediaPath.sample(performance.now(), loss);
-  if (action === "tcp") {
-    showStatus("网络受限，正在切换到 TCP 线路…");
-    switchMedia("tcp", "loss");
-  } else if (action === "udp") switchMedia("udp", "retry");
-}
-// Media moves to a fresh connection negotiated over the in-session signal channel. An ICE
-// restart would not do: WebRTC keeps a higher-ranked old pair that still answers checks,
-// even while it loses most packets.
-async function switchMedia(mode, reason) {
-  const current = generation;
-  if (restartMode || (mode === "udp" && mediaPath.mode === "udp")) return;
-  if (!isOpen(backupSignal) && !isOpen(signalDC)) return;
-  restartMode = mode;
-  restartOfferSent = false;
-  log(`MEDIA_SWITCH ${mode} reason=${reason}`);
-  restartTimer = setTimeout(() => restartFailed("timeout"), 15000);
-  const info = (await freshIce()) || iceInfo;
-  if (current !== generation || restartMode !== mode) return;
-  createMediaPeer(mode, info, current);
-}
-function createMediaPeer(mode, info, current) {
-  let created;
-  try {
-    created = new RTCPeerConnection(peerConfig(info, mode === "tcp"));
-  } catch {
-    restartFailed("create");
-    return;
-  }
-  pendingMedia = created;
-  pendingVideo = pendingAudio = null;
-  created.onicegatheringstatechange = () => {
-    if (created.iceGatheringState === "complete") sendMediaOffer(created, false, current);
-  };
-  created.oniceconnectionstatechange = () => {
-    log(`MEDIA_ICE ${created.iceConnectionState}`);
-    if (current === generation) mediaIceState(created, created.iceConnectionState);
-  };
-  created.ontrack = (e) => {
-    if (current !== generation || created !== pendingMedia) return;
-    if (e.track.kind === "video") pendingVideo = e.track;
-    else pendingAudio = e.track;
-  };
-  addMedia(created);
-  created.createOffer().then((offer) => created.setLocalDescription(offer)).catch(() => restartFailed("offer"));
-  // Some networks never report complete; any candidate is enough to try.
-  setTimeout(() => sendMediaOffer(created, true, current), 6000);
-}
-function sendMediaOffer(created, force, current) {
-  if (current !== generation || !restartMode || created !== pendingMedia || restartOfferSent) return;
-  const sdp = created.localDescription?.sdp;
-  if (!sdp) return;
-  if (!sdp.includes("a=candidate:")) {
-    if (force) restartFailed("candidates");
-    return;
-  }
-  if (sendSignal(`media-offer ${restartMode}\n${sdp}`)) restartOfferSent = true;
-  else restartFailed("signal");
-}
-function mediaIceState(created, state) {
-  const connected = state === "connected" || state === "completed",
-    lost = state === "disconnected" || state === "failed";
-  if (created === pendingMedia) {
-    if (connected) activateMedia();
-    else if (state === "failed") restartFailed("ice");
-  } else if (created === mediaPeer) {
-    if (connected) recovered();
-    if (lost && isOpen(backupInput)) mediaLost(state);
-  }
-}
-// The new connection is up: show its video and play its audio; the host stops the old one.
-function activateMedia() {
-  const mode = restartMode,
-    peer = pendingMedia;
-  if (!mode || !peer) return;
-  clearTimeout(restartTimer);
-  restartTimer = null;
-  restartMode = pendingMedia = null;
-  if (pendingVideo) {
-    $("video").srcObject = new MediaStream([pendingVideo]);
-    $("video").play().catch(() => {});
-  }
-  attachAudio(pendingAudio);
-  pendingVideo = pendingAudio = null;
-  const old = mediaPeer;
-  mediaPeer = peer;
-  old?.close();
-  previousStats = trendBase = null;
-  recovered();
-  mediaPath.switched(performance.now(), mode);
-  log(`MEDIA_SWITCHED ${mode}`);
-  showStatus(mode === "tcp" ? "已切换到 TCP 线路" : "已切回 UDP 线路", 2000);
-}
-function restartFailed(reason) {
-  const mode = restartMode;
-  if (!mode) return;
-  clearTimeout(restartTimer);
-  restartTimer = null;
-  restartMode = null;
-  log(`MEDIA_SWITCH_FAILED ${mode} reason=${reason}`);
-  mediaPath.failed(performance.now(), mode);
-  pendingMedia?.close();
-  pendingMedia = pendingVideo = pendingAudio = null;
-  if (!graceStart) $("connecting").hidden = true;
-  // Without media the backup keeps input alive; keep trying to bring media back.
-  const state = (mediaPeer || pc)?.iceConnectionState,
-    current = generation;
-  if (state === "disconnected" || state === "failed") setTimeout(() => current === generation && switchMedia("tcp", "retry"), 5000);
 }
 async function start(config) {
   if (pc) await stop();
   const current = ++generation;
   handle = config.handle;
-  iceInfo = config;
   epoch = 0n;
   sequence = 0n;
   inSequence = 0n;
@@ -1569,7 +1250,6 @@ async function start(config) {
   silenceReleased = false;
   candidatesLogged = false;
   lastPath = lastSize = "";
-  mediaPath = new MediaPath();
   nativeSize = false;
   applyNative();
   $("screen").classList.remove("native");
@@ -1591,11 +1271,10 @@ async function start(config) {
   $("sessionQuality").value = $("quality").value;
   $("metrics").textContent = "等待画面";
   sessionCellular = cellularNetwork();
-  const turn = turnServer(config);
-  log(`SESSION_START client=browser quality=${$("quality").value} network=${$("network").value} cellular=${sessionCellular} relayOnly=${!!config.relay} turn=${!!turn} tcpRelay=${tcpUrls(turn?.urls).length}`);
+  log("SESSION_START client=browser relayOnly=true");
   const peer = new RTCPeerConnection({
     iceServers: config.iceServers,
-    iceTransportPolicy: config.relay ? "relay" : "all",
+    iceTransportPolicy: "relay",
   });
   pc = peer;
   dc = peer.createDataChannel("rdpplus-input-v1", { ordered: true });
@@ -1630,8 +1309,7 @@ async function start(config) {
     log(`PEER ${peer.connectionState}`);
     // A DTLS failure leaves ICE connected; treat it like a lost media path.
     if (current === generation && peer.connectionState === "failed" && peer.iceConnectionState !== "failed") {
-      if (!isOpen(backupInput)) stop("网络连接已中断");
-      else if (!mediaPeer) mediaLost("PEER_FAILED");
+      stop("网络连接已中断");
     }
   };
   try {
@@ -1690,10 +1368,10 @@ function lossPercent(now, before) {
 const fixed = (value, digits = 1) => (value == null || !Number.isFinite(value) ? "—" : value.toFixed(digits));
 async function measure(current) {
   try {
-    const peer = mediaPeer || pc;
+    const peer = pc;
     if (!peer) return;
     const report = await peer.getStats();
-    if (current !== generation || peer !== (mediaPeer || pc)) return;
+    if (current !== generation || peer !== pc) return;
     let inbound, pair;
     report.forEach((s) => {
       if (s.type === "inbound-rtp" && s.kind === "video") inbound = s;
@@ -1739,12 +1417,11 @@ async function measure(current) {
     if (pair) {
       const local = report.get(pair.localCandidateId),
         remote = report.get(pair.remoteCandidateId);
-      const relayed = [local?.candidateType, remote?.candidateType].includes("relay");
-      path = relayed ? "中继" : "直连";
-      const label = relayed ? path + (local?.relayProtocol ? "·" + local.relayProtocol.toUpperCase() : "") : path;
+      path = [local?.candidateType, remote?.candidateType].includes("relay") ? "中继" : "中继未确认";
+      const label = path + (local?.candidateType === "relay" && local?.relayProtocol ? "·" + local.relayProtocol.toUpperCase() : "");
       if (label !== lastPath) {
         lastPath = label;
-        log(`PATH ${label} local=${local?.candidateType || "—"} remote=${remote?.candidateType || "—"} carrier=${mediaPeer ? "media" : "first"}`);
+        log(`PATH ${label} local=${local?.candidateType || "—"} remote=${remote?.candidateType || "—"} carrier=primary`);
       }
     }
     if (path) viewerPath = path;
@@ -1781,35 +1458,20 @@ async function measure(current) {
       log(
         `TREND fps=${fixed(d("framesDecoded") / seconds, 0)} mbps=${fixed((d("bytesReceived") * 8) / seconds / 1e6)} rtt=${fixed(rtt, 0)} loss=${fixed(lossPercent(inbound, trendBase))}% lost+${d("packetsLost")} freeze+${d("freezeCount")} drop+${d("framesDropped")} nack+${d("nackCount")} pli+${d("pliCount")}` +
           ` buffer=${fixed(averageMs(inbound, trendBase, "jitterBufferDelay", "jitterBufferEmittedCount"))}ms decode=${fixed(averageMs(inbound, trendBase, "totalDecodeTime", "framesDecoded"))}ms` +
-          ` input_rtt=${fixed(networkRTT)}ms size=${size} path=${lastPath || "—"} decoder=${inbound.decoderImplementation || "—"} carrier=${mediaPeer ? "media" : "first"}`,
+          ` input_rtt=${fixed(networkRTT)}ms size=${size} path=${lastPath || "—"} decoder=${inbound.decoderImplementation || "—"} carrier=primary`,
       );
       trendBase = inbound;
     }
     previousStats = inbound;
-    if (dt > 0) choosePath(loss);
     $("metrics").textContent =
       `RTT ${rtt == null ? "—" : Math.round(rtt)} ms · ${fps == null ? "—" : Math.round(fps)} FPS · ${mbps == null ? "—" : mbps.toFixed(1)} Mbps · ${inbound.frameWidth || $("video").videoWidth}×${inbound.frameHeight || $("video").videoHeight} · ${path}\n输入往返 ${networkRTT==null?"—":networkRTT.toFixed(1)} ms · 缓冲 ${bufferMs==null?"—":bufferMs.toFixed(1)} ms · 解码 ${decodeMs==null?"—":decodeMs.toFixed(1)} ms · 丢包 ${fixed(loss)}%${networkQualityLabel ? " · 网络 " + networkQualityLabel : ""}`;
     updateViewerState();
   } catch {}
 }
 function teardownNetwork() {
-  for (const timer of [backupRetryTimer, restartTimer, graceTimer, statusTimer]) clearTimeout(timer);
-  backupRetryTimer = restartTimer = graceTimer = statusTimer = null;
+  for (const timer of [graceTimer, statusTimer]) clearTimeout(timer);
+  graceTimer = statusTimer = null;
   graceStart = 0;
-  if (signalDC) {
-    signalDC.onopen = signalDC.onmessage = null;
-    signalDC.close();
-  }
-  signalDC = null;
-  dropBackup();
-  pendingMedia?.close();
-  mediaPeer?.close();
-  pendingMedia = mediaPeer = pendingVideo = pendingAudio = null;
-  restartMode = null;
-  restartOfferSent = false;
-  backupAttempts = 0;
-  backupOfferSent = false;
-  iceInfo = null;
   trendBase = null;
 }
 async function stop(reason = "", keep = false, refreshState = true) {
@@ -1965,7 +1627,7 @@ $("shortcut").onclick = () => {
 };
 window.addEventListener("pagehide", () => {
   release();
-  for (const peer of [pc, backupPC, mediaPeer, pendingMedia]) peer?.close();
+  pc?.close();
   if (logQueue.length)
     fetch("/api", {
       method: "POST",

@@ -44,9 +44,6 @@ int main() {
     sender.discard_pending_frames();
     check(sender.on_feedback(330'000, fb).empty(), "repaired an abandoned frame after a queue flush");
     check(sender.estimator().loss(330'000) > 0.5, "discarding frames erased path statistics");
-    sender.on_path_change();
-    check(sender.estimator().loss(330'000) == 0 && sender.fec_rate(330'000, false) == 0,
-          "stale path loss leaked across handover");
   }
   {
     Sender sender(7);

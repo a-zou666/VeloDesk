@@ -1,9 +1,9 @@
 package dev.rdpplus.client
 
-/** RTT of pong copies by receiving channel, using the callback's arrival time. */
+/** RTT of input acknowledgements by receiving channel, using the callback's arrival time. */
 class InputLatency {
     enum class Path(val code: String, val label: String) {
-        PRIMARY("primary", "主"), BACKUP("backup", "备"), POINTER("pointer", "鼠标移动")
+        PRIMARY("primary", "控制"), POINTER("pointer", "鼠标移动")
     }
     data class Summary(val p50: Double, val p95: Double, val max: Double, val count: Int)
     private data class Sample(val receivedAt: Long, val rttMs: Double, val path: Path)

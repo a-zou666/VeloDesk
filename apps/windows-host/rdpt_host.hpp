@@ -4,7 +4,6 @@
 // with Reed-Solomon protection instead of WebRTC RTP. The client asks for it on the "rdpplus-rdpt-v1"
 // channel. Strict viewers must explicitly request WebRTC video before it can resume.
 #include "rdpplus/rdpt/udp_link.hpp"
-#include "firewall_check.hpp"
 #include "rdpplus/rdpt/rate.hpp"
 #include "rdpplus/rdpt/sender.hpp"
 #include "rdpplus/rdpt/control.hpp"
@@ -13,6 +12,7 @@
 #include "api/video/video_sink_interface.h"
 #include "api/video/video_source_interface.h"
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -25,6 +25,7 @@
 #include <iomanip>
 #include <mutex>
 #include <sstream>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -121,16 +122,97 @@ inline void write_local_log(const std::string& message) noexcept {
   if (writer) writer->enqueue(message);
 }
 
-inline std::pair<int, int> adapt_resolution(int width, int height, uint32_t bitrate_bps, int fps, double clarity_bpp) {
-  if (width < 2 || height < 2 || fps < 1 || clarity_bpp <= 0.0) return {width, height};
+struct ResolutionFloor {
+  int width = 1280;
+  int height = 800;
+};
+
+struct AdaptedResolution {
+  int first;
+  int second;
+  int floor_width;
+  int floor_height;
+  bool at_floor;
+};
+
+inline std::pair<int, int> fit_even_resolution(int width, int height, int max_width, int max_height) {
+  if (width < 2 || height < 2) return {width, height};
+  const double scale = std::min({1.0, max_width > 0 ? double(max_width) / width : 1.0,
+                                 max_height > 0 ? double(max_height) / height : 1.0});
+  return {std::max(2, int(width * scale) & ~1), std::max(2, int(height * scale) & ~1)};
+}
+
+inline std::pair<int, int> resolution_floor_for_source(int width, int height, ResolutionFloor configured_floor = {}) {
+  if (width < 2 || height < 2) return {width, height};
+  const int floor_bound_width = width < height ? configured_floor.height : configured_floor.width;
+  const int floor_bound_height = width < height ? configured_floor.width : configured_floor.height;
+  const double scale = std::min({1.0, double(floor_bound_width) / width, double(floor_bound_height) / height});
+  auto even_ceil = [](double value) { return std::max(2, int(std::ceil(value / 2.0)) * 2); };
+  const int source_even_width = std::max(2, width & ~1);
+  const int source_even_height = std::max(2, height & ~1);
+  return {std::min(source_even_width, even_ceil(double(width) * scale)),
+          std::min(source_even_height, even_ceil(double(height) * scale))};
+}
+
+template <typename SizeAtLevel>
+inline int maximum_scale_level_at_resolution_floor(int source_width, int source_height, ResolutionFloor configured_floor,
+                                                    int max_width, int max_height, int level_count,
+                                                    SizeAtLevel size_at_level) {
+  const auto source = fit_even_resolution(source_width, source_height, max_width, max_height);
+  const auto floor = resolution_floor_for_source(source.first, source.second, configured_floor);
+  int maximum_level = 0;
+  for (int level = 1; level < level_count; ++level) {
+    const auto candidate = size_at_level(level);
+    const auto fitted = fit_even_resolution(candidate.first, candidate.second, max_width, max_height);
+    if (fitted.first < floor.first || fitted.second < floor.second) break;
+    maximum_level = level;
+  }
+  return maximum_level;
+}
+
+inline std::optional<ResolutionFloor> parse_resolution_floor(std::string_view value) {
+  const size_t separator = value.find_first_of("xX");
+  if (separator == std::string_view::npos || separator == 0 || separator + 1 >= value.size() ||
+      value.find_first_of("xX", separator + 1) != std::string_view::npos) return std::nullopt;
+  int width = 0, height = 0;
+  const auto width_parse = std::from_chars(value.data(), value.data() + separator, width);
+  const auto height_parse = std::from_chars(value.data() + separator + 1, value.data() + value.size(), height);
+  if (width_parse.ec != std::errc{} || width_parse.ptr != value.data() + separator ||
+      height_parse.ec != std::errc{} || height_parse.ptr != value.data() + value.size() ||
+      width < 2 || height < 2 || width > 16384 || height > 16384) return std::nullopt;
+  // Encoders require even dimensions. Round odd configured minimums upward so
+  // normalization never silently weakens the requested floor.
+  if (width & 1) ++width;
+  if (height & 1) ++height;
+  return ResolutionFloor{width, height};
+}
+
+inline AdaptedResolution adapt_resolution(int width, int height, uint32_t bitrate_bps, int fps, double clarity_bpp,
+                                          ResolutionFloor configured_floor = {}) {
+  if (width < 2 || height < 2 || fps < 1 || clarity_bpp <= 0.0)
+    return {width, height, width, height, false};
+  // 4:2:0 encoder inputs must be even. Keep this invariant on the healthy path
+  // too, and base the budget on the dimensions the encoder can actually use.
+  width = std::max(2, width & ~1);
+  height = std::max(2, height & ~1);
   const double pixel_budget = double(bitrate_bps) / (clarity_bpp * fps);
   const double pixels = double(width) * height;
-  if (pixel_budget >= pixels) return {width, height};
+
+  // Fit the source inside a configurable bounding box while preserving its
+  // aspect ratio. This gives 1280x720 for 16:9, 1280x800 for 16:10, and avoids
+  // upscaling sources that are already below the configured floor.
+  const auto [floor_width, floor_height] = resolution_floor_for_source(width, height, configured_floor);
+  if (pixel_budget >= pixels) return {width, height, floor_width, floor_height, false};
+  const double floor_pixels = double(floor_width) * floor_height;
+  if (pixel_budget <= floor_pixels) return {floor_width, floor_height, floor_width, floor_height, true};
 
   const double scale = std::sqrt(pixel_budget / pixels);
-  int scaled_width = std::max(2, int(double(width) * scale) & ~1);
-  int scaled_height = std::max(2, int(double(height) * scale) & ~1);
-  return {std::min(width, scaled_width), std::min(height, scaled_height)};
+  int scaled_width = std::max(floor_width, std::max(2, int(double(width) * scale) & ~1));
+  int scaled_height = std::max(floor_height, std::max(2, int(double(height) * scale) & ~1));
+  scaled_width = std::min(width, scaled_width);
+  scaled_height = std::min(height, scaled_height);
+  const bool at_floor = scaled_width == floor_width && scaled_height == floor_height;
+  return {scaled_width, scaled_height, floor_width, floor_height, at_floor};
 }
 
 inline double clarity_bpp_for_queue(double clarity_bpp, uint16_t queue_ms) {
@@ -201,17 +283,6 @@ class IdleDesktop {
   int64_t sent_ = 0, changed_ = 0;
 };
 
-inline std::vector<rdpplus::rdpt::Candidate> direct_candidates(
-    const std::vector<rdpplus::rdpt::Candidate>& candidates) {
-  std::vector<rdpplus::rdpt::Candidate> out;
-  out.reserve(std::min(candidates.size(), rdpplus::rdpt::max_candidates));
-  for (const auto& candidate : candidates) {
-    if (std::find(out.begin(), out.end(), candidate) != out.end()) continue;
-    if (out.size() >= rdpplus::rdpt::max_candidates) break;
-    out.push_back(candidate);
-  }
-  return out;
-}
 }  // namespace rdpt_host_detail
 }  // namespace
 
@@ -219,68 +290,50 @@ inline std::vector<rdpplus::rdpt::Candidate> direct_candidates(
 struct RdptRelaySetup {
   std::vector<rdpplus::rdpt::Candidate> relays;
   std::string username, password;
-  bool only = false;  // the account forbids revealing addresses: relay path alone, no direct candidates
 };
 
 class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public webrtc::EncodedImageCallback {
  public:
   RdptHost(const rdpplus::rdpt::Offer& offer, webrtc::VideoSourceInterface<webrtc::VideoFrame>* source, int fps,
-           uint32_t start_bps, uint32_t max_bps, std::vector<std::pair<std::string, uint16_t>> stun, RdptRelaySetup relay = {})
-      : offer_(offer), source_(source), fps_(std::max(1, fps)), stun_(std::move(stun)), relay_(std::move(relay)),
+           uint32_t start_bps, uint32_t max_bps, RdptRelaySetup relay)
+      : offer_(offer), source_(source), fps_(std::max(1, fps)), relay_(std::move(relay)),
         link_(offer.key, rdpplus::rdpt::to_client, rdpplus::rdpt::to_host), sender_(offer.session),
         rate_(start_bps, std::min<uint32_t>(250000, max_bps), max_bps), max_bps_(max_bps), created_us_(rdpplus::rdpt::link_now_us()) {
     const char* pref = std::getenv("RDPPLUS_RDPT_ENCODER");
     force_mf_ = pref && (std::string(pref) == "mf" || std::string(pref) == "software");
     use_nvenc_ = !force_mf_ && NvEncoder::available();
+    const char* floor_pref = std::getenv("RDPPLUS_RDPT_MIN_RESOLUTION");
+    if (floor_pref && *floor_pref) {
+      if (auto parsed = rdpt_host_detail::parse_resolution_floor(floor_pref)) {
+        min_resolution_ = *parsed;
+        std::ostringstream line;
+        line << "RDPT_CONFIG min_resolution=" << min_resolution_.width << 'x' << min_resolution_.height;
+        rdpt_host_detail::write_local_log(line.str());
+      } else {
+        rdpt_host_detail::write_local_log("ANOMALY_INVALID_MIN_RESOLUTION format=WIDTHxHEIGHT using=1280x800");
+      }
+    }
     sender_.set_rfi_enabled(offer_.rfi && use_nvenc_);
   }
   ~RdptHost() override { stop(); }
 
-  // Binds the socket and gathers candidates in the background; false means reject.
+  // Bind only the authenticated server relay before video starts.
   bool open() {
+    if(relay_.relays.empty()||relay_.username.empty()||relay_.password.empty())return false;
     if (!link_.open([this](const uint8_t* p, size_t n) { on_packet(p, n); })) return false;
+    if(!link_.set_relay(relay_.relays, offer_.relay_token, rdpplus::rdpt::relay_host, relay_.username, relay_.password)){link_.stop();return false;}
     running_ = true;
-    const bool use_relay = !relay_.relays.empty() && !relay_.username.empty();
-    if (use_relay) link_.set_relay(relay_.relays, offer_.relay_token, rdpplus::rdpt::relay_host, relay_.username, relay_.password);
-    gatherer_ = std::thread([this, use_relay] {
-      std::vector<rdpplus::rdpt::Candidate> cands;
-      if (!relay_.only) {
-        cands = link_.local_candidates(loopback_only_, true);
-        if (!loopback_only_) {
-          // Discover public paths while the relay binds in parallel. The
-          // standby probe must not hold up the relay-only-first-frame fallback.
-          const int stun_budget_ms = use_relay ? 250 : 700;
-          const auto mapped = link_.stun(stun_, stun_budget_ms);
-          const auto direct = rdpt_host_detail::direct_candidates(mapped);
-          for (const auto& c : direct) {
-            if (std::find(cands.begin(), cands.end(), c) != cands.end()) continue;
-            if (cands.size() >= rdpplus::rdpt::max_candidates) break;
-            cands.push_back(c);
-          }
-        }
-      }
-      // Relay-only: never probe the client's own addresses either, the relay carries everything.
-      link_.set_remote(relay_.only ? std::vector<rdpplus::rdpt::Candidate>{} : offer_.candidates, 8000, !relay_.only);
-      std::lock_guard lock(mutex_);
-      answer_ = cands.empty() && !use_relay ? std::string("rdpt-reject no_candidates") : rdpplus::rdpt::encode_answer(cands, use_relay, offer_.rfi && use_nvenc_);
-      std::ostringstream line;
-      line << "RDPT_GATHERED local=" << cands.size() << " remote=" << offer_.candidates.size() << " relay=" << (use_relay ? (relay_.only ? "only" : "standby") : "none")
-           << " firewall=" << firewall_rule_state();
-      std::cout << line.str() << '\n';
-    });
+    {std::lock_guard lock(mutex_);answer_=rdpplus::rdpt::encode_answer(offer_.rfi && use_nvenc_);}
+    std::cout<<"RDPT_RELAY_CONFIG entries="<<relay_.relays.size()<<'\n';
     encoder_thread_ = std::thread([this] { encode_loop(); });
     return true;
   }
   std::optional<std::string> take_answer() { std::lock_guard lock(mutex_); auto a = std::move(answer_); answer_.reset(); return a; }
   std::optional<std::string> take_control() { std::lock_guard lock(mutex_); auto c = std::move(control_out_); control_out_.reset(); return c; }
   bool locked() const { return link_.locked(); }
-  // Kind of path only (lan4, ipv6, wan4...); logs never carry addresses.
+  // Diagnostics expose the relay family without revealing addresses.
   std::string peer() const { return link_.path_kind(); }
   bool relayed() const { return link_.relayed(); }
-  // The client's second network came up (rdpt-second); relay-only hosts never probe addresses.
-  void second_network(const std::vector<rdpplus::rdpt::Candidate>& cands) { if (!relay_.only) link_.add_probe(cands); }
-  // Tests: answer with the loopback address only, no STUN.
-  void loopback_only() { loopback_only_ = true; }
   rdpplus::rdpt::UdpLink& link() { return link_; }
   void start() {
     if (streaming_.exchange(true)) return;
@@ -293,8 +346,8 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
   uint32_t rate_bps() { return current_rate(); }
   bool failed() const { return failed_; }
   bool software_fallback() const { return mf_hw_fallback_.load(); }
-  // No path within 12 s, or the client silent for 20 s while streaming (clients keep a session
-  // through outages up to 15 s and rebuild it after that; link pings keep the path warm meanwhile).
+  // Relay startup has an 8 s deadline. Once streaming, keep the same relay during
+  // short interruptions and end the session after 20 s without authenticated traffic.
   bool dead() const {
     const int64_t now = rdpplus::rdpt::link_now_us(), heard = link_.last_heard_us();
     if (!link_.locked()) return now - created_us_ > 8000000;
@@ -304,8 +357,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
     if (streaming_.exchange(false)) source_->RemoveSink(this);
     if (!running_.exchange(false)) { link_.stop(); return; }
     cv_.notify_all();
-    link_.stop();  // also ends a STUN wait in the gatherer
-    if (gatherer_.joinable()) gatherer_.join();
+    link_.stop();
     if (encoder_thread_.joinable()) encoder_thread_.join();
   }
 
@@ -330,7 +382,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         rdpt_host_detail::write_local_log("RDPT_ENCODER invalid_frame_bytes=" + std::to_string(image.size()));
         return Result(Result::ERROR_SEND_FAILED);
       }
-      link_.queue(std::move(packets), false, key || recovery);
+      link_.queue(std::move(packets), false);
       if (key) {
         // Don't restart an IDR while its tail is queued or its acknowledgement is in flight.
         const auto wait = rdpt_host_detail::FrameAdmission::delay_us(link_.queued_bytes(), rate_.rate());
@@ -374,7 +426,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       }
       if (fresh) queue_ms_ = fb->delay_ms;
       link_.set_pacing_bps(rate_.rate());
-      if (!repairs.empty()) link_.queue(std::move(repairs), true, true);
+      if (!repairs.empty()) link_.queue(std::move(repairs), true);
       // One IDR per gap however often the receiver repeats its request (rdpplus/keyframe_gate.hpp).
       if (rtt > 0) min_idr_gap_us_.store(std::clamp<int64_t>(int64_t(rtt * 1500), 400000, 1500000));
     }
@@ -388,6 +440,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
     mf_ = nullptr;
     encoder_.reset();
     width_ = height_ = encode_errors_ = 0;
+    resolution_floor_hit_ = resolution_floor_pressure_ = false;
     force_key_ = true;
   }
   void encode_loop() {
@@ -454,7 +507,9 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       // Keeping the source resolution here makes each IDR too large for a weak path
       // to assemble before the receiver deadline and adds more frames behind it.
       const double resolution_bpp = rdpt_host_detail::clarity_bpp_for_queue(clarity_bpp, queue_ms_.load());
-      const auto budget_size = rdpt_host_detail::adapt_resolution(enc_w, enc_h, target, eff_fps, resolution_bpp);
+      const auto budget_size = rdpt_host_detail::adapt_resolution(enc_w, enc_h, target, eff_fps, resolution_bpp, min_resolution_);
+      floor_width_ = budget_size.floor_width;
+      floor_height_ = budget_size.floor_height;
       const bool source_changed = source_width_ != enc_w || source_height_ != enc_h;
       source_width_ = enc_w; source_height_ = enc_h;
       if (!source_changed && width_ > 0 && height_ > 0 && (budget_size.first != width_ || budget_size.second != height_)) {
@@ -545,6 +600,8 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         width_ = enc_w; height_ = enc_h; applied_ = 0; applied_fps_ = 0; force_key_ = true;
         resolution_pressure_since_us_ = resolution_recovery_since_us_ = 0;
       }
+      resolution_floor_hit_ = budget_size.at_floor && width_ == budget_size.first && height_ == budget_size.second;
+      resolution_floor_pressure_ = budget_size.at_floor;
       const bool rate_changed = target > applied_ / 100 * 108 || target < applied_ / 100 * 92;
       if (!applied_ || eff_fps != applied_fps_ ||
           (rate_changed && (target < applied_ * 0.75 || now - last_rate_update_us_ >= 250000))) {
@@ -649,8 +706,8 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
   }
   void apply_path_cap(int64_t now) {
     const bool relayed = link_.relayed();
-    if (relayed == relayed_ && path_changes_seen_ == link_.path_changes()) return;
-    relayed_ = relayed; path_changes_seen_ = link_.path_changes();
+    if (relayed == relayed_) return;
+    relayed_ = relayed;
     const uint32_t cap = relayed ? std::min(max_bps_, rdpplus::relay_bps_cap) : max_bps_;
     force_key_ = true;
     admission_ = {};
@@ -661,18 +718,15 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
     {
       std::lock_guard lock(sender_mutex_);
       link_.clear_queue();
-      sender_.on_path_change();
       has_ack_ = false;
       receiver_needs_key_ = receiver_needs_rfi_ = false;
       queue_ms_ = 0;
-      rate_.on_path_change();
       rate_.set_max(cap);
       if (relayed) rate_.cap_rate(4500000);
       link_.set_pacing_bps(rate_.rate());
     }
-    std::cout << "RDPT_PATH now=" << peer() << " changes=" << path_changes_seen_ << " relay_bound=" << link_.relay_bound()
+    std::cout << "RDPT_RELAY_SELECTED path=" << peer() << " relay_bound=" << link_.relay_bound()
               << " max_kbps=" << cap / 1000 << " at_ms=" << (now - created_us_) / 1000 << '\n';
-    rdpt_host_detail::write_local_log("ANOMALY_PATH_CHANGE");
   }
   uint32_t current_rate() { std::lock_guard lock(sender_mutex_); return rate_.rate(); }
   // What the encoder may produce once parity and headers are paid for.
@@ -696,8 +750,9 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
          << " size=" << width_ << "x" << height_ << " fps=" << frames_.exchange(0) / 2 << " fec=" << fec * 100 << "% loss=" << loss * 100 << "% burst=" << burst
          << " rtt_ms=" << link_.rtt_ms() << " queue_ms=" << queue_ms_.load() << " state=" << state << " repairs=" << repairs
          << " qp=" << last_qp_.load() << " keyframes=" << keyframes_.load() << " flushes=" << flushes_.load() << " pacer_kb=" << link_.queued_bytes() / 1024 << " path=" << peer()
+         << " min_res=" << min_resolution_.width << 'x' << min_resolution_.height << " floor_res=" << floor_width_ << 'x' << floor_height_
+         << " floor_pressure=" << (resolution_floor_pressure_ ? "yes" : "no") << " floor_hit=" << (resolution_floor_hit_ ? "yes" : "no")
          << " relay=" << (link_.relay_refused() ? "refused" : link_.relay_bound() ? (link_.relay_peer_bound() ? "ready" : "bound") : "-")
-         << " second=" << (link_.alt_alive() ? link_.alt_kind() : "-") << " second_rtt_ms=" << link_.alt_rtt_ms() << " dup_kb=" << link_.duplicate_bytes() / 1024
          << " idle_skips=" << idle_skips_ << " pressure_skips=" << backpressure_skips_;
     std::cout << line.str() << '\n';
     rdpt_host_detail::write_local_log(line.str());
@@ -707,16 +762,15 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
   rdpplus::rdpt::Offer offer_;
   webrtc::VideoSourceInterface<webrtc::VideoFrame>* source_;
   const int fps_;
-  std::vector<std::pair<std::string, uint16_t>> stun_;
   RdptRelaySetup relay_;
   rdpplus::rdpt::UdpLink link_;
   std::mutex sender_mutex_;
   rdpplus::rdpt::Sender sender_;
   rdpplus::rdpt::RateController rate_;
   const uint32_t max_bps_;
+  rdpt_host_detail::ResolutionFloor min_resolution_;
   const int64_t created_us_;
-  bool relayed_ = false, loopback_only_ = false;
-  uint32_t path_changes_seen_ = 0;
+  bool relayed_ = false;
   int64_t next_encode_us_ = 0, key_guard_until_us_ = 0;
   rdpt_host_detail::FrameAdmission admission_;
   rdpt_host_detail::IdleDesktop idle_;
@@ -730,7 +784,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
   int64_t last_low_rate_log_us_ = 0, last_high_loss_log_us_ = 0, last_queue_spike_log_us_ = 0;
   int64_t last_rate_update_us_ = 0;
   std::atomic<bool> running_{false}, streaming_{false}, failed_{false}, force_key_{true};
-  std::thread gatherer_, encoder_thread_;
+  std::thread encoder_thread_;
   std::mutex mutex_;
   std::optional<std::string> answer_, control_out_;
   std::mutex frame_mutex_;
@@ -742,6 +796,8 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
   bool force_mf_ = false, use_nvenc_ = false;
   std::atomic<bool> mf_hw_fallback_{false};
   int width_ = 0, height_ = 0, encode_errors_ = 0, applied_fps_ = 0;
+  int floor_width_ = 0, floor_height_ = 0;
+  bool resolution_floor_hit_ = false, resolution_floor_pressure_ = false;
   uint32_t applied_ = 0, frame_id_ = 0, pending_rfi_ack_ = 0;
   int64_t last_idr_us_ = 0, last_rfi_us_ = 0;
   std::atomic<int64_t> min_idr_gap_us_{400000};

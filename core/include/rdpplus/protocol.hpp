@@ -1,6 +1,4 @@
 #pragma once
-#include <algorithm>
-#include <bitset>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -78,26 +76,18 @@ inline std::vector<uint8_t> encode(Type type, uint64_t epoch, uint64_t seq,
   out.insert(out.end(), payload.begin(), payload.end());
   return out;
 }
-// Input arrives on up to two reliable ordered channels (the media connection and
-// a TCP-relayed backup) carrying the same numbered messages. Each number is
-// applied once, whichever channel delivers it first; a message that only one
-// channel carried may arrive after later numbers, so a recent window is kept.
+// Input arrives on one reliable ordered channel. Ignore repeated or older
+// messages and reject messages from another session or an excessive jump.
 class InputSequence {
  public:
   enum class Arrival { fresh, duplicate, invalid };
-  static constexpr uint64_t window = 1024, max_jump = 4096;
-  void reset(uint64_t epoch) { epoch_ = epoch; last_ = 0; seen_.reset(); }
+  static constexpr uint64_t max_jump = 4096;
+  void reset(uint64_t epoch) { epoch_ = epoch; last_ = 0; }
   Arrival arrive(const Message& message) {
     const uint64_t seq = message.sequence;
-    if (!epoch_ || message.epoch != epoch_ || !seq || seq > last_ + max_jump) return Arrival::invalid;
-    if (seq <= last_) {
-      if (last_ - seq >= window || seen_[seq % window]) return Arrival::duplicate;
-      seen_[seq % window] = true;
-      return Arrival::fresh;
-    }
-    // Forget the numbers that leave the window; skipped ones may still arrive.
-    for (uint64_t n = seq - std::min(seq - last_, window) + 1; n < seq; ++n) seen_[n % window] = false;
-    seen_[seq % window] = true;
+    if (!epoch_ || message.epoch != epoch_ || !seq) return Arrival::invalid;
+    if (seq <= last_) return Arrival::duplicate;
+    if (seq - last_ > max_jump) return Arrival::invalid;
     last_ = seq;
     return Arrival::fresh;
   }
@@ -105,6 +95,5 @@ class InputSequence {
  private:
   uint64_t epoch_ = 0;
   uint64_t last_ = 0;
-  std::bitset<window> seen_;
 };
 }

@@ -45,7 +45,13 @@ fn clean_old_viewer_logs(directory: &std::path::Path) {
     }
 }
 
-fn start_viewer_logger() -> SyncSender<String> {
+#[derive(Clone)]
+struct ViewerLogger {
+    local: SyncSender<String>,
+    upload: crate::diagnostics::Upload,
+}
+
+fn start_viewer_logger(upload: crate::diagnostics::Upload) -> ViewerLogger {
     let (tx, rx) = mpsc::sync_channel::<String>(128);
     let _ = std::thread::Builder::new()
         .name("viewer-log-writer".into())
@@ -77,7 +83,7 @@ fn start_viewer_logger() -> SyncSender<String> {
                 }
             }
         });
-    tx
+    ViewerLogger { local: tx, upload }
 }
 
 fn metadata_len(path: &std::path::Path) -> Option<u64> {
@@ -85,7 +91,7 @@ fn metadata_len(path: &std::path::Path) -> Option<u64> {
 }
 
 fn queue_viewer_log(
-    tx: &SyncSender<String>,
+    tx: &ViewerLogger,
     event: &str,
     phase: &str,
     path: &str,
@@ -101,7 +107,8 @@ fn queue_viewer_log(
         "{event} phase={phase} path={path} network_health={health} rtt={} fps={} frozen={} reconnects={reconnects} reason={reason}",
         metric(rtt), metric(fps), frozen as u8
     );
-    let _ = tx.try_send(line);
+    tx.upload.record(line.clone(), event != "VIEWER_SAMPLE");
+    if let Err(error) = tx.local.try_send(line) { eprintln!("VIEWER_DIAG local_log_queue_failed error={error}"); }
 }
 
 fn network_summary(rtt: f64, fps: f64) -> String {
@@ -116,10 +123,6 @@ fn network_summary(rtt: f64, fps: f64) -> String {
         "FPS 未测量".to_owned()
     };
     format!("{rtt} · {fps}")
-}
-
-fn terminal_video_fallback_error(reason: &str) -> bool {
-    reason.contains("备用视频线路未能恢复")
 }
 
 pub struct Panel {
@@ -304,7 +307,8 @@ impl Panel {
         if !info.is_object() {
             return Err("viewer info 无效".into());
         }
-        let logger = start_viewer_logger();
+        let diagnostics = crate::diagnostics::Upload::start(bridge.clone(), info["handle"].as_str().expect("validated handle").to_owned(), info["diagnosticSession"].as_str().unwrap_or_default().to_owned(), info["diagnosticScope"].as_str().unwrap_or_default().to_owned())?;
+        let logger = start_viewer_logger(diagnostics.clone());
         queue_viewer_log(&logger, "VIEWER_SESSION_OPEN", "connecting", "unknown", 0, None, None, false, 0, "session_open");
         let ui = SessionWindow::new().map_err(|e| e.to_string())?;
         ui.set_brand_image(crate::icon());
@@ -335,7 +339,7 @@ impl Panel {
         ui.set_quality_index(quality_index as i32);
         let audio_enabled = !fixture || info["fixtureAudio"] == true;
         ui.set_audio(audio_enabled);
-        let manager = Manager::start(bridge.clone(), info, quality, view_only, audio_enabled);
+        let manager = Manager::start(bridge.clone(), info, quality, view_only, audio_enabled, diagnostics);
         let shared = manager.shared.clone();
         let tx = manager.tx.clone();
         let input = Rc::new(RefCell::new(Input {
@@ -660,14 +664,6 @@ impl Panel {
                             u.set_retry_text(error.clone().into());
                         }
                     }
-                    3 if terminal_video_fallback_error(&error) => {
-                        // The viewer already tried RDPT and completed its bounded host-resume
-                        // handshake. Rebuilding the same strict session cannot make an older
-                        // host understand rdpt-fallback, so leave this as a clear manual retry.
-                        r.cancel();
-                        u.set_failed(true);
-                        u.set_retry_text(error.clone().into());
-                    }
                     3 => match r.failed(now, &error) {
                         // A session that had been working is rebuilt automatically; only the
                         // small pill shows meanwhile, the picture keeps its last frame.
@@ -725,14 +721,13 @@ impl Panel {
             }
             let stats = shared.stats.lock().expect("stats mutex").clone();
             if let Some(stats) = stats.as_ref() {
-                let path = if stats.relayed { "relay" } else { "direct" };
                 last_rtt = Some(stats.rtt);
                 last_fps = Some(stats.fps);
                 u.set_path(stats.path.clone().into());
                 u.set_network(network_summary(stats.rtt, stats.fps).into());
-                if !stats.path.is_empty() && !stats.path.contains("恢复中") && path != last_path {
-                    queue_viewer_log(&timer_logger, "VIEWER_PATH_CHANGED", match phase { Phase::Connecting => "connecting", Phase::Connected => "connected", Phase::Reconnecting => "reconnecting", Phase::Failed => "failed", Phase::Ended => "ended" }, path, last_health, last_rtt, last_fps, false, timer_retry.borrow().attempt(), "path_changed");
-                    last_path = path.to_owned();
+                if stats.relayed && last_path != "relay" {
+                    last_path = "relay".to_owned();
+                    queue_viewer_log(&timer_logger, "VIEWER_RELAY_READY", match phase { Phase::Connecting => "connecting", Phase::Connected => "connected", Phase::Reconnecting => "reconnecting", Phase::Failed => "failed", Phase::Ended => "ended" }, &last_path, last_health, last_rtt, last_fps, false, timer_retry.borrow().attempt(), "relay_ready");
                 }
             }
             {
@@ -869,12 +864,6 @@ impl Drop for Panel {
 }
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn resumed_video_fallback_failure_is_not_retried_as_a_new_strict_session() {
-        assert!(super::terminal_video_fallback_error("抗丢包线路持续异常，备用视频线路未能恢复，请检查网络后手动重试。"));
-        assert!(!super::terminal_video_fallback_error("网络连接已断开"));
-    }
-
     #[test]
     fn network_summary_reports_only_measured_values() {
         assert_eq!(super::network_summary(24.4, 59.6), "RTT 24ms · 60 FPS");

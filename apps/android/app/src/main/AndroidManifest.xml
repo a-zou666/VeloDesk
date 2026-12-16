@@ -10,8 +10,6 @@
     <!-- WebRTC monitors network changes while gathering ICE candidates. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    <!-- RDPT second network: keeps cellular up next to Wi-Fi for key frames and repairs (rdpt/RdptVideo.kt). -->
-    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <!-- Wi-Fi low-latency lock during a remote session. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <application android:label="@string/app_name" android:theme="@style/AppTheme" android:icon="@mipmap/velodesk_icon" android:enableOnBackInvokedCallback="false"

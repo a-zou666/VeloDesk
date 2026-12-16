@@ -101,16 +101,6 @@ class Sender {
     queued_bytes_ = queued_bytes;
   }
   void discard_pending_frames() { frames_.clear(); }
-  void on_path_change() {
-    discard_pending_frames();
-    est_ = LossEstimator{};
-    costs_.clear();
-    rtt_ms_ = 60;
-    pacing_bps_ = 0; queued_bytes_ = 0;
-    repair_refill_us_ = -1; repair_tokens_ = 0;
-    drain_until_ = 0; parity_credit_ = 0;
-    key_request_ = rfi_request_ = false;
-  }
   uint32_t encoder_budget_bps(int64_t now_us, uint32_t pacing_bps) const {
     // Account for actual rounding to whole shards, key-frame protection, headers and
     // reactive repairs. The nominal cost covers startup and a sudden increase in loss.

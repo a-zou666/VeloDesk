@@ -8,7 +8,6 @@
 #include "rdpplus/rdpt/relay.hpp"
 #include "rdpplus/rdpt/envelope.hpp"
 #include "rdpplus/rdpt/rate.hpp"
-#include "rdpplus/rdpt/stun.hpp"
 #include "rdpplus/rdpt/gf256.hpp"
 #include "rdpplus/rdpt/rs.hpp"
 #include "rdpplus/rdpt/wire.hpp"
@@ -272,51 +271,29 @@ void weak_network(const char* report_path) {
 void control_messages() {
   Offer o;
   for (int i = 0; i < 32; ++i) o.key[size_t(i)] = uint8_t(i);
+  for (int i = 0; i < 16; ++i) o.relay_token[size_t(i)] = uint8_t(0xA0 + i);
   o.session = 77;
-  o.candidates = {{"192.168.1.20", 50000}, {"2001:db8::5", 50001}};
+  o.relays = {{"203.0.113.10", 3478}, {"2001:db8::7", 3478}, {"9.9.9.9", 1}};
   const auto text = encode_offer(o);
   CHECK(control_kind(text) == "rdpt-offer");
+  CHECK(text.find("9.9.9.9") == std::string::npos);
   auto back = decode_offer(text);
-  CHECK(back && back->session == 77 && back->key == o.key && back->candidates == o.candidates);
-  CHECK(!decode_offer("rdpt-offer 1\nkey 00\nsession 1\ncand 1.2.3.4 5\n"));
-  CHECK(!decode_offer(text.substr(0, text.find("cand"))));
-  CHECK(!decode_offer("rdpt-offer 1\nkey " + std::string(64, 'a') + "\nsession 0\ncand 1.2.3.4 5\n"));
+  CHECK(back && back->session == 77 && back->key == o.key && back->relay_token == o.relay_token);
+  CHECK(back->relays.size() == 2 && back->relays[1].ip == "2001:db8::7");
+  CHECK(!back->rfi);
+  o.rfi = true;
+  CHECK(decode_offer(encode_offer(o))->rfi);
+  CHECK(!decode_offer(text + "cand 1.2.3.4 5\n"));
+  CHECK(!decode_offer("rdpt-offer 1\nkey " + std::string(64, 'a') + "\nsession 3\n"));
+  CHECK(!decode_offer("rdpt-offer 1\nkey " + std::string(64, 'a') + "\nsession 0\nrelay " + std::string(32, 'b') + "\nrcand 1.2.3.4 5\n"));
+  CHECK(!decode_offer("rdpt-offer 1\nkey " + std::string(64, 'a') + "\nsession 3bad\nrelay " + std::string(32, 'b') + "\nrcand 1.2.3.4 5\n"));
+  CHECK(!decode_offer("rdpt-offer 1\nkey " + std::string(64, 'a') + "\nsession 3\nrelay 00\nrcand 1.2.3.4 5\n"));
   CHECK(!parse_candidate("1.2.3.4 70000") && !parse_candidate("evil;host 5") && !parse_candidate("1.2.3.4 5 6"));
-  auto answer = decode_answer(encode_answer({{"10.0.0.2", 4000}}));
-  CHECK(answer && answer->size() == 1 && (*answer)[0].port == 4000);
+  CHECK(decode_answer(encode_answer(true))->rfi);
+  CHECK(!decode_answer(encode_answer(false))->rfi);
   CHECK(!decode_answer("rdpt-answer 1\n"));
-  // Relay lines: optional, ignored by older peers, and an answer may then carry no candidate.
-  Offer r = o;
-  r.relay = true;
-  for (int i = 0; i < 16; ++i) r.relay_token[size_t(i)] = uint8_t(0xA0 + i);
-  r.relays = {{"203.0.113.10", 3478}, {"2001:db8::7", 3478}, {"9.9.9.9", 1}};
-  Offer rfi_o = o; rfi_o.rfi = true;
-  const auto rfi_offer = encode_offer(rfi_o);
-  auto rfi_back = decode_offer(rfi_offer);
-  CHECK(rfi_back && rfi_back->rfi && !decode_offer(text)->rfi);
-  CHECK(answer_rfi(encode_answer({{"10.0.0.2", 4000}}, false, true)));
-  CHECK(!answer_rfi(encode_answer({{"10.0.0.2", 4000}}, false, false)));
-  const auto rt = encode_offer(r);
-  CHECK(rt.find("relay a0a1a2a3a4a5a6a7a8a9aaabacadaeaf\nrcand 203.0.113.10 3478\nrcand 2001:db8::7 3478\n") != std::string::npos);
-  CHECK(rt.find("9.9.9.9") == std::string::npos);
-  auto rb = decode_offer(rt);
-  CHECK(rb && rb->relay && rb->relay_token == r.relay_token && rb->relays.size() == 2 && rb->relays[1].ip == "2001:db8::7");
-  CHECK(!decode_offer(text)->relay);
-  CHECK(!decode_offer("rdpt-offer 1\nkey " + std::string(64, 'a') + "\nsession 3\nrelay 00\nrcand 1.2.3.4 5\n"));  // short token, no cand
-  auto ro = decode_offer("rdpt-offer 1\nkey " + std::string(64, 'a') + "\nsession 3\nrelay " + std::string(32, 'b') + "\nrcand 1.2.3.4 5\n");
-  CHECK(ro && ro->candidates.empty() && ro->relay);
-  auto relay_only = encode_answer({}, true);
-  CHECK(answer_relay(relay_only) && decode_answer(relay_only) && decode_answer(relay_only)->empty());
-  CHECK(!answer_relay(encode_answer({{"10.0.0.2", 4000}})));
-  const auto second = encode_second({{"2408:8000::9", 40000}, {"111.1.2.3", 40001}});
-  CHECK(control_kind(second) == "rdpt-second" && second == "rdpt-second 1\ncand 2408:8000::9 40000\ncand 111.1.2.3 40001\n");
-  auto sb = decode_second(second);
-  CHECK(sb && sb->size() == 2 && (*sb)[1].port == 40001);
-  CHECK(!decode_second("rdpt-second 1\n") && !decode_second("rdpt-offer 1\ncand 1.2.3.4 5\n"));
-  CHECK(std::string(address_class("192.168.3.4")) == "lan4" && std::string(address_class("100.80.1.1")) == "cgnat4");
-  CHECK(std::string(address_class("8.8.8.8")) == "wan4" && std::string(address_class("2408:8000::1")) == "ipv6");
+  CHECK(!decode_answer("rdpt-answer 1\nrelay 1\ncand 1.2.3.4 5\n"));
   CHECK(control_kind("rdpt-stop silent") == "rdpt-stop");
-  CHECK(control_kind("rdpt-strict") == "rdpt-strict");
   auto video = video_payload(1920, 1080, true, reinterpret_cast<const uint8_t*>("\0\0\0\1g"), 5);
   CHECK(hex(video) == "800738040100000000000001" "67");
   auto vh = decode_video_header(video.data(), video.size());
@@ -366,26 +343,15 @@ void relay_wire() {
   bound[2] = 1; CHECK(!decode_relay_reply(bound.data(), bound.size()));
 }
 
-void stun_parsing() {
-  std::array<uint8_t, 12> txn{};
-  for (int i = 0; i < 12; ++i) txn[size_t(i)] = uint8_t(i + 1);
-  auto req = stun_request(txn);
-  CHECK(req.size() == 20 && is_stun(req.data(), req.size()));
-  auto v4 = unhex("010100182112a4420102030405060708090a0b0c802200056162636465000000002000080001f523ea12d547");
-  auto m = stun_mapped(v4.data(), v4.size(), txn);
-  CHECK(m && !m->v6 && m->port == 54321 && m->ip[0] == 203 && m->ip[1] == 0 && m->ip[2] == 113 && m->ip[3] == 5);
-  auto v6 = unhex("010100182112a4420102030405060708090a0b0c002000140002f5230113a9fa0102030405060708090a0b0d");
-  m = stun_mapped(v6.data(), v6.size(), txn);
-  CHECK(m && m->v6 && m->port == 54321 && m->ip[0] == 0x20 && m->ip[1] == 0x01 && m->ip[15] == 1);
-  auto other = txn; other[0] ^= 1;
-  CHECK(!stun_mapped(v4.data(), v4.size(), other));
-  auto s = stun_server_from_url("turn:relay.example.com:3478?transport=udp");
-  CHECK(s && s->first == "relay.example.com" && s->second == 3478);
-  CHECK(!stun_server_from_url("turn:relay.example.com:443?transport=tcp"));
-  s = stun_server_from_url("turn:[2001:db8::1]:5349");
-  CHECK(s && s->first == "2001:db8::1" && s->second == 5349);
-  s = stun_server_from_url("stun:1.2.3.4");
-  CHECK(s && s->second == 3478);
+void relay_url_parsing() {
+  auto r = relay_server_from_url("turn:relay.example.com:3478?transport=udp");
+  CHECK(r && r->first == "relay.example.com" && r->second == 3478);
+  r = relay_server_from_url("turn:[2001:db8::1]:5349");
+  CHECK(r && r->first == "2001:db8::1" && r->second == 5349);
+  r = relay_server_from_url("turn:relay.example.com");
+  CHECK(r && r->second == 3478);
+  for (const auto* bad : {"stun:1.2.3.4", "turn:x:443?transport=tcp", "turn:x:3478junk", "turn:x:0", "turn:x:65536", "turn:[]:3478", "turn:[::1]junk", "turn:2001:db8::1"})
+    CHECK(!relay_server_from_url(bad));
 }
 
 void desktop_mixed_traffic(const char* report_path) {
@@ -658,40 +624,36 @@ void rate_control() {
   b.on_rtt(60);
   for (int64_t t = 0; t < 3000000; t += 20000) b.on_feedback(t, 120, 0.0);
   CHECK(b.rate() < 4000000 && b.cuts() >= 3 && std::string(b.state()) != "probe");
-  // Loss beyond what parity can cover also lowers it.
+  // Persistent loss without queue growth is ambiguous. A single rate probe that
+  // does not improve delivery must not become a permanent bitrate cut or policer cap.
   RateController c(10000000, 500000, 20000000);
   for (int64_t t = 0; t < 3000000; t += 20000) c.on_feedback(t, 0, 0.4);
-  CHECK(c.rate() < 6200000);
+  CHECK(c.rate() > 9000000 && c.policer_cap() == 0 && c.cuts() == 0);
   // Never below the floor.
   for (int64_t t = 3000000; t < 30000000; t += 20000) b.on_feedback(t, 500, 0.0);
   CHECK(b.rate() == 500000);
-  // Small-bandwidth relay policer (80% loss, empty queue) rapidly cuts down below 400 kbps.
+  // A fixed high random loss fraction with no queue cannot prove a bandwidth policer.
+  // Closed-loop token-bucket cases above exercise the real policer signal through LossEstimator.
   RateController low(2000000, 250000, 10000000);
   low.on_rtt(80);
   for (int64_t t = 0; t < 3000000; t += 100000) low.on_feedback(t, 5, 0.80, 0.80);
-  CHECK(low.rate() < 400000);
+  CHECK(low.rate() > 1800000 && low.policer_cap() == 0 && low.cuts() == 0);
   const auto recovered_start = rdpt_start_rate_bps(12000000, low.rate() * 4 / 5);
-  CHECK(recovered_start == 250000);
+  CHECK(recovered_start == low.rate() * 4 / 5);
 
   QueueDelay q;
   for (int64_t t = 0; t < 3000; t += 5) q.arrival(1000000 + t + (t % 17), uint32_t(t));
   CHECK(q.value() <= 2);
   for (int64_t t = 3000; t < 3600; t += 5) q.arrival(1000000 + t + 60, uint32_t(t));
   CHECK(q.value() >= 55 && q.value() <= 65);
-  // Path switch (e.g. direct -> +50ms higher-RTT relay): reset prevents 60s of false queue cuts.
-  q.reset();
-  for (int64_t t = 4000; t < 6000; t += 5) q.arrival(1000000 + t + 50, uint32_t(t));
-  CHECK(q.value() <= 5);
-  b.on_path_change();
-  const uint32_t before_path = b.rate();
-  for (int64_t t = 30000000; t < 33000000; t += 20000) b.on_feedback(t, q.value(), 0.0, 0.0);
-  CHECK(b.rate() >= before_path);
+
 }
 
 #ifdef _WIN32
-// Real sockets on the loopback interface: probing, encryption, pacing, feedback and repair,
+// Real relay sockets exercise encryption, pacing, feedback and repair,
 // with 5% of the host's datagrams dropped at the client in pairs.
-void udp_loopback(const char* report_path) {
+void udp_relay_loss(const char* report_path) {
+  TestRelay relay("pw");
   std::array<uint8_t, 32> key{};
   for (int i = 0; i < 32; ++i) key[size_t(i)] = uint8_t(200 - i);
   std::mutex mutex;
@@ -711,8 +673,10 @@ void udp_loopback(const char* report_path) {
     for (auto& f : receiver.on_packet(link_now_us(), p, n)) got[f.id] = std::move(f.data);
   }));
   client.simulate_loss(50, 2);
-  host.set_remote(client.local_candidates(true));
-  client.set_remote(host.local_candidates(true));
+  RelayToken token{}; token[0] = 91;
+  const std::vector<Candidate> relays = {{"127.0.0.1", relay.port()}};
+  CHECK(host.set_relay(relays, token, relay_host, "u", "pw"));
+  CHECK(client.set_relay(relays, token, relay_client, "u", "pw"));
   for (int i = 0; i < 200 && !(host.locked() && client.locked()); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
   CHECK(host.locked() && client.locked());
   host.set_pacing_bps(40000000);
@@ -743,7 +707,7 @@ void udp_loopback(const char* report_path) {
   int ok = 0, corrupt = 0;
   for (auto& [id, data] : got) { if (sent[id] == data) ++ok; else ++corrupt; }
   char line[256];
-  std::snprintf(line, sizeof line, "RDPT_LOOPBACK real UDP 5%% loss (pairs) delivered=%d/%d corrupt=%d rtt_ms=%.3f received_packets=%llu repairs=%llu pongs=%llu\n", ok, frames, corrupt,
+  std::snprintf(line, sizeof line, "RDPT_RELAY real UDP 5%% loss (pairs) delivered=%d/%d corrupt=%d rtt_ms=%.3f received_packets=%llu repairs=%llu pongs=%llu\n", ok, frames, corrupt,
                 host.rtt_ms(), (unsigned long long)client.received_packets(), (unsigned long long)sender.repair_shards(), (unsigned long long)host.pongs());
   std::fputs(line, stdout);
   if (FILE* report = report_path ? std::fopen(report_path, "a") : nullptr) { std::fputs(line, report); std::fclose(report); }
@@ -752,165 +716,6 @@ void udp_loopback(const char* report_path) {
   CHECK(host.pongs() > 0 && host.rtt_ms() > 0 && host.rtt_ms() < 200);
   host.stop(); client.stop();
 }
-// Real sockets: (1) relay-only path, (2) direct path that dies and fails over to the warm relay
-// within a second, then returns to direct once it answers again.
-void udp_relay(const char* report_path) {
-  std::array<uint8_t, 32> key{};
-  for (int i = 0; i < 32; ++i) key[size_t(i)] = uint8_t(7 * i);
-  RelayToken token{};
-  for (int i = 0; i < 16; ++i) token[size_t(i)] = uint8_t(0x30 + i);
-  TestRelay relay("pw");
-  const std::vector<Candidate> relays = {{"127.0.0.1", relay.port()}};
-  std::atomic<int> got{0};
-  // Datagrams the client's handler sees from the host over the current path in ms milliseconds.
-  auto stream = [&](UdpLink& from, int ms) {
-    const int before = got.load();
-    for (int t = 0; t < ms; t += 10) {
-      Feedback fb; fb.session = 5;
-      from.send_now(encode_feedback(fb));
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    return got.load() - before;
-  };
-  char line[320];
-  {
-    UdpLink host(key, to_client, to_host), client(key, to_host, to_client);
-    CHECK(host.open([](const uint8_t*, size_t) {}));
-    CHECK(client.open([&](const uint8_t* p, size_t n) { if (decode_feedback(p, n)) ++got; }));
-    host.set_relay(relays, token, relay_host, "u", "pw");
-    client.set_relay(relays, token, relay_client, "u", "pw");
-    host.set_remote({}); client.set_remote({});  // relay only
-    for (int i = 0; i < 300 && !(host.locked() && client.locked() && host.relay_peer_bound()); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    CHECK(host.locked() && client.locked() && host.relayed() && client.relayed());
-    CHECK(host.path_kind() == "relay4" && host.relay_bound() && host.relay_peer_bound());
-    const int n = stream(host, 300);
-    std::snprintf(line, sizeof line, "RDPT_RELAY relay-only lock ok path=%s delivered=%d forwarded=%d binds=%d\n", host.path_kind().c_str(), n, relay.forwarded(), relay.binds());
-    std::fputs(line, stdout);
-    if (FILE* report = report_path ? std::fopen(report_path, "a") : nullptr) { std::fputs(line, report); std::fclose(report); }
-    CHECK(n >= 20);
-    host.stop(); client.stop();
-  }
-  {
-    // A wrong password is never bound: the relay stays silent and the link gives up binding.
-    UdpLink bad(key, to_client, to_host);
-    CHECK(bad.open([](const uint8_t*, size_t) {}));
-    bad.set_relay(relays, token, relay_host, "u", "wrong");
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
-    CHECK(!bad.relay_bound());
-    bad.stop();
-  }
-  {
-    // Direct-prefer & single-path lock: both ends prefer direct during handshake, then make one
-    // irreversible relay switch after a warm direct path goes quiet.
-    UdpLink host(key, to_client, to_host), client(key, to_host, to_client);
-    host.set_direct_prefer_ms(600);
-    client.set_direct_prefer_ms(600);
-    CHECK(host.open([](const uint8_t*, size_t) {}));
-    CHECK(client.open([&](const uint8_t* p, size_t n) { if (decode_feedback(p, n)) ++got; }));
-    RelayToken t2 = token; t2[0] ^= 0xFF;
-    host.set_relay(relays, t2, relay_host, "u", "pw");
-    client.set_relay(relays, t2, relay_client, "u", "pw");
-    host.set_remote(client.local_candidates(true), 600); client.set_remote(host.local_candidates(true), 600);
-    for (int i = 0; i < 300 && !(host.locked() && client.locked()); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    CHECK(host.locked() && client.locked() && !host.relayed() && !client.relayed() && host.path_kind() == "loopback");
-    CHECK(host.path_changes() == 0 && client.path_changes() == 0);
-    for (int i = 0; i < 300 && !(host.relay_bound() && host.relay_peer_bound() && client.relay_bound() && client.relay_peer_bound()); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    CHECK(host.relay_bound() && host.relay_peer_bound() && client.relay_bound() && client.relay_peer_bound());
-    // A short direct pause stays on direct. Stale BOUND without a relay round trip is insufficient.
-    host.block_direct(true); client.block_direct(true);
-    host.block_relay(true); client.block_relay(true);
-    for (int i = 0; i < 120; ++i) {
-      Feedback fb; fb.session = 5; fb.seq = uint32_t(i + 1);
-      host.send_now(encode_feedback(fb)); client.send_now(encode_feedback(fb));
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    CHECK(!host.relayed() && !client.relayed() && host.path_changes() == 0 && client.path_changes() == 0);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-    CHECK(!host.relayed() && !client.relayed());
-    host.block_relay(false); client.block_relay(false);
-    for (int i = 0; i < 100 && !(host.relayed() && client.relayed()); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    CHECK(host.relayed() && client.relayed() && host.path_changes() == 1 && client.path_changes() == 1);
-    host.block_direct(false); client.block_direct(false);
-    CHECK(stream(host, 300) >= 20);
-    CHECK(host.relayed() && client.relayed() && host.path_changes() == 1 && client.path_changes() == 1);
-    host.stop(); client.stop();
-  }
-  {
-    // Direct blocked at startup: after direct_prefer_ms (400 ms), falls back to relay4 and stays locked on relay4
-    // even once direct becomes reachable later.
-    UdpLink host(key, to_client, to_host), client(key, to_host, to_client);
-    host.set_direct_prefer_ms(400);
-    client.set_direct_prefer_ms(400);
-    host.block_direct(true); client.block_direct(true);
-    CHECK(host.open([](const uint8_t*, size_t) {}));
-    CHECK(client.open([&](const uint8_t* p, size_t n) { if (decode_feedback(p, n)) ++got; }));
-    RelayToken t3 = token; t3[0] ^= 0x55;
-    host.set_relay(relays, t3, relay_host, "u", "pw");
-    client.set_relay(relays, t3, relay_client, "u", "pw");
-    host.set_remote(client.local_candidates(true), 2000); client.set_remote(host.local_candidates(true), 2000);
-    for (int i = 0; i < 300 && !(host.locked() && client.locked()); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    CHECK(host.locked() && client.locked() && host.relayed() && client.relayed());
-    CHECK(stream(host, 200) >= 10);
-    host.block_direct(false); client.block_direct(false);
-    for (int i = 0; i < 100; ++i) {
-      Feedback fb; fb.session = 5; fb.seq = uint32_t(i + 1);
-      client.send_now(encode_feedback(fb));
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    CHECK(host.relayed() && client.relayed() && host.path_changes() == 0 && client.path_changes() == 0);
-    std::snprintf(line, sizeof line, "RDPT_SINGLE_PATH direct+relay lock ok path_changes=%u/%u\n", host.path_changes(), client.path_changes());
-    std::fputs(line, stdout);
-    if (FILE* report = report_path ? std::fopen(report_path, "a") : nullptr) { std::fputs(line, report); std::fclose(report); }
-    host.stop(); client.stop();
-  }
-}
-// Client with two networks (Wi-Fi + cellular): key frames and repairs go over both, ordinary
-// shards over the main one; when the main network dies the host moves to the second in < 1.2 s.
-void udp_dual(const char* report_path) {
-  std::array<uint8_t, 32> key{};
-  for (int i = 0; i < 32; ++i) key[size_t(i)] = uint8_t(11 * i + 3);
-  std::atomic<int> got_a{0}, got_b{0};
-  UdpLink host(key, to_client, to_host), wifi(key, to_host, to_client), cell(key, to_host_alt, to_client);
-  CHECK(host.open([](const uint8_t*, size_t) {}));
-  CHECK(wifi.open([&](const uint8_t* p, size_t n) { if (decode_feedback(p, n)) ++got_a; }));
-  CHECK(cell.open([&](const uint8_t* p, size_t n) { if (decode_feedback(p, n)) ++got_b; }));
-  host.set_direct_prefer_ms(2000);
-  wifi.block_direct(true);
-  host.set_remote(wifi.local_candidates(true), 300);
-  cell.set_remote(host.local_candidates(true));
-  for (int i = 0; i < 100 && !host.alt_seen(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  CHECK(host.alt_seen() && !host.locked());
-  wifi.block_direct(false);
-  wifi.set_remote(host.local_candidates(true));
-  for (int i = 0; i < 300 && !(host.locked() && wifi.locked() && cell.locked() && host.alt_alive()); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  CHECK(host.locked() && host.alt_seen() && host.alt_alive());
-  CHECK(host.peer()->port == wifi.port());
-  Feedback fb; fb.session = 9;
-  for (int i = 0; i < 20; ++i) host.queue({encode_feedback(fb)}, false, true);   // "key frame": both networks
-  for (int i = 0; i < 20; ++i) host.queue({encode_feedback(fb)});                // ordinary: main only
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
-  const int a1 = got_a.load(), b1 = got_b.load();
-  CHECK(a1 == 40 && b1 == 20 && host.duplicate_bytes() > 0);
-  // Wi-Fi drops: the host hears only the cellular pings and moves the stream there.
-  wifi.stop();
-  const int64_t cut = link_now_us();
-  int64_t moved = 0;
-  while (link_now_us() - cut < 3000000) {
-    if (host.peer() && host.peer()->port == cell.port()) { moved = link_now_us() - cut; break; }
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  CHECK(moved > 0 && moved < 2400000);
-  for (int i = 0; i < 20; ++i) host.queue({encode_feedback(fb)});
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
-  const int b2 = got_b.load() - b1;
-  char line[200];
-  std::snprintf(line, sizeof line, "RDPT_DUAL both=%d/20 main_only_on_second=%d dup_bytes=%llu wifi_down->cellular_ms=%lld after_move=%d/20\n",
-                b1, b1 - 20, (unsigned long long)host.duplicate_bytes(), (long long)(moved / 1000), b2);
-  std::fputs(line, stdout);
-  if (FILE* report = report_path ? std::fopen(report_path, "a") : nullptr) { std::fputs(line, report); std::fclose(report); }
-  CHECK(b2 == 20);
-  host.stop(); cell.stop();
-}
 #endif
 }  // namespace
 
@@ -918,7 +723,7 @@ int main(int argc, char** argv) {
   control_messages();
   envelope();
   relay_wire();
-  stun_parsing();
+  relay_url_parsing();
   rate_control();
   policer_closed_loop();
   rfi_recovery_and_dual_loss();
@@ -928,9 +733,7 @@ int main(int argc, char** argv) {
   weak_network(argc > 1 ? argv[1] : nullptr);
   desktop_mixed_traffic(argc > 1 ? argv[1] : nullptr);
 #ifdef _WIN32
-  udp_loopback(argc > 1 ? argv[1] : nullptr);
-  udp_relay(argc > 1 ? argv[1] : nullptr);
-  udp_dual(argc > 1 ? argv[1] : nullptr);
+  udp_relay_loss(argc > 1 ? argv[1] : nullptr);
 #endif
   std::puts("rdpt_tests passed");
   return 0;

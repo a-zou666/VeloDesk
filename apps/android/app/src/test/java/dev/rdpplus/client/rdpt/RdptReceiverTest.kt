@@ -121,6 +121,38 @@ class RdptReceiverTest {
         assertFalse(r.keyNeeded)
     }
 
+    @Test fun dropsCompletedFramesWhenQueueMakesThemStaleAndRecoversAfterPathReset() {
+        val r = RdptReceiver(7)
+        val first = frame(0, bytes(500, 61), true, 0).single().second
+        assertEquals(listOf(0L), r.onPacket(1_000, first).map { it.id })
+
+        r.setQueueDelay(RdptReceiver.STALE_QUEUE_MS + 1)
+        val staleP = frame(1, bytes(500, 62), false, 0).single().second
+        assertTrue(r.onPacket(20_000, staleP).isEmpty())
+        assertEquals(1L, r.droppedFrames)
+        assertTrue(r.keyNeeded)
+
+        // A path handover clears the old route's queue estimate before new media is judged.
+        r.resetPathDelay()
+        val recoveredKey = frame(2, bytes(500, 63), true, 0).single().second
+        assertEquals(listOf(2L), r.onPacket(30_000, recoveredKey).map { it.id })
+        assertFalse(r.keyNeeded)
+    }
+
+    @Test fun doesNotDiscardAnIncompleteFrameUntilItsAssemblyFinishes() {
+        val r = RdptReceiver(7)
+        assertEquals(listOf(0L), r.onPacket(1_000, frame(0, bytes(500, 64), true, 0).single().second).map { it.id })
+        val parts = frame(1, bytes(3300, 65), false, 0)
+        r.setQueueDelay(RdptReceiver.STALE_QUEUE_MS + 1)
+        assertTrue(r.onPacket(2_000, parts[0].second).isEmpty())
+        assertEquals(0L, r.droppedFrames)
+
+        r.resetPathDelay()
+        val got = parts.drop(1).flatMap { (_, packet) -> r.onPacket(3_000, packet) }
+        assertEquals(listOf(1L), got.map { it.id })
+        assertEquals(0L, r.droppedFrames)
+    }
+
     @Test fun keepsOrderAndIgnoresOtherSessions() {
         val r = RdptReceiver(7)
         val f0 = frame(0, bytes(5000, 2), true, 0); val f1 = frame(1, bytes(3000, 3), false, 0)

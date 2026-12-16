@@ -17,8 +17,6 @@ internal class RdptCrypto(key: ByteArray) {
         const val OVERHEAD = HEADER + TAG
         const val TO_CLIENT = 1
         const val TO_HOST = 2
-        /** Client -> host over the second network (envelope.hpp to_host_alt). */
-        const val TO_HOST_ALT = 3
         fun head(direction: Int, counter: Long) = ByteArray(HEADER).also { h ->
             h[0] = MAGIC.toByte(); h[1] = direction.toByte()
             for (i in 0 until 8) h[2 + i] = (counter ushr (8 * i)).toByte()
@@ -45,7 +43,7 @@ internal class RdptCrypto(key: ByteArray) {
     fun open(p: ByteArray, n: Int): Opened? {
         if (n < OVERHEAD || (p[0].toInt() and 0xFF) != MAGIC) return null
         val direction = p[1].toInt() and 0xFF
-        if (direction != TO_CLIENT && direction != TO_HOST && direction != TO_HOST_ALT) return null
+        if (direction != TO_CLIENT && direction != TO_HOST) return null
         var counter = 0L
         for (i in 0 until 8) counter = counter or ((p[2 + i].toLong() and 0xFF) shl (8 * i))
         return try {

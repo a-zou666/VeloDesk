@@ -16,7 +16,7 @@ if(BUILD_TESTING)
   add_executable(rdpt_host_tests ../../tests/rdpt_host_tests.cpp)
   target_include_directories(rdpt_host_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
   list(APPEND host_targets rdpt_host_tests)
-  # NVENC host -> RDPT -> the Windows viewer's RdptViewer + Media Foundation decoder, direct and relay-only.
+  # NVENC host -> RDPT -> the Windows viewer's RdptViewer + Media Foundation decoder through the fixed relay.
   add_executable(rdpt_viewer_tests ../../tests/rdpt_viewer_tests.cpp)
   target_include_directories(rdpt_viewer_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../windows-rust/viewer-core")
   list(APPEND host_targets rdpt_viewer_tests)

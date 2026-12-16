@@ -118,7 +118,7 @@ inline bool run_self_test(webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInt
   std::unique_ptr<TestPeer> client;std::unique_ptr<HostSession> host;
   signal->BlockingCall([&]{client=std::make_unique<TestPeer>(factory,actual_desktop,ice);});
   bool answered=false,ok=false,fec=false;auto start=now_ms();
-  while(now_ms()-start<(ice.relay_only?60000:25000)&&!client->failed){
+  while(now_ms()-start<(!ice.urls.empty()?60000:25000)&&!client->failed){
     if(!host){auto offer=client->offer();if(!offer.empty())signal->BlockingCall([&]{host=std::make_unique<HostSession>(factory,desktop,offer,ice);});}
     if(desktop->failed)break;
     if(host){
@@ -150,7 +150,7 @@ inline bool run_self_test(webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInt
     }
     std::this_thread::sleep_for(20ms);
   }
-  std::cout<<"WebRTC loopback ("<<(ice.relay_only?"TURN relay only":actual_desktop?"desktop":"synthetic")<<"): decoded="<<client->frames<<", encrypted-channel-pong="<<client->pong<<", flexfec="<<fec<<", result="<<(ok?"PASS":"FAIL")<<'\n';
+  std::cout<<"WebRTC loopback ("<<(!ice.urls.empty()?"TURN relay only":actual_desktop?"desktop":"synthetic")<<"): decoded="<<client->frames<<", encrypted-channel-pong="<<client->pong<<", flexfec="<<fec<<", result="<<(ok?"PASS":"FAIL")<<'\n';
   signal->BlockingCall([&]{client.reset();host.reset();});desktop->stop();return ok;
 }
 

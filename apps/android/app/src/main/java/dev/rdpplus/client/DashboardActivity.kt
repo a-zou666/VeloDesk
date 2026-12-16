@@ -405,8 +405,6 @@ class DashboardActivity : Activity() {
             addView(heading("控制偏好"))
             addView(preferenceSpinner("Win 键替代", WinSubstitute.labels, "winSubstitute", WinSubstitute.explanation))
             addView(preferenceSpinner("触控滚动方式", TouchpadScroll.Mode.values().map { it.label }.toTypedArray(), "scrollMode"))
-            addView(preferenceSpinner("连接线路", ConnectionPathPresentation.options, "rdptPathMode",
-                ConnectionPathPresentation.explanation, defaultIndex = 0))
             addView(button("会话显示设置（全屏、旋转、画面铺满）") { SessionDisplaySettings.show(this@DashboardActivity) })
         }
         val about = card().apply {
@@ -437,7 +435,7 @@ class DashboardActivity : Activity() {
         val isTablet = homeLayout is TabletHomeLayout
         if (::brandBannerTitle.isInitialized) {
             brandBannerTitle.text = if (index == 0) "远控工作台" else "偏好设置"
-            brandBannerSub.text = if (index == 0) "千里江山 · 咫尺即达（直连优先单线锁定与视频外设映射）"
+            brandBannerSub.text = if (index == 0) "千里江山 · 咫尺即达（固定服务器中继与视频外设映射）"
             else "清简调度 · 弱网优先降帧保清晰，识别限速与参考帧恢复"
         }
         tabs.forEachIndexed { i, tab ->

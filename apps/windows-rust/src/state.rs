@@ -54,9 +54,6 @@ pub struct Recent {
 pub struct Prefs {
     pub quality: String,
     pub network: String,
-    // Ignored since 0.5.0 (desktop video is always RDPT); kept so older preference files still parse.
-    #[serde(default = "rdpt_auto")]
-    pub rdpt: String,
     pub recent: Option<Vec<Recent>>,
 }
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
@@ -70,7 +67,6 @@ pub struct Snapshot {
     pub grants_error: Option<String>,
 }
 
-fn rdpt_auto() -> String { "auto".into() }
 pub fn fetch(bridge: &Bridge) -> Result<Snapshot, String> { fetch_refresh(bridge,None,true) }
 pub fn fetch_refresh(bridge: &Bridge, previous:Option<&Snapshot>, full:bool) -> Result<Snapshot, String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);

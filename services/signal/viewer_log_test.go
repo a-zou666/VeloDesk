@@ -47,23 +47,13 @@ func TestViewerPrefs(t *testing.T) {
 	if p := readViewerPrefs(dir); p.Quality != "smooth" || p.Network != "auto" {
 		t.Fatalf("defaults: %+v", p)
 	}
-	if _, e := updateViewerPrefs(dir, "saver", "cellular", "", nil); e != nil {
+	if _, e := updateViewerPrefs(dir, "saver", "cellular", nil); e != nil {
 		t.Fatal(e)
 	}
-	if p := readViewerPrefs(dir); p.Quality != "saver" || p.Network != "cellular" || p.Rdpt != "auto" {
+	if p := readViewerPrefs(dir); p.Quality != "saver" || p.Network != "cellular" {
 		t.Fatalf("stored: %+v", p)
 	}
-	// RDPT switch: off sticks, unknown values are refused, other fields are kept.
-	if _, e := updateViewerPrefs(dir, "", "", "off", nil); e != nil {
-		t.Fatal(e)
-	}
-	if p := readViewerPrefs(dir); p.Rdpt != "off" || p.Quality != "saver" {
-		t.Fatalf("rdpt stored: %+v", p)
-	}
-	if _, e := updateViewerPrefs(dir, "", "", "maybe", nil); e == nil {
-		t.Fatal("invalid rdpt accepted")
-	}
-	if _, e := updateViewerPrefs(dir, "bogus", "", "", nil); e == nil {
+	if _, e := updateViewerPrefs(dir, "bogus", "", nil); e == nil {
 		t.Fatal("invalid quality accepted")
 	}
 	// A preference saved by an older client under a retired tier maps onto its replacement.
@@ -77,7 +67,7 @@ func TestViewerPrefs(t *testing.T) {
 		}
 	}
 	for _, tier := range qualityCatalog.Tiers {
-		if _, e := updateViewerPrefs(dir, tier.Value, "auto", "", nil); e != nil {
+		if _, e := updateViewerPrefs(dir, tier.Value, "auto", nil); e != nil {
 			t.Fatal(tier.Value, e)
 		}
 		if p := readViewerPrefs(dir); p.Quality != tier.Value {
@@ -87,7 +77,7 @@ func TestViewerPrefs(t *testing.T) {
 	// Recent connections are presentation-only, newest first, capped at three,
 	// and reject anything that is not a nine-digit device code.
 	for _, entry := range []viewerRecent{{Device: "111111111", Name: "one"}, {Device: "222222222", Name: "two"}, {Device: "333333333", Name: "three"}, {Device: "444444444", Name: "four"}, {Device: "not-a-code", Name: "bad"}} {
-		if _, e := updateViewerPrefs(dir, "", "", "", &entry); e != nil {
+		if _, e := updateViewerPrefs(dir, "", "", &entry); e != nil {
 			t.Fatal(e)
 		}
 	}
@@ -100,12 +90,12 @@ func TestViewerPrefs(t *testing.T) {
 	}
 }
 func TestDiagnosticEventSelection(t *testing.T) {
-	for _, tag := range []string{"RDPT_ACTIVE", "RDPT_STOP", "RDPT_PATH_CHANGE", "RDPT_RECOVERED", "RDPT_FALLBACK_READY", "RDPT_RETRY", "ANOMALY_WEAK_NET"} {
+	for _, tag := range []string{"RDPT_ACTIVE", "RDPT_STOP", "RDPT_RECOVERED", "RDPT_FALLBACK_BEGIN", "RDPT_FALLBACK_READY", "RDPT_FALLBACK_FRAME", "RDPT_GIVE_UP", "ANOMALY_WEAK_NET"} {
 		if !diagnosticEvent("3456ms " + tag + " path=relay4") {
 			t.Errorf("missing event %s", tag)
 		}
 	}
-	for _, line := range []string{"3456ms RDPT_SAMPLE path=relay4", "3456ms RDPT_OFFER", "3456ms OTHER reason=RDPT_STOP"} {
+	for _, line := range []string{"3456ms RDPT_SAMPLE path=relay4", "3456ms RDPT_OFFER", "3456ms OTHER reason=RDPT_STOP", "3456ms RDPT_PATH_CHANGE path=relay4", "3456ms RDPT_RETRY", "3456ms RDPT_FALLBACK_PRIMARY"} {
 		if diagnosticEvent(line) {
 			t.Errorf("unexpected event %q", line)
 		}

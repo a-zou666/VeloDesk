@@ -180,14 +180,14 @@ int main() {
   InputSequence sequence; sequence.reset(42);
   CHECK(sequence.arrive(*message) == Arrival::fresh); CHECK(sequence.arrive(*message) == Arrival::duplicate);
   CHECK(sequence.arrive(at(41, 2)) == Arrival::invalid); CHECK(sequence.arrive(at(42, 0)) == Arrival::invalid);
-  // The backup channel may deliver 3 before the media channel delivers 2.
+  // Ordered input never applies an older message after a newer one.
   CHECK(sequence.arrive(at(42, 3)) == Arrival::fresh); CHECK(sequence.last() == 3);
-  CHECK(sequence.arrive(at(42, 2)) == Arrival::fresh); CHECK(sequence.arrive(at(42, 2)) == Arrival::duplicate);
+  CHECK(sequence.arrive(at(42, 2)) == Arrival::duplicate); CHECK(sequence.last() == 3);
   CHECK(sequence.arrive(at(42, 3)) == Arrival::duplicate);
   CHECK(sequence.arrive(at(42, 3 + InputSequence::max_jump + 1)) == Arrival::invalid);
   CHECK(sequence.arrive(at(42, 2000)) == Arrival::fresh);
-  CHECK(sequence.arrive(at(42, 2000 - InputSequence::window)) == Arrival::duplicate);
-  CHECK(sequence.arrive(at(42, 1999)) == Arrival::fresh); CHECK(sequence.arrive(at(42, 977)) == Arrival::fresh);
+  CHECK(sequence.arrive(at(42, 976)) == Arrival::duplicate);
+  CHECK(sequence.arrive(at(42, 1999)) == Arrival::duplicate); CHECK(sequence.arrive(at(42, 977)) == Arrival::duplicate);
   CHECK(sequence.arrive(at(42, 2001)) == Arrival::fresh); CHECK(sequence.arrive(at(42, 2001)) == Arrival::duplicate);
   sequence.reset(43); CHECK(sequence.arrive(*message) == Arrival::invalid);
   CHECK(encode(Type::key, 42, 3, xy).empty());

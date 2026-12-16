@@ -395,7 +395,6 @@ export component Workbench inherits Window {
     in-out property <bool> remember: true;
     in-out property <bool> options-open;
     in-out property <bool> share-options;
-    in-out property <bool> lan;
     in-out property <bool> admin: true;
     in-out property <bool> code-visible: true;
     in property <bool> viewer-ready: false;
@@ -644,18 +643,17 @@ export component Workbench inherits Window {
                     }
                     HorizontalLayout {
                         vertical-stretch: 0; spacing: 8px; alignment: start;
-                        Action { min-width: 148px; text: root.share-busy ? "正在处理…" : root.sharing ? "停止远程协助" : "开启远程协助"; primary: !root.sharing; danger: root.sharing; enabled: root.ready && !root.share-busy && (root.can-share || root.lan); reason: !root.ready ? "本地服务不可用" : root.share-busy ? "正在处理" : "请先登录账号，或勾选下面的“仅局域网”"; clicked => { root.command(root.sharing ? "stop" : "share", ""); } }
+                        Action { min-width: 148px; text: root.share-busy ? "正在处理…" : root.sharing ? "停止远程协助" : "开启远程协助"; primary: !root.sharing; danger: root.sharing; enabled: root.ready && !root.share-busy && root.can-share; reason: !root.ready ? "本地服务不可用" : root.share-busy ? "正在处理" : "请先登录账号"; clicked => { root.command(root.sharing ? "stop" : "share", ""); } }
                         if root.my-code != "" : Action { text: "复制设备码和验证码"; clicked => { root.command("copy-share", ""); } }
                         if root.has-qr : Action { text: "二维码"; enabled: !root.qr-busy; reason: "正在生成"; clicked => { root.command("qr", ""); } }
                         if root.my-code != "" : Action { text: "换验证码"; enabled: !root.share-busy; reason: "正在处理"; clicked => { root.command("confirm-rotate-code", ""); } }
                     }
                     HorizontalLayout {
                         vertical-stretch: 0; spacing: 18px; alignment: start;
-                        CheckBox { text: "仅局域网（无需登录）"; checked <=> root.lan; enabled: !root.sharing; }
                         CheckBox { text: "允许操作需要管理员权限的窗口"; checked <=> root.admin; enabled: !root.sharing; Tooltip { text: @markdown("开启时会请求一次系统授权"); } }
                         if root.sharing : Text { text: "停止后可修改"; color: #7a857e; font-size: 11px; vertical-alignment: center; }
                     }
-                    if root.account == "" : HorizontalLayout { vertical-stretch: 0; spacing: 8px; alignment: start; Text { text: "跨网络共享需要登录账号。"; color: #47544f; vertical-alignment: center; } Action { text: "登录"; clicked => { root.modal = "account"; } } }
+                    if root.account == "" : HorizontalLayout { vertical-stretch: 0; spacing: 8px; alignment: start; Text { text: "登录账号后可开启服务器中继共享。"; color: #47544f; vertical-alignment: center; } Action { text: "登录"; clicked => { root.modal = "account"; } } }
                     if root.feedback != "" : Text { text: root.feedback; color: root.feedback-error ? #b84231 : #1d6b62; wrap: word-wrap; vertical-stretch: 0; }
                     if root.grants.length > 0 : VerticalLayout {
                         vertical-stretch: 1; spacing: 6px;

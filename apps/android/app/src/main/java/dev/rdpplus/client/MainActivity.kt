@@ -897,7 +897,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 }
             })
             session!!.setAudioEnabled(audioEnabled);session!!.setClipboardEnabled(clipboardEnabled)
-            session!!.connect(pairingLink,quality,cellular,connectionStartedAt)
+            session!!.connect(pairingLink,quality,cellular,connectionStartedAt,reconnectAttempt=autoReconnect.attempt)
             surface.requestFocus()
         } catch (e: Exception) { diagnostics.event("CONNECT_CREATE_ERROR ${e.javaClass.simpleName}");connectionFailed("连接未完成，请检查网络后重试") }
     }
@@ -1135,8 +1135,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 touchSupported = capabilities and Wire.CAPABILITY_TOUCH != 0
                 ui.capabilities(textSupported,capabilities and 2 != 0)
                 if(capabilities and 2 != 0)session?.enableClipboardCapability()
-                if(capabilities and Wire.CAPABILITY_POINTER != 0)session?.enablePointerCapability(epoch,capabilities and Wire.CAPABILITY_POINTER_TCP != 0)
-                if(capabilities and Wire.CAPABILITY_BACKUP_PATH != 0)session?.enableBackupCapability()
+                if(capabilities and Wire.CAPABILITY_POINTER != 0)session?.enablePointerCapability(epoch)
                 // Desktop video is RDPT-only: a host without capability 64 (old, or no NVIDIA NVENC) cannot show a picture.
                 if(capabilities and Wire.CAPABILITY_RDPT != 0)session?.enableRdptCapability() else session?.rdptUnsupported()
                 if(capabilities and Wire.CAPABILITY_CURSOR_IMAGES != 0 && !cursorSubscribed) {

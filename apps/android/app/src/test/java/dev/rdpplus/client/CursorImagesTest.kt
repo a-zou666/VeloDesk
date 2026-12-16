@@ -76,6 +76,10 @@ class CursorImagesTest {
         repeat(100) { report.glitch("MEDIA_GLITCH $it") }
         val text = report.snapshot()
         assertTrue(text.contains("ICE CONNECTED")); assertTrue(text.contains("媒体波动 100 次"))
-        assertEquals(24, text.lines().count { it.contains("MEDIA_GLITCH") })
+        val timelineAt = text.indexOf("最近媒体与网络时间线（按发生顺序）：")
+        assertTrue(timelineAt >= 0)
+        val glitchSummary = text.substring(0, timelineAt)
+        assertEquals(24, glitchSummary.lines().count { it.contains("MEDIA_GLITCH") })
+        assertEquals(100, text.substring(timelineAt).lines().count { it.contains("MEDIA_GLITCH") })
     }
 }

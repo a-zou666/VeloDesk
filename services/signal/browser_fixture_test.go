@@ -70,7 +70,6 @@ func TestBrowserFixture(t *testing.T) {
 		if err = json.Unmarshal(data, &cfg); err != nil {
 			t.Fatal("invalid public fixture configuration")
 		}
-		cfg.RelayOnly = os.Getenv("RDPPLUS_BROWSER_ALLOW_DIRECT") != "1"
 	}
 	remote, _ := newPinnedRemote(cfg)
 	d := &desktopBridge{token: secret(), root: root, dir: dir, config: cfg, remote: remote, profilePath: filepath.Join(dir, "profile.dat"), configPath: filepath.Join(dir, "server.json"), lastSeen: time.Now(), viewers: map[string]*viewerPair{}, sessions: map[string]string{}, signalExecutable: filepath.Join(root, "output/windows/rdpplus-signal.exe"), hostExecutable: filepath.Join(root, "build/native/apps/windows-host/rdpplus-media-test-host.exe")}

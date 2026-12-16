@@ -2,10 +2,12 @@
 #include "rdpplus/rdpt/rate.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <vector>
 
 using rdpplus::rdpt::QueueDelay;
@@ -84,6 +86,51 @@ void sustained_queue_reduction_and_recovery() {
   CHECK(rc.rate() < clean_start * 1.5);
 }
 
+void queue_and_loss_evidence_are_separated() {
+  auto run = [](double loss) {
+    RateController rc(12000000, 250000, 24000000);
+    rc.on_rtt(70);
+    for (int64_t now = 0; now < 5000000; now += 100000)
+      rc.on_feedback(now, 120, loss, loss);
+    const auto congested_rate = rc.rate();
+    const auto queue_cuts = rc.cuts();
+    for (int64_t now = 5000000; now <= 6000000; now += 100000)
+      rc.on_feedback(now, 0, loss, loss);
+    return std::array<uint32_t, 4>{congested_rate, queue_cuts, rc.rate(), rc.cuts()};
+  };
+  const auto queue_only = run(0.0);
+  const auto queue_and_loss = run(0.42);
+  CHECK(queue_only[0] == queue_and_loss[0]);
+  CHECK(queue_only[1] == queue_and_loss[1]);
+  // Once the queue begins draining, loss evidence may hold recovery for its own
+  // probe window, but it must not add another queue cut or become a confirmed cap.
+  CHECK(queue_only[3] == queue_and_loss[3]);
+}
+
+void alternating_queue_samples_do_not_chain_cuts_and_clean_path_recovers() {
+  RateController rc(12000000, 250000, 24000000);
+  rc.on_rtt(70);
+  for (int64_t now = 0; now < 5000000; now += 100000)
+    rc.on_feedback(now, 120, 0.0, 0.0);
+  const uint32_t after_congestion = rc.rate();
+  const uint32_t cuts_before_jitter = rc.cuts();
+  for (int64_t now = 5000000; now < 10000000; now += 100000) {
+    const uint16_t delay_ms = (now / 100000) % 2 ? 100 : 0;
+    rc.on_feedback(now, delay_ms, 0.0, 0.0);
+  }
+  const uint32_t after_jitter = rc.rate();
+  const uint32_t jitter_cuts = rc.cuts() - cuts_before_jitter;
+  CHECK(after_congestion > 250000);
+  CHECK(after_jitter > 250000);
+  CHECK(jitter_cuts <= 1);
+
+  const uint32_t cuts_before_clean = rc.cuts();
+  for (int64_t now = 10000000; now <= 20000000; now += 100000)
+    rc.on_feedback(now, 0, 0.0, 0.0);
+  CHECK(rc.cuts() == cuts_before_clean);
+  CHECK(rc.rate() > after_jitter * 2);
+}
+
 void random_loss_does_not_drive_queue_cuts() {
   RateController rc(6000000, 250000, 24000000);
   rc.on_rtt(70);
@@ -102,27 +149,70 @@ void random_loss_does_not_drive_queue_cuts() {
   CHECK(rc.queue_ms() < 5);
 }
 
-void path_restart_discards_stale_queue_pressure() {
-  RateController rc(12000000, 250000, 24000000);
-  rc.on_rtt(70);
-  for (int64_t now = 0; now <= 2000000; now += 100000)
-    rc.on_feedback(now, 120, 0.0, 0.0);
-  CHECK(rc.queue_ms() > 80);
-  CHECK(rc.cuts() > 0);
-
-  const uint32_t path_rate = rc.rate();
-  const uint32_t path_cuts = rc.cuts();
-  rc.on_path_change();
-  // A new path starts with a fresh delay sample. Old-path queue estimates must not
-  // continue cutting the bitrate while the replacement path is already clear.
-  rc.on_feedback(2100000, 0, 0.0, 0.0);
-  CHECK(rc.queue_ms() == 0);
-  CHECK(rc.cuts() == path_cuts);
-  CHECK(rc.rate() >= path_rate);
-  for (int64_t now = 2200000; now <= 4000000; now += 100000)
+void brief_heavy_random_loss_does_not_cut_bitrate() {
+  RateController rc(10000000, 250000, 24000000);
+  rc.on_rtt(65);
+  for (int64_t now = 0; now <= 900000; now += 100000)
     rc.on_feedback(now, 0, 0.0, 0.0);
-  CHECK(rc.cuts() == path_cuts);
+  const uint32_t before_burst = rc.rate();
+  // A short, severe loss burst with an empty queue is not sufficient evidence of
+  // congestion. Preserve the path rate while FEC handles transient random loss.
+  for (int64_t now = 1000000; now <= 1600000; now += 100000)
+    rc.on_feedback(now, 0, 0.42, 0.42);
+  CHECK(rc.rate() == before_burst);
+  CHECK(rc.policer_cap() == 0);
+  CHECK(rc.cuts() == 0);
 }
+
+void sustained_loss_probes_then_distinguishes_random_loss_from_a_policer() {
+  auto start_clean = [](RateController& rc) {
+    for (int64_t now = 0; now <= 900000; now += 100000)
+      rc.on_feedback(now, 0, 0.0, 0.0);
+  };
+
+  RateController random(10000000, 250000, 24000000);
+  random.on_rtt(65);
+  start_clean(random);
+  const uint32_t random_pre_probe = random.rate();
+  for (int64_t now = 1000000; now <= 2500000; now += 100000)
+    random.on_feedback(now, 0, 0.42, 0.42);
+  CHECK(random.rate() < random_pre_probe * 0.85);
+  CHECK(std::string(random.state()) == "policer_probe");
+  for (int64_t now = 2600000; now <= 3400000; now += 100000)
+    random.on_feedback(now, 0, 0.42, 0.42);
+  CHECK(random.rate() == random_pre_probe);
+  CHECK(random.policer_cap() == 0);
+  uint32_t sustained_min_rate = random.rate();
+  int severe_probe_count = 1;
+  bool was_probing = true;
+  for (int64_t now = 3500000; now <= 45000000; now += 100000) {
+    random.on_feedback(now, 0, 0.42, 0.42);
+    sustained_min_rate = std::min(sustained_min_rate, random.rate());
+    const bool probing = std::string(random.state()) == "policer_probe";
+    if (probing && !was_probing) ++severe_probe_count;
+    was_probing = probing;
+  }
+  // Keep one short confirmatory experiment, then leave persistent severe random loss
+  // to FEC instead of visibly repeating a large bitrate dip every few seconds.
+  CHECK(sustained_min_rate >= random_pre_probe * 0.44);
+  CHECK(severe_probe_count == 1);
+  CHECK(random.rate() == random_pre_probe);
+  CHECK(random.policer_cap() == 0);
+
+  RateController policer(10000000, 250000, 24000000);
+  policer.on_rtt(65);
+  start_clean(policer);
+  const uint32_t policer_pre_probe = policer.rate();
+  for (int64_t now = 1000000; now <= 2500000; now += 100000)
+    policer.on_feedback(now, 0, 0.42, 0.42);
+  CHECK(std::string(policer.state()) == "policer_probe");
+  for (int64_t now = 2600000; now <= 3400000; now += 100000)
+    policer.on_feedback(now, 0, 0.01, 0.01);
+  CHECK(policer.policer_cap() > 250000);
+  CHECK(policer.policer_cap() < policer_pre_probe);
+  CHECK(std::string(policer.state()) == "policer_cap");
+}
+
 
 void recovered_start_rate_is_bounded_and_preserved() {
   using rdpplus::rdpt::rdpt_start_rate_bps;
@@ -140,14 +230,14 @@ void video_burst_then_idle_heartbeats() {
   for (int64_t t = 0; t < 1'000'000; t += 100'000) rc.on_feedback(t, 3, 0, 0);
   for (int64_t t = 1'000'000; t < 1'500'000; t += 100'000) rc.on_feedback(t, 466, .60, .60);
   const auto low = rc.rate(), cuts = rc.cuts();
-  CHECK(low < 3'000'000 && low > 1'500'000);
+  CHECK(low < 3'500'000 && low > 3'000'000 && cuts == 1);
   // A paused decoder repeats the most recent delay with empty loss counters. Neither
   // stale high delay nor a later heartbeat with zero delay proves a capacity change.
   for (int64_t t = 1'500'000; t < 5'000'000; t += 30'000) rc.on_feedback(t, 466, .60, 0, false);
   for (int64_t t = 5'000'000; t < 7'000'000; t += 30'000) rc.on_feedback(t, 0, 0, 0, false);
   CHECK(rc.rate() == low && rc.cuts() == cuts);
   for (int64_t t = 7'000'000; t < 8'000'000; t += 100'000) rc.on_feedback(t, 2, 0, 0);
-  CHECK(rc.rate() >= 3'200'000 && rc.cuts() == cuts);
+  CHECK(rc.rate() > low && rc.cuts() == cuts);
   std::printf("video burst bps: queue=%u idle=%u after 1s fresh delivery=%u\n", low, low, rc.rate());
 }
 
@@ -186,13 +276,13 @@ int main() {
   const auto before = rc.rate();
   rc.on_feedback(start + 61000000, 250, 0);
   CHECK(rc.rate() > before / 2);
-  rc.on_path_change();
-  rc.on_feedback(start + 61010000, 0, 0);
-  CHECK(rc.queue_ms() == 0);
   feedback_cadence_invariance();
   sustained_queue_reduction_and_recovery();
+  queue_and_loss_evidence_are_separated();
+  alternating_queue_samples_do_not_chain_cuts_and_clean_path_recovers();
   random_loss_does_not_drive_queue_cuts();
-  path_restart_discards_stale_queue_pressure();
+  brief_heavy_random_loss_does_not_cut_bitrate();
+  sustained_loss_probes_then_distinguishes_random_loss_from_a_policer();
   recovered_start_rate_is_bounded_and_preserved();
   queue_delay_baseline_survives_short_congestion_bursts();
   video_burst_then_idle_heartbeats();

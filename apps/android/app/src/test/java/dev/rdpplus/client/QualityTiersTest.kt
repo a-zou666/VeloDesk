@@ -13,8 +13,13 @@ class QualityTiersTest {
     @Test fun labelsAlignWithSelectableTiers() {
         assertEquals(QualityTiers.values.size, QualityTiers.dashboardLabels.size)
         assertEquals(QualityTiers.values.size, QualityTiers.sessionLabels.size)
-        assertEquals("跟手 · 1080p 60（推荐）", QualityTiers.dashboardLabels.first())
+        assertEquals("画质上限 · 跟手 · 1080p 60（推荐）", QualityTiers.dashboardLabels.first())
         assertEquals(QualityTiers.dashboardLabels.first(), QualityTiers.sessionLabels.first())
+    }
+
+    @Test fun selectableLabelStatesThatThePresetIsACeiling() {
+        assertTrue(QualityTiers.dashboardLabels.all { it.startsWith("画质上限 · ") })
+        assertEquals(QualityTiers.dashboardLabels.toList(), QualityTiers.sessionLabels.toList())
     }
 
     @Test fun allSelectableTiersAreAcceptedByConnect() {

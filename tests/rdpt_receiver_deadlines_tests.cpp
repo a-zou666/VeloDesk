@@ -1,6 +1,9 @@
 #include "rdpplus/rdpt/receiver.hpp"
+#include "rdpplus/rdpt/rate.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <queue>
 
 #define CHECK(value) do { if (!(value)) { std::fprintf(stderr, "Failed %s:%d: %s\n", __FILE__, __LINE__, #value); std::exit(1); } } while (0)
 using namespace rdpplus::rdpt;
@@ -12,6 +15,17 @@ std::vector<uint8_t> shard(uint32_t frame, uint32_t size, uint8_t index, bool ke
   ShardHeader h;
   h.session = 7; h.seq = frame * 10 + index; h.frame = frame; h.size = size;
   h.blocks = 1; h.k = l->ks[0]; h.index = index; h.len = l->shard_len;
+  h.flags = uint8_t((key ? 1 : 0) | (recovery ? 2 : 0));
+  std::vector<uint8_t> data(h.len, uint8_t(frame + index));
+  return encode_shard(h, data.data());
+}
+std::vector<uint8_t> shard(uint32_t frame, uint32_t size, uint8_t index, bool key, uint32_t capture_ms,
+                           bool recovery = false) {
+  const auto l = layout(size);
+  CHECK(l && l->ks.size() == 1 && index < l->ks[0]);
+  ShardHeader h;
+  h.session = 7; h.seq = frame * 10 + index; h.frame = frame; h.size = size;
+  h.capture_ms = capture_ms; h.blocks = 1; h.k = l->ks[0]; h.index = index; h.len = l->shard_len;
   h.flags = uint8_t((key ? 1 : 0) | (recovery ? 2 : 0));
   std::vector<uint8_t> data(h.len, uint8_t(frame + index));
   return encode_shard(h, data.data());
@@ -48,11 +62,11 @@ void newer_complete_key_bypasses_stalled_key() {
 }
 void newer_complete_recovery_bypasses_stalled_recovery() {
   Receiver receiver(7, true);
-  CHECK(receive(receiver, 1000, shard(0, 100, 0, true)).size() == 1);
-  CHECK(receive(receiver, 20000, shard(2, 100, 0, false)).empty());
+  CHECK(receive(receiver, 1000, shard(0, 100, 0, true, 1u)).size() == 1);
+  CHECK(receive(receiver, 20000, shard(2, 100, 0, false, 20u)).empty());
   CHECK(receiver.poll(200000).empty() && receiver.recovery_needed());
-  CHECK(receive(receiver, 210000, shard(3, 3300, 0, false, true)).empty());
-  auto out = receive(receiver, 220000, shard(4, 100, 0, false, true));
+  CHECK(receive(receiver, 210000, shard(3, 3300, 0, false, 210u, true)).empty());
+  auto out = receive(receiver, 220000, shard(4, 100, 0, false, 220u, true));
   CHECK(out.size() == 1 && out[0].id == 4 && out[0].recovery);
   CHECK(!receiver.recovery_needed() && !receiver.key_needed());
 }
@@ -68,6 +82,129 @@ void late_startup_key_recovers_after_early_delta() {
   CHECK(out.size() == 1 && out[0].id == 0 && out[0].key);
   CHECK(!receiver.key_needed());
 }
+
+void time_varying_queue_burst_loss_reorder_and_replay() {
+  struct Event { int64_t at_us; uint64_t order; std::vector<uint8_t> packet; uint32_t source_frame; bool replay; };
+  auto later = [](const Event& a, const Event& b) {
+    return a.at_us != b.at_us ? a.at_us > b.at_us : a.order > b.order;
+  };
+  std::priority_queue<Event, std::vector<Event>, decltype(later)> events(later);
+  uint64_t order = 0;
+  constexpr uint32_t frame_count = 90;
+  constexpr int64_t frame_period_us = 40'000;
+  QueueDelay delay;
+  uint32_t lost_packets = 0;
+
+  // Use one independently complete shard per frame so this test isolates the
+  // receiver's ordering, expiry and playback-progress behavior. Delay varies by
+  // epoch and a few isolated late packets force deterministic reordering.
+  for (uint32_t frame = 0; frame < frame_count; ++frame) {
+    if (frame >= 25 && frame <= 27) { ++lost_packets; continue; }  // one short burst
+    const int64_t sent_us = int64_t(frame) * frame_period_us;
+    int64_t queue_us = 30'000;
+    if (sent_us >= 600'000 && sent_us < 1'000'000) queue_us = 90'000;
+    else if (sent_us >= 1'000'000 && sent_us < 1'500'000) queue_us = 170'000;
+    else if (sent_us >= 1'500'000 && sent_us < 1'900'000) queue_us = 320'000;
+    else if (sent_us >= 1'900'000 && sent_us < 2'300'000) queue_us = 70'000;  // queue drains
+    const int64_t jitter_us = int64_t((frame * 7) % 5) * 5'000;
+    const int64_t reorder_us = frame % 13 == 4 ? 85'000 : 0;
+    const bool key = frame == 0 || frame == 30 || frame == 55;
+    auto packet = shard(frame, 100, 0, key, uint32_t(sent_us / 1000));
+    const int64_t arrival_us = sent_us + queue_us + jitter_us + reorder_us;
+    events.push({arrival_us, order++, packet, frame, false});
+    if (frame == 8 || frame == 20 || frame == 46) {
+      // A duplicated authenticated datagram arrives after the original frame's
+      // playback deadline. It must not create another frame or reset progress.
+      events.push({arrival_us + 340'000, order++, packet, frame, true});
+    }
+  }
+
+  Receiver receiver(7);
+  std::map<uint32_t, int64_t> displayed_at;
+  std::vector<int64_t> display_latencies_us;
+  int64_t last_progress_us = -1, max_progress_gap_us = 0;
+  uint32_t last_frame_id = 0, highest_arrival_frame = 0;
+  bool have_displayed = false, have_arrival = false;
+  uint32_t reordered_packets = 0, replay_events = 0;
+
+  auto collect = [&](int64_t now_us, std::vector<Frame> frames) {
+    for (auto& frame : frames) {
+      CHECK(!have_displayed || frame.id > last_frame_id);  // never replay stale display frames
+      have_displayed = true;
+      last_frame_id = frame.id;
+      displayed_at[frame.id] = now_us;
+      display_latencies_us.push_back(now_us - frame.capture_ms * 1000);
+      if (last_progress_us >= 0) max_progress_gap_us = std::max(max_progress_gap_us, now_us - last_progress_us);
+      last_progress_us = now_us;
+    }
+  };
+
+  while (!events.empty()) {
+    Event event = events.top(); events.pop();
+    if (!event.replay) {
+      if (have_arrival && event.source_frame < highest_arrival_frame) ++reordered_packets;
+      highest_arrival_frame = std::max(highest_arrival_frame, event.source_frame);
+      have_arrival = true;
+      const auto header = decode_shard(event.packet.data(), event.packet.size());
+      CHECK(header);
+      delay.arrival(event.at_us / 1000, header->capture_ms);
+      receiver.set_queue_delay_ms(delay.value());
+    } else {
+      ++replay_events;
+    }
+    collect(event.at_us, receive(receiver, event.at_us, event.packet));
+  }
+  collect(int64_t(frame_count) * frame_period_us + 500'000,
+          receiver.poll(int64_t(frame_count) * frame_period_us + 500'000));
+
+  std::vector<int64_t> sorted_latency = display_latencies_us;
+  std::sort(sorted_latency.begin(), sorted_latency.end());
+  const size_t p95_index = sorted_latency.empty() ? 0 : (sorted_latency.size() - 1) * 95 / 100;
+  const int64_t p95_latency_us = sorted_latency.empty() ? 0 : sorted_latency[p95_index];
+  uint32_t missed_100ms_deadline = 0;
+  for (const auto& [frame, at_us] : displayed_at)
+    if (at_us - int64_t(frame) * frame_period_us > 100'000) ++missed_100ms_deadline;
+
+  // Experience indicators for deterministic network replay:
+  // - frame output IDs stay strictly increasing, so late duplicates never rewind playback
+  // - missed_100ms_deadline counts visible frames that arrived beyond a 100 ms freshness budget
+  // - max_progress_gap_us is the longest interval with no decoded frame progress
+  // - dropped_frames exposes receiver-side expiry/recovery work
+  CHECK(lost_packets == 3 && reordered_packets > 0 && replay_events == 3);
+  CHECK(displayed_at.size() >= 40);  // a fresh key frame restores the stream after stale-frame drops
+  CHECK(receiver.dropped_frames() >= lost_packets);
+  CHECK(max_progress_gap_us >= 200'000);  // the burst and decoder recovery are visible in the trace
+  CHECK(p95_latency_us > 0 && p95_latency_us < 250'000);
+  CHECK(missed_100ms_deadline < 25);  // stale queued frames are skipped at the receiver
+  std::printf("RDPT_WEAKNET_TRACE displayed=%zu lost=%u dropped=%llu reordered=%u replays=%u p95_latency_ms=%lld late_100ms=%u no_progress_ms=%lld\n",
+              displayed_at.size(), lost_packets, static_cast<unsigned long long>(receiver.dropped_frames()),
+              reordered_packets, replay_events, static_cast<long long>(p95_latency_us / 1000), missed_100ms_deadline,
+              static_cast<long long>(max_progress_gap_us / 1000));
+}
+
+void incomplete_frame_is_not_discarded_while_queue_is_high() {
+  Receiver receiver(7);
+  CHECK(receive(receiver, 1000, shard(0, 100, 0, true, 1u)).size() == 1);
+  receiver.set_queue_delay_ms(250);
+  CHECK(receive(receiver, 2000, shard(1, 3300, 0, false, 2u)).empty());
+  CHECK(receiver.dropped_frames() == 0 && !receiver.key_needed());
+  receiver.set_queue_delay_ms(0);
+  CHECK(receive(receiver, 3000, shard(1, 3300, 1, false, 3u)).empty());
+  auto complete = receive(receiver, 4000, shard(1, 3300, 2, false, 4u));
+  CHECK(complete.size() == 1 && complete[0].id == 1 && !complete[0].key);
+}
+
+void stable_large_path_latency_does_not_mark_frames_stale() {
+  Receiver receiver(7);
+  constexpr int64_t path_offset_us = 30'000'000;
+  for (uint32_t frame = 0; frame < 20; ++frame) {
+    const int64_t capture_us = int64_t(frame) * 40'000;
+    const int64_t arrival_us = path_offset_us + capture_us + 50'000;
+    auto result = receive(receiver, arrival_us, shard(frame, 100, 0, frame == 0, uint32_t(capture_us / 1000)));
+    CHECK(result.size() == 1 && result[0].id == frame);
+  }
+  CHECK(receiver.dropped_frames() == 0);
+}
 }
 int main() {
   progressing_startup_key_with_later_delta();
@@ -75,5 +212,8 @@ int main() {
   newer_complete_key_bypasses_stalled_key();
   newer_complete_recovery_bypasses_stalled_recovery();
   late_startup_key_recovers_after_early_delta();
+  time_varying_queue_burst_loss_reorder_and_replay();
+  incomplete_frame_is_not_discarded_while_queue_is_high();
+  stable_large_path_latency_does_not_mark_frames_stale();
   std::puts("rdpt_receiver_deadlines_tests passed");
 }

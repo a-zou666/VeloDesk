@@ -14,4 +14,18 @@ class DisplayHintTest {
         assertEquals("", DisplayHint.line(320, 240))
         assertEquals("", DisplayHint.line(9000, 5000))
     }
+
+    @Test fun measurementsExposeTheNormalizedOfferOrTheReasonItWasOmitted() {
+        val valid = DisplayHint.measurement(1601, 2561)
+        assertTrue(valid.available)
+        assertEquals(2560, valid.width)
+        assertEquals(1600, valid.height)
+        assertEquals("a=x-rdpplus-display:2560x1600\r\n", valid.line)
+        assertNull(valid.reason)
+
+        val invalid = DisplayHint.measurement(320, 240)
+        assertFalse(invalid.available)
+        assertEquals("unsupported_dimensions", invalid.reason)
+        assertEquals("", invalid.line)
+    }
 }

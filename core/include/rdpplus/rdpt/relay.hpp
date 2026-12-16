@@ -1,14 +1,16 @@
 #pragma once
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace rdpplus::rdpt {
-// RDPT relay (services/signal/rdpt_relay.go), for the paths where neither side can reach the
-// other directly (both behind symmetric NATs, no IPv6). It shares the TURN server's UDP port:
+// RDPT relay (services/signal/rdpt_relay.go), the only RDPT media path.
+// It shares the TURN server's UDP port:
 // STUN/TURN datagrams start with 0x00-0x7F, RDPT envelopes with 0xD7, relay control with 0xA5.
 // The relay never sees the AES key; it only forwards sealed envelopes between the two ends of
 // a pair. Control datagrams are clear text (little-endian):
@@ -21,12 +23,43 @@ namespace rdpplus::rdpt {
 // the two ends of one room can join a pair. The token is random per RDPT attempt; the client
 // makes it and sends it to the host inside the authenticated data channel ("relay" offer line).
 // After BOUND, envelopes an end sends to the relay reach the other end from the relay's
-// address; to RdptLink/UdpLink the relay is one more candidate address.
+// address. A verified endpoint remains fixed for the session.
 constexpr uint8_t relay_magic = 0xA5, relay_version = 1;
 enum class RelayType : uint8_t { bind = 1, bound = 2, refused = 3 };
 constexpr uint8_t relay_host = 1, relay_client = 2;
 constexpr size_t relay_head = 20, relay_mac = 20, max_relay_username = 128, max_relays = 2;
 using RelayToken = std::array<uint8_t, 16>;
+
+// Read the UDP relay endpoint from the room's TURN URL.
+inline std::optional<std::pair<std::string, uint16_t>> relay_server_from_url(const std::string& url) {
+  if (!url.starts_with("turn:")) return std::nullopt;
+  std::string rest = url.substr(5);
+  const auto query = rest.find('?');
+  if (query != std::string::npos) {
+    if (rest.substr(query + 1) != "transport=udp") return std::nullopt;
+    rest.resize(query);
+  }
+  std::string host, port = "3478";
+  if (!rest.empty() && rest.front() == '[') {
+    const auto close = rest.find(']');
+    if (close == std::string::npos) return std::nullopt;
+    host = rest.substr(1, close - 1);
+    if (close + 1 < rest.size()) {
+      if (rest[close + 1] != ':') return std::nullopt;
+      port = rest.substr(close + 2);
+    }
+  } else {
+    const auto colon = rest.rfind(':');
+    host = colon == std::string::npos ? rest : rest.substr(0, colon);
+    if (colon != std::string::npos) port = rest.substr(colon + 1);
+    if (host.find(':') != std::string::npos) return std::nullopt;
+  }
+  if (host.empty() || host.find('@') != std::string::npos) return std::nullopt;
+  uint16_t value = 0;
+  const auto result = std::from_chars(port.data(), port.data() + port.size(), value);
+  if (result.ec != std::errc{} || result.ptr != port.data() + port.size() || value == 0) return std::nullopt;
+  return std::pair<std::string, uint16_t>{host, value};
+}
 
 namespace sha1_detail {
 inline uint32_t rol(uint32_t v, int s) { return (v << s) | (v >> (32 - s)); }

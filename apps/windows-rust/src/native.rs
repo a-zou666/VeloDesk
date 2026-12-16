@@ -87,14 +87,12 @@ pub struct Placement {
 pub struct Preferences {
     pub placement: Option<Placement>,
     pub admin: bool,
-    pub lan: bool,
 }
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             placement: None,
             admin: true,
-            lan: false,
         }
     }
 }
@@ -358,10 +356,10 @@ mod tests {
         let p = load(&path);
         assert!(p.placement.is_none() && p.admin);
         assert!(!path.exists() && dir.join("native-window.json.bad").exists());
-        let saved = Preferences { lan: true, ..Preferences::default() };
+        let saved = Preferences { admin: false, ..Preferences::default() };
         save(&path, &saved).unwrap();
         save(&path, &saved).unwrap();
-        assert!(load(&path).lan && !dir.join("native-window.json.tmp").exists());
+        assert!(!load(&path).admin && !dir.join("native-window.json.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
@@ -374,10 +372,9 @@ mod tests {
                 y: 34,
             }),
             admin: false,
-            lan: true,
         };
         let q: Preferences = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
         assert_eq!(p.placement, q.placement);
-        assert!(!q.admin && q.lan);
+        assert!(!q.admin);
     }
 }

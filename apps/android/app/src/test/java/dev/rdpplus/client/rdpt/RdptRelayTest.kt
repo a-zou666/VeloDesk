@@ -29,13 +29,12 @@ class RdptRelayTest {
     @Test fun offerAndAnswerLines() {
         val token = ByteArray(16) { (0xA0 + it).toByte() }
         val relays = listOf(RdptControl.Candidate("203.0.113.10", 3478), RdptControl.Candidate("2001:db8::7", 3478), RdptControl.Candidate("9.9.9.9", 1))
-        val text = RdptControl.encodeOffer(ByteArray(32), 5, listOf(RdptControl.Candidate("10.0.0.2", 4000)), token, relays)
+        val text = RdptControl.encodeOffer(ByteArray(32), 5, token, relays)
         assertTrue(text.contains("relay a0a1a2a3a4a5a6a7a8a9aaabacadaeaf\nrcand 203.0.113.10 3478\nrcand 2001:db8::7 3478\n"))
         assertFalse(text.contains("9.9.9.9"))
-        assertFalse(RdptControl.encodeOffer(ByteArray(32), 5, emptyList()).contains("relay"))
-        assertEquals(emptyList<RdptControl.Candidate>(), RdptControl.decodeAnswer("rdpt-answer 1\nrelay 1\n"))
+        assertFalse(RdptControl.decodeAnswer("rdpt-answer 1\nrelay 1\n")!!.rfi)
         assertNull(RdptControl.decodeAnswer("rdpt-answer 1\n"))
-        assertTrue(RdptControl.answerRelay("rdpt-answer 1\ncand 1.2.3.4 5\nrelay 1\n"))
+        assertTrue(RdptControl.decodeAnswer("rdpt-answer 1\nrelay 1\nrfi 1\n")!!.rfi)
         assertEquals(RdptControl.Candidate("203.0.113.10", 3478), RdptRelay.parseEntry("203.0.113.10:3478"))
         assertEquals(RdptControl.Candidate("2001:db8::7", 3478), RdptRelay.parseEntry("[2001:db8::7]:3478"))
         assertNull(RdptRelay.parseEntry("2001:db8::7:3478"))
@@ -49,6 +48,8 @@ class RdptRelayTest {
         val ends = arrayOfNulls<InetSocketAddress>(2)
         @Volatile var running = true
         @Volatile var forwarded = 0
+        @Volatile var clientBinds = 0
+        @Volatile var advertisePairing = true
         val thread = Thread {
             val b = ByteArray(2048)
             while (running) {
@@ -63,7 +64,8 @@ class RdptRelayTest {
                     if (!mac.contentEquals(b.copyOfRange(29 + ulen, n))) continue
                     val role = b[3] - 1
                     ends[role] = from
-                    val reply = b.copyOf(21); reply[2] = 2; reply[20] = if (ends[1 - role] != null) 1 else 0
+                    if (role == RdptRelay.CLIENT - 1) clientBinds++
+                    val reply = b.copyOf(21); reply[2] = 2; reply[20] = if (advertisePairing && ends[1 - role] != null) 1 else 0
                     socket.send(DatagramPacket(reply, 21, from))
                 } else if ((b[0].toInt() and 0xFF) == 0xD7) {
                     for (i in 0..1) if (ends[i] == from && ends[1 - i] != null) { socket.send(DatagramPacket(b, n, ends[1 - i])); forwarded++ }
@@ -79,10 +81,23 @@ class RdptRelayTest {
         val socket = DatagramSocket(0, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 5 }
         val crypto = RdptCrypto(key)
         var counter = 0L
-        @Volatile var direct: InetSocketAddress? = null
+        @Synchronized fun nextCounter() = ++counter
+        @Synchronized fun sendMediaFrame(to: InetSocketAddress, session: Long, frame: Long) {
+            val data = ByteArray(4) { (it + frame).toByte() }
+            val layout = RdptWire.layout(data.size.toLong())!!
+            val padded = data.copyOf(layout.shards * layout.shardLen)
+            for (i in 0 until layout.ks[0]) {
+                val header = RdptWire.ShardHeader(session, frame, frame, data.size.toLong(),
+                    System.currentTimeMillis(), 0, layout.ks.size, layout.ks[0], i, 1, layout.shardLen)
+                val plain = RdptWire.encodeShard(header,
+                    padded.copyOfRange(i * layout.shardLen, (i + 1) * layout.shardLen))
+                val sealed = crypto.seal(RdptCrypto.TO_CLIENT, nextCounter(), plain)
+                socket.send(DatagramPacket(sealed, sealed.size, to))
+            }
+        }
         @Volatile var running = true
-        @Volatile var directOff = false
         @Volatile var replyToProbes = true
+        @Volatile var pongAgeUs = 0L
         val thread = Thread {
             var nonce = 0L; var next = 0L
             val b = ByteArray(2048)
@@ -92,10 +107,8 @@ class RdptRelayTest {
                     val bind = RdptRelay.bind(RdptRelay.HOST, token, ++nonce, "u:r:host", "pw")
                     socket.send(DatagramPacket(bind, bind.size, relay))
                     val ping = RdptWire.encodePing(RdptWire.PING, 0, nonce, System.nanoTime() / 1000)
-                    val s1 = crypto.seal(RdptCrypto.TO_CLIENT, ++counter, ping)
+                    val s1 = crypto.seal(RdptCrypto.TO_CLIENT, nextCounter(), ping)
                     socket.send(DatagramPacket(s1, s1.size, relay))
-                    val d = direct
-                    if (d != null && !directOff) { val s2 = crypto.seal(RdptCrypto.TO_CLIENT, ++counter, ping); socket.send(DatagramPacket(s2, s2.size, d)) }
                     next = now + 20
                 }
                 val p = DatagramPacket(b, b.size)
@@ -104,7 +117,9 @@ class RdptRelayTest {
                 val plain = crypto.open(b, p.length)?.plain ?: continue
                 if (RdptWire.type(plain, plain.size) == RdptWire.PING) {
                     plain[3] = RdptWire.PONG.toByte()
-                    val pong = crypto.seal(RdptCrypto.TO_CLIENT, ++counter, plain)
+                    val echoed = RdptWire.get(plain, 12, 4) - pongAgeUs
+                    for (i in 0 until 4) plain[12 + i] = (echoed ushr (8 * i)).toByte()
+                    val pong = crypto.seal(RdptCrypto.TO_CLIENT, nextCounter(), plain)
                     socket.send(DatagramPacket(pong, pong.size, relay))
                 }
             }
@@ -118,92 +133,144 @@ class RdptRelayTest {
         return cond()
     }
 
-    @Test fun locksThroughRelayAndFailsOver() {
+    @Test fun waitsForNegotiationThenKeepsTheServerRelayPeer() {
         val key = ByteArray(32) { (it * 5).toByte() }
         val token = ByteArray(16) { (0x40 + it).toByte() }
         TestRelay("pw").use { relay ->
             val relayAddr = InetSocketAddress(InetAddress.getByName("127.0.0.1"), relay.port)
-            // 1) Relay only.
-            var lockedPath = ""
+            val lockedPaths = java.util.Collections.synchronizedList(mutableListOf<String>())
             val link = RdptLink(key, 7, object : RdptLink.Events {
-                override fun locked(path: String) { lockedPath = path }
+                override fun locked(path: String) { lockedPaths.add(path) }
                 override fun frame(frame: RdptReceiver.Frame) {}
                 override fun silent() {}
             })
             link.setRelay(listOf(RdptControl.Candidate("127.0.0.1", relay.port)), token, "u:r:client", "pw")
             link.start()
             FakeHost(key, relayAddr, token).use { _ ->
-                // Relay binds and pings begin before the data-channel answer. They must not
-                // select a route until the candidate policy has been published.
+                // Authenticated relay traffic cannot select a path until the answer arrives.
                 Thread.sleep(300)
                 assertNull("unnegotiated relay traffic must not lock the path", link.peer)
-                link.setRemote(emptyList())
+                link.negotiated()
                 assertTrue(waitFor(3000) { link.peer != null })
-                assertEquals("relay4", lockedPath)
+                assertEquals("relay4", link.pathKind())
+                assertEquals(listOf("relay4"), lockedPaths.toList())
                 assertTrue(link.relayed && link.relayBound)
+                assertTrue(waitFor(1000) { relay.forwarded > 0 })
             }
             link.close()
-
-            // 2) Direct-prefer & single-path lock: keep direct until the relay works in both directions.
-            val token2 = token.copyOf().also { it[0] = 0 }
-            val changes = ArrayList<String>()
-            val link2 = RdptLink(key, 8, object : RdptLink.Events {
-                override fun locked(path: String) {}
-                override fun frame(frame: RdptReceiver.Frame) {}
-                override fun silent() {}
-                override fun pathChanged(path: String) { synchronized(changes) { changes.add(path) } }
-            })
-            link2.setDirectPreferMs(600)
-            link2.setRelay(listOf(RdptControl.Candidate("127.0.0.1", relay.port)), token2, "u:r:client", "pw")
-            link2.start()
-            FakeHost(key, relayAddr, token2).use { host ->
-                link2.setRemote(listOf(RdptControl.Candidate("127.0.0.1", host.socket.localPort)), 600)
-                host.direct = InetSocketAddress(InetAddress.getByName("127.0.0.1"), link2.port)
-                assertTrue(waitFor(3000) { link2.peer != null && !link2.relayed })
-                assertEquals("loopback", link2.pathKind())
-                assertEquals(0, link2.pathChanges)
-                // Registration and unsolicited inbound pings do not prove a relay round trip.
-                host.replyToProbes = false
-                host.directOff = true
-                Thread.sleep(1800)
-                assertFalse(link2.relayed)
-                host.replyToProbes = true
-                assertTrue(waitFor(3500) { link2.relayed })
-                assertEquals("relay4", link2.pathKind())
-                assertEquals(1, link2.pathChanges)
-                host.directOff = false
-                Thread.sleep(800)
-                assertTrue(link2.relayed)
-                assertEquals(1, link2.pathChanges)
-                synchronized(changes) { assertEquals(listOf("relay4"), changes) }
-            }
-            link2.close()
-            assertTrue(relay.forwarded > 0)
-
-            // 3) Direct blocked at startup: waits directPreferMs (400 ms), then locks relay4 and stays locked on relay4.
-            val token3 = token.copyOf().also { it[0] = 0x7F }
-            val link3 = RdptLink(key, 9, object : RdptLink.Events {
-                override fun locked(path: String) {}
-                override fun frame(frame: RdptReceiver.Frame) {}
-                override fun silent() {}
-            })
-            link3.setDirectPreferMs(400)
-            link3.setRelay(listOf(RdptControl.Candidate("127.0.0.1", relay.port)), token3, "u:r:client", "pw")
-            link3.start()
-            FakeHost(key, relayAddr, token3).use { host ->
-                host.directOff = true
-                link3.setRemote(listOf(RdptControl.Candidate("127.0.0.1", host.socket.localPort)), 2000)
-                host.direct = InetSocketAddress(InetAddress.getByName("127.0.0.1"), link3.port)
-                assertTrue(waitFor(3000) { link3.peer != null })
-                assertTrue(link3.relayed)
-                assertEquals("relay4", link3.pathKind())
-                // Even once direct recovers, single-path lock keeps relay4 without mid-session flapping.
-                host.directOff = false
-                Thread.sleep(800)
-                assertTrue(link3.relayed)
-                assertEquals(0, link3.pathChanges)
-            }
-            link3.close()
         }
+    }
+
+    @Test fun encryptedTrafficFromAnotherEndpointCannotSelectOrReplaceTheRelay() {
+        val key = ByteArray(32) { (it * 3).toByte() }
+        val token = ByteArray(16) { (0x20 + it).toByte() }
+        TestRelay("pw").use { relay ->
+            val relayAddress = InetSocketAddress(InetAddress.getByName("127.0.0.1"), relay.port)
+            val locks = java.util.concurrent.atomic.AtomicInteger()
+            val link = RdptLink(key, 19, object : RdptLink.Events {
+                override fun locked(path: String) { locks.incrementAndGet() }
+                override fun frame(frame: RdptReceiver.Frame) {}
+                override fun silent() {}
+            })
+            try {
+                link.setRelay(listOf(RdptControl.Candidate("127.0.0.1", relay.port)), token, "u:r:client", "pw")
+                link.start()
+                link.negotiated()
+                DatagramSocket(0, InetAddress.getByName("127.0.0.1")).use { other ->
+                    val crypto = RdptCrypto(key)
+                    var counter = 10_000L
+                    fun injectDirect() {
+                        val plain = RdptWire.encodePing(RdptWire.PING, 0, 1, System.nanoTime() / 1000)
+                        val packet = crypto.seal(RdptCrypto.TO_CLIENT, counter++, plain)
+                        other.send(DatagramPacket(packet, packet.size, InetSocketAddress(InetAddress.getByName("127.0.0.1"), link.port)))
+                    }
+                    repeat(10) { injectDirect(); Thread.sleep(10) }
+                    assertNull(link.peer)
+                    assertEquals(0, locks.get())
+                    FakeHost(key, relayAddress, token).use {
+                        assertTrue(waitFor(3000) { link.peer != null })
+                        assertEquals(relayAddress, link.peer)
+                    }
+                    Thread.sleep(100)
+                    val packetsBefore = link.packets
+                    repeat(10) { injectDirect(); Thread.sleep(10) }
+                    assertEquals(packetsBefore, link.packets)
+                    assertEquals(relayAddress, link.peer)
+                    assertEquals(1, locks.get())
+                }
+            } finally { link.close() }
+        }
+    }
+
+    @Test fun bindingPingsAndStalePongsCannotLockBeforeAFreshPairedRoundTrip() {
+        val key = ByteArray(32) { (it * 9).toByte() }
+        val token = ByteArray(16) { (0x60 + it).toByte() }
+        TestRelay("pw").use { relay ->
+            relay.advertisePairing = false
+            val address = InetSocketAddress(InetAddress.getByName("127.0.0.1"), relay.port)
+            val locks = java.util.concurrent.atomic.AtomicInteger()
+            val link = RdptLink(key, 31, object : RdptLink.Events {
+                override fun locked(path: String) { locks.incrementAndGet() }
+                override fun frame(frame: RdptReceiver.Frame) {}
+                override fun silent() {}
+            })
+            try {
+                link.setRelay(listOf(RdptControl.Candidate("127.0.0.1", relay.port)), token, "u:r:client", "pw")
+                link.start()
+                FakeHost(key, address, token).use { host ->
+                    host.replyToProbes = false
+                    link.negotiated()
+                    assertTrue(waitFor(1000) { link.relayBound })
+                    Thread.sleep(250)
+                    assertFalse(link.relayPeerBound)
+                    assertNull(link.peer)
+                    assertEquals(0L, link.packets)
+                    relay.advertisePairing = true
+                    assertTrue(waitFor(1000) { link.relayPeerBound })
+                    Thread.sleep(100)
+                    assertNull("paired inbound pings do not prove a return path", link.peer)
+                    host.pongAgeUs = 1_000_000
+                    host.replyToProbes = true
+                    Thread.sleep(200)
+                    assertNull("a stale pong cannot select an endpoint", link.peer)
+                    host.pongAgeUs = 0
+                    assertTrue(waitFor(2000) { link.peer == address })
+                    assertEquals(1, locks.get())
+                }
+            } finally { link.close() }
+        }
+    }
+
+    @Test fun firstUnpairedAddressDoesNotBlockASecondWorkingRelayAddress() {
+        val key = ByteArray(32) { (it * 11).toByte() }
+        val token = ByteArray(16) { (0x70 + it).toByte() }
+        TestRelay("pw").use { first -> TestRelay("pw").use { second ->
+            val firstAddress = InetSocketAddress(InetAddress.getByName("127.0.0.1"), first.port)
+            val secondAddress = InetSocketAddress(InetAddress.getByName("127.0.0.1"), second.port)
+            val locks = java.util.concurrent.atomic.AtomicInteger()
+            val link = RdptLink(key, 32, object : RdptLink.Events {
+                override fun locked(path: String) { locks.incrementAndGet() }
+                override fun frame(frame: RdptReceiver.Frame) {}
+                override fun silent() {}
+            })
+            try {
+                link.setRelay(listOf(RdptControl.Candidate("127.0.0.1", first.port), RdptControl.Candidate("127.0.0.1", second.port)), token, "u:r:client", "pw")
+                link.start()
+                link.negotiated()
+                assertTrue(waitFor(1000) { first.clientBinds > 0 && second.clientBinds > 0 && link.relayBound })
+                assertNull(link.peer)
+                FakeHost(key, secondAddress, token).use {
+                    assertTrue(waitFor(2000) { link.peer == secondAddress })
+                    Thread.sleep(100)
+                    val firstBinds = first.clientBinds
+                    FakeHost(key, firstAddress, token).use {
+                        Thread.sleep(400)
+                        assertEquals(secondAddress, link.peer)
+                        assertEquals(1, locks.get())
+                        assertEquals("only the selected endpoint gets keepalive binds", firstBinds, first.clientBinds)
+                    }
+                }
+            } finally { link.close() }
+        } }
     }
 }

@@ -45,14 +45,14 @@ object ExperienceMessages {
     }
     private fun chinese(text: String) = if(text.any { it in '\u4e00'..'\u9fff' } && !text.contains("HTTP") && !text.contains("ICE")) text else "操作未完成，请重试"
     fun session(reason: String) = when {
-        reason.contains("抗丢包线路") || reason.contains("UDP 通道") -> reason  // RdptPolicy.message, already user text (mentions UDP)
+        reason.contains("抗丢包线路") -> reason
         reason.contains("序号") || reason.contains("序列") || reason.contains("显示信息") || reason.contains("输入确认") || reason.contains("消息") -> "电脑连接信息异常，请重新连接；仍失败时查看电脑端最新验证码"
         reason.contains("协商失败") -> "手机与电脑未能建立连接，请检查双方网络后重试"
         reason.contains("ICE") -> "网络连接中断，请重试或更换网络"
         reason.contains("配对链接") -> "连接凭证已失效，请在电脑端查看最新验证码后重试"
         reason.contains("HTTP") -> "电脑未接受连接，请在电脑端查看最新验证码后重试"
         reason.contains("输入通道") -> "电脑暂时无法接收操作，请检查网络后重新连接"
-        reason.contains("TCP") || reason.contains("UDP") -> if(reason.contains("正在"))"网络受限，正在调整连接…" else "连接线路已调整"
+        reason.contains("TCP") || reason.contains("UDP") -> "网络连接失败，请检查网络后重新连接"
         reason.contains("网络通道") -> "网络连接已中断，请重新连接"
         reason.none { it in '\u4e00'..'\u9fff' } -> "连接未完成，请检查网络后重试"
         else -> reason

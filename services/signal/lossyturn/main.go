@@ -26,7 +26,7 @@ type delayed struct {
 }
 
 // A repeatable burst on the UDP allocation path. TCP allocations use a separate
-// generator and stay loss-free, modelling the healthy backup in receipt #29.
+// generator as an independent stable test transport, unless tcp-bursts is enabled.
 type burstPolicy struct {
 	started                 time.Time
 	after, duration, period time.Duration
@@ -138,8 +138,8 @@ func main() {
 	delay := flag.Duration("delay", 40*time.Millisecond, "one-way delay added to relayed packets")
 	kbps := flag.Float64("kbps", 0, "bottleneck rate per direction in kbit/s; 0 means unlimited")
 	maxQueue := flag.Duration("queue", 200*time.Millisecond, "longest wait at the bottleneck before a packet is dropped")
-	tcpPort := flag.Int("tcp-port", 0, "optional healthy TURN-over-TCP listener port")
-	tcpBursts := flag.Bool("tcp-bursts", false, "apply bursts to TCP allocations too, for active-path long tests")
+	tcpPort := flag.Int("tcp-port", 0, "optional stable TURN-over-TCP listener port")
+	tcpBursts := flag.Bool("tcp-bursts", false, "apply bursts to TCP allocations too, for long-running transport tests")
 	after := flag.Duration("burst-after", 10*time.Second, "first burst starts after this interval")
 	duration := flag.Duration("burst-duration", 0, "burst length; zero disables bursts")
 	period := flag.Duration("burst-period", 0, "repeat interval; zero means one burst")

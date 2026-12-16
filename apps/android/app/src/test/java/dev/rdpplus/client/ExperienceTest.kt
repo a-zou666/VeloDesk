@@ -35,12 +35,4 @@ class ExperienceTest {
         assertEquals("抗丢包线路已建立，但画面未能显示，请检查网络后重试。",
             ExperienceMessages.session(dev.rdpplus.client.rdpt.RdptPolicy.message("no_video")))
     }
-    @Test fun connectionPathSettingsDescribeCandidateBasedRouting() {
-        assertEquals(2, ConnectionPathPresentation.options.size)
-        assertTrue(ConnectionPathPresentation.options[0].contains("自动"))
-        assertTrue(ConnectionPathPresentation.options[1].contains("仅使用"))
-        assertTrue(ConnectionPathPresentation.explanation.contains("IPv6"))
-        assertFalse(ConnectionPathPresentation.explanation.contains("一律"))
-        assertFalse(ConnectionPathPresentation.options[1].contains("最稳"))
-    }
 }
