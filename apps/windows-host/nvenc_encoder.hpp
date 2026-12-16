@@ -150,7 +150,7 @@ class NvEncoder : public webrtc::VideoEncoder {
     const uint64_t pic_ts=enable_rfi_?(++ref_seq_):uint64_t(frame.rtp_timestamp());
     last_encode_ts_=pic_ts;
     NV_ENC_PIC_PARAMS pic{NV_ENC_PIC_PARAMS_VER};pic.inputWidth=codec_.width;pic.inputHeight=codec_.height;pic.outputBitstream=output_;pic.pictureStruct=NV_ENC_PIC_STRUCT_FRAME;pic.inputTimeStamp=pic_ts;pic.encodePicFlags=key?(NV_ENC_PIC_FLAG_FORCEIDR|NV_ENC_PIC_FLAG_OUTPUT_SPSPPS):0;
-    last_frame_gdr_=!key&&gdr_supported_&&gdr_enabled_&&((encoded_frames_%90u)<15u);
+    last_frame_gdr_=!key&&gdr_supported_&&gdr_enabled_&&((encoded_frames_%180u)<30u);
     last_frame_droppable_=false;
     if(!key&&temporal_t1_enabled_&&temporal_t1_supported_&&!last_frame_gdr_&&!ltr_enabled_&&pending_use_ltr_slot_<0&&(encoded_frames_%2u)==1u){pic.pictureType=NV_ENC_PIC_TYPE_NONREF_P;last_frame_droppable_=true;}
     last_marked_ltr_slot_=-1;
@@ -221,10 +221,9 @@ class NvEncoder : public webrtc::VideoEncoder {
     auto fps=uint32_t(std::clamp<double>(rates.framerate_fps>0?rates.framerate_fps:double(codec_.maxFramerate),8.0,double(std::max<uint32_t>(8u,codec_.maxFramerate))));
     const auto max_qp=max_qp_for_bitrate(bitrate);
     const uint32_t min_qp=bitrate<1500000?20u:18u;
-    const uint32_t vbv_frames=bitrate<1500000?1u:(bitrate<3000000?3u:2u);
-    const uint32_t vbv_size=std::max(12000u,uint32_t(uint64_t(bitrate)*vbv_frames/std::max(1u,fps)));
+    const uint32_t vbv_size=vbv_for(bitrate,fps);
     if(config_.rcParams.averageBitRate==bitrate&&init_.frameRateNum==fps&&config_.rcParams.maxQP.qpInterP==max_qp.qpInterP&&config_.rcParams.vbvBufferSize==vbv_size)return;
-    auto old=config_;auto oldInit=init_;config_.rcParams.averageBitRate=bitrate;config_.rcParams.maxBitRate=uint32_t(std::min<uint64_t>(50000000ULL,uint64_t(bitrate)*5/4));config_.rcParams.enableMinQP=1;config_.rcParams.minQP=NV_ENC_QP{min_qp,min_qp,min_qp};config_.rcParams.maxQP=max_qp;config_.rcParams.vbvBufferSize=vbv_size;config_.rcParams.vbvInitialDelay=config_.rcParams.vbvBufferSize;
+    auto old=config_;auto oldInit=init_;config_.rcParams.averageBitRate=bitrate;config_.rcParams.maxBitRate=std::max(bitrate,uint32_t(std::min<uint64_t>(50000000ULL,uint64_t(bitrate)*11/10)));config_.rcParams.enableMinQP=1;config_.rcParams.minQP=NV_ENC_QP{min_qp,min_qp,min_qp};config_.rcParams.maxQP=max_qp;config_.rcParams.vbvBufferSize=vbv_size;config_.rcParams.vbvInitialDelay=config_.rcParams.vbvBufferSize;
     init_.frameRateNum=fps;NV_ENC_RECONFIGURE_PARAMS update{NV_ENC_RECONFIGURE_PARAMS_VER};update.reInitEncodeParams=init_;
     if(api_.nvEncReconfigureEncoder(encoder_,&update)!=NV_ENC_SUCCESS){config_=old;init_=oldInit;}
   }
@@ -232,10 +231,14 @@ class NvEncoder : public webrtc::VideoEncoder {
     if(software_)return fallback_->GetEncoderInfo();EncoderInfo info;info.implementation_name="NVIDIA NVENC H264";info.is_hardware_accelerated=true;info.supports_native_handle=true;info.requested_resolution_alignment=2;info.supports_simulcast=false;info.has_trusted_rate_controller=true;return info;
   }
  private:
+  static uint32_t vbv_for(uint32_t bitrate,uint32_t fps){
+    const uint32_t vbv_frames_q4=bitrate<1500000?4u:5u; // 1.0x or 1.25x frame budget
+    return std::max(12000u,uint32_t(uint64_t(bitrate)*vbv_frames_q4/(4u*std::max(1u,fps))));
+  }
   static NV_ENC_QP max_qp_for_bitrate(uint32_t bitrate){
-    if(bitrate<1500000)return NV_ENC_QP{48,50,48};
-    if(bitrate<3000000)return NV_ENC_QP{43,45,43};
-    return NV_ENC_QP{38,40,38};
+    if(bitrate<1500000)return NV_ENC_QP{46,48,46};
+    if(bitrate<3000000)return NV_ENC_QP{40,42,40};
+    return NV_ENC_QP{35,37,35};
   }
   // Capture-to-encoded time per 5 s window; the capture timestamp is taken
   // when a desktop frame becomes available, before any conversion. Bitrate
@@ -286,20 +289,19 @@ class NvEncoder : public webrtc::VideoEncoder {
     if(api_.nvEncGetEncodePresetConfigEx(encoder_,codec_guid,NV_ENC_PRESET_P1_GUID,NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,&preset)!=NV_ENC_SUCCESS)return WEBRTC_VIDEO_CODEC_ERROR;
     config_=preset.presetCfg;config_.profileGUID=hevc_active_?NV_ENC_HEVC_PROFILE_MAIN_GUID:NV_ENC_H264_PROFILE_HIGH_GUID;config_.gopLength=NVENC_INFINITE_GOPLENGTH;config_.frameIntervalP=1;
     temporal_t1_supported_=config_.frameIntervalP==1&&gdr_supported_;
-    config_.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CBR;config_.rcParams.averageBitRate=std::max(100000u,codec_.startBitrate*1000);config_.rcParams.maxBitRate=config_.rcParams.averageBitRate;
+    config_.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CBR;config_.rcParams.averageBitRate=std::max(100000u,codec_.startBitrate*1000);config_.rcParams.maxBitRate=std::max(config_.rcParams.averageBitRate,uint32_t(std::min<uint64_t>(50000000ULL,uint64_t(config_.rcParams.averageBitRate)*11/10)));
     config_.rcParams.enableLookahead=0;config_.rcParams.zeroReorderDelay=1;config_.rcParams.enableAQ=1;config_.rcParams.aqStrength=6;config_.rcParams.enableMinQP=1;config_.rcParams.minQP=NV_ENC_QP{config_.rcParams.averageBitRate<1500000?20u:18u,config_.rcParams.averageBitRate<1500000?20u:18u,config_.rcParams.averageBitRate<1500000?20u:18u};config_.rcParams.enableMaxQP=1;config_.rcParams.maxQP=max_qp_for_bitrate(config_.rcParams.averageBitRate);config_.rcParams.multiPass=NV_ENC_MULTI_PASS_DISABLED;
-    const uint32_t initial_vbv_frames=config_.rcParams.averageBitRate<1500000?1u:(config_.rcParams.averageBitRate<3000000?3u:2u);
-    config_.rcParams.vbvBufferSize=std::max(12000u,uint32_t(uint64_t(config_.rcParams.averageBitRate)*initial_vbv_frames/std::max(1u,codec_.maxFramerate)));config_.rcParams.vbvInitialDelay=config_.rcParams.vbvBufferSize;
+    config_.rcParams.vbvBufferSize=vbv_for(config_.rcParams.averageBitRate,codec_.maxFramerate);config_.rcParams.vbvInitialDelay=config_.rcParams.vbvBufferSize;
     const uint32_t mbs=uint32_t(((codec_.width+15)/16)*((codec_.height+15)/16));
     dpb_refs_=enable_rfi_?(mbs>20000?4u:6u):1u;
     if(hevc_active_){
       config_.encodeCodecConfig.hevcConfig.repeatSPSPPS=1;config_.encodeCodecConfig.hevcConfig.idrPeriod=NVENC_INFINITE_GOPLENGTH;config_.encodeCodecConfig.hevcConfig.maxNumRefFramesInDPB=dpb_refs_;
       config_.encodeCodecConfig.hevcConfig.enableIntraRefresh=gdr_supported_&&gdr_enabled_?1:0;
-      config_.encodeCodecConfig.hevcConfig.intraRefreshPeriod=90;config_.encodeCodecConfig.hevcConfig.intraRefreshCnt=15;
+      config_.encodeCodecConfig.hevcConfig.intraRefreshPeriod=180;config_.encodeCodecConfig.hevcConfig.intraRefreshCnt=30;
       if(enable_rfi_){config_.encodeCodecConfig.hevcConfig.enableLTR=1;config_.encodeCodecConfig.hevcConfig.ltrTrustMode=0;config_.encodeCodecConfig.hevcConfig.ltrNumFrames=uint32_t(std::clamp(ltr_cap,0,3));}
     }else{
     config_.encodeCodecConfig.h264Config.repeatSPSPPS=1;config_.encodeCodecConfig.h264Config.idrPeriod=NVENC_INFINITE_GOPLENGTH;config_.encodeCodecConfig.h264Config.maxNumRefFrames=dpb_refs_;
-    config_.encodeCodecConfig.h264Config.enableIntraRefresh=gdr_supported_&&gdr_enabled_?1:0;config_.encodeCodecConfig.h264Config.intraRefreshPeriod=90;config_.encodeCodecConfig.h264Config.intraRefreshCnt=15;
+    config_.encodeCodecConfig.h264Config.enableIntraRefresh=gdr_supported_&&gdr_enabled_?1:0;config_.encodeCodecConfig.h264Config.intraRefreshPeriod=180;config_.encodeCodecConfig.h264Config.intraRefreshCnt=30;
     if(enable_rfi_){
       config_.encodeCodecConfig.h264Config.enableLTR=1;
       config_.encodeCodecConfig.h264Config.ltrTrustMode=0;

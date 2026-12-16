@@ -543,7 +543,9 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     // Either channel proves the client is alive; the copy that arrives second is dropped.
     last_received_=now_ms();silence_released_=false;if(arrival==rp::InputSequence::Arrival::duplicate)return;
     auto p=msg->payload;
-    if(msg->type==rp::Type::key||msg->type==rp::Type::touch||(msg->type==rp::Type::button&&p.size()>9&&p[9]==0))ime_focus_detector_.recheck();
+    if(msg->type==rp::Type::key)ime_focus_detector_.recheck();
+    if(msg->type==rp::Type::button&&p.size()>9&&p[9]==0)ime_focus_detector_.notify_click();
+    if(msg->type==rp::Type::touch&&p.size()>=13){for(size_t i=0;i<p[0]&&1+i*12+2<p.size();++i)if(p[1+i*12+2]==kTouchUp){ime_focus_detector_.notify_click();break;}}
     // Record into a virtual desktop only. Return before every OS input path.
     if(media_test_host){
       switch(msg->type){

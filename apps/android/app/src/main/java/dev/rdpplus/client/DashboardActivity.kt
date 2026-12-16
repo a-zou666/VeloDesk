@@ -406,7 +406,7 @@ class DashboardActivity : Activity() {
             addView(heading("操控与显示"))
             addView(tipCard("Surface 直触模式", "在会话工具栏切换直触，适合触屏设备直接点按窗口。"))
             addView(preferenceSpinner("Win 键替代", WinSubstitute.labels, "winSubstitute", WinSubstitute.explanation))
-            addView(preferenceSpinner("触控滚动方式", TouchpadScroll.Mode.values().map { it.label }.toTypedArray(), "scrollMode"))
+            addView(preferenceSpinner("触控滚动方式", TouchpadScroll.Mode.values().map { it.label }.toTypedArray(), "scrollModeV2", defaultIndex = TouchpadScroll.Mode.SMOOTH.ordinal))
             addView(button("会话显示设置（全屏、旋转、画面铺满）") { SessionDisplaySettings.show(this@DashboardActivity) })
         }
         val about = card().apply {

@@ -6,6 +6,7 @@ import java.util.concurrent.TimeUnit
 /** The link thread controls admission. The codec thread independently tracks successful input. */
 internal class RdptDecodeGate(capacity: Int = 6) {
     private val queue = ArrayBlockingQueue<RdptReceiver.Frame>(capacity)
+    val pendingFrames: Int get() = queue.size
     private var awaitingReplacement = false
     private var waitingForKey = true
     private var requireKey = false
@@ -70,5 +71,11 @@ internal class RdptDecodeGate(capacity: Int = 6) {
     fun discontinuity(requireIdr: Boolean = false) {
         waitingForKey = true
         requireKey = requireIdr
+    }
+
+    companion object {
+        fun shouldRenderOutput(hasMoreReadyOutput: Boolean, nowMs: Long, lastRenderedMs: Long,
+                               maxStallRenderMs: Long = 100L): Boolean =
+            !hasMoreReadyOutput || nowMs - lastRenderedMs >= maxStallRenderMs
     }
 }

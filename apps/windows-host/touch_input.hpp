@@ -88,16 +88,18 @@ class TouchInjector {
           it->second.px = px;
           it->second.py = py;
           frame.push_back(make_touch(it->second.win_id, px, py,
-              POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT));
+              touch_flags(c.id, POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT)));
         } else if (auto win_id = alloc_id()) {
+          const bool starts_sequence = active_.empty();
           active_[c.id] = Slot{*win_id, px, py};
+          if (!primary_id_ && starts_sequence) primary_id_ = c.id;
           if (newly_added) newly_added->push_back(c.id);
           frame.push_back(make_touch(*win_id, px, py,
-              POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT));
+              touch_flags(c.id, POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT)));
         }
       } else {
         if (it != active_.end()) {
-          POINTER_FLAGS flags = POINTER_FLAG_UP;
+          POINTER_FLAGS flags = touch_flags(c.id, POINTER_FLAG_UP);
           if (c.state == kTouchCancel) flags |= POINTER_FLAG_CANCELED;
           frame.push_back(make_touch(it->second.win_id, px, py, flags));
           to_remove.push_back(c.id);
@@ -108,7 +110,7 @@ class TouchInjector {
     for (const auto& [id, slot] : active_) {
       if (!already_mentioned(id)) {
         frame.push_back(make_touch(slot.win_id, slot.px, slot.py,
-            POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT));
+            touch_flags(id, POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT)));
       }
     }
 
@@ -117,8 +119,10 @@ class TouchInjector {
       if (it != active_.end()) {
         used_ids_[it->second.win_id] = false;
         active_.erase(it);
+        if (primary_id_ && *primary_id_ == id) primary_id_.reset();
       }
     }
+    if (active_.empty()) primary_id_.reset();
     return frame;
   }
 
@@ -160,14 +164,14 @@ class TouchInjector {
     auto frame = build_frame(contacts, g, &newly_added);
     if (frame.empty()) return true;
     if (!initialized_) {
-      initialized_ = InitializeTouchInjection(UINT32(kMaxTouchContacts), TOUCH_FEEDBACK_DEFAULT) != FALSE;
+      initialized_ = InitializeTouchInjection(UINT32(kMaxTouchContacts), TOUCH_FEEDBACK_NONE) != FALSE;
     }
     if (initialized_ && InjectTouchInput(UINT32(frame.size()), frame.data())) {
       last_inject_ms_ = now_ms;
       return true;
     }
     if (system_host && follow_desktop && follow_desktop()) {
-      initialized_ = InitializeTouchInjection(UINT32(kMaxTouchContacts), TOUCH_FEEDBACK_DEFAULT) != FALSE;
+      initialized_ = InitializeTouchInjection(UINT32(kMaxTouchContacts), TOUCH_FEEDBACK_NONE) != FALSE;
       if (initialized_ && InjectTouchInput(UINT32(frame.size()), frame.data())) {
         last_inject_ms_ = now_ms;
         return true;
@@ -183,7 +187,7 @@ class TouchInjector {
   }
 
   void tick(int64_t now_ms, bool system_host, const std::function<bool()>& follow_desktop) {
-    if (active_.empty() || !initialized_ || now_ms - last_inject_ms_ < 50) return;
+    if (active_.empty() || !initialized_ || now_ms - last_inject_ms_ < 30) return;
     auto frame = build_keepalive();
     if (frame.empty()) return;
     if (InjectTouchInput(UINT32(frame.size()), frame.data())) {
@@ -191,7 +195,7 @@ class TouchInjector {
       return;
     }
     if (system_host && follow_desktop && follow_desktop()) {
-      initialized_ = InitializeTouchInjection(UINT32(kMaxTouchContacts), TOUCH_FEEDBACK_DEFAULT) != FALSE;
+      initialized_ = InitializeTouchInjection(UINT32(kMaxTouchContacts), TOUCH_FEEDBACK_NONE) != FALSE;
       if (initialized_ && InjectTouchInput(UINT32(frame.size()), frame.data())) {
         last_inject_ms_ = now_ms;
         return;
@@ -208,7 +212,7 @@ class TouchInjector {
     auto frame = build_cancel_all();
     if (frame.empty() || !initialized_) return;
     if (!InjectTouchInput(UINT32(frame.size()), frame.data()) && system_host && follow_desktop && follow_desktop()) {
-      InitializeTouchInjection(UINT32(kMaxTouchContacts), TOUCH_FEEDBACK_DEFAULT);
+      InitializeTouchInjection(UINT32(kMaxTouchContacts), TOUCH_FEEDBACK_NONE);
       InjectTouchInput(UINT32(frame.size()), frame.data());
     }
   }
@@ -234,8 +238,14 @@ class TouchInjector {
 
   void clear_slots() {
     active_.clear();
+    primary_id_.reset();
     used_ids_.fill(false);
     last_inject_ms_ = 0;
+  }
+
+  POINTER_FLAGS touch_flags(uint16_t id, POINTER_FLAGS flags) const {
+    if (primary_id_ && *primary_id_ == id) flags |= POINTER_FLAG_PRIMARY;
+    return flags;
   }
 
   static POINTER_TOUCH_INFO make_touch(uint32_t win_id, int32_t px, int32_t py, POINTER_FLAGS flags) {
@@ -247,7 +257,7 @@ class TouchInjector {
     info.pointerInfo.ptPixelLocation.y = py;
     info.touchFlags = TOUCH_FLAG_NONE;
     info.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
-    info.rcContact = RECT{px - 4, py - 4, px + 4, py + 4};
+    info.rcContact = RECT{px - 10, py - 10, px + 10, py + 10};
     info.orientation = 90;
     info.pressure = 32000;
     return info;
@@ -255,6 +265,7 @@ class TouchInjector {
 
   std::unordered_map<uint16_t, Slot> active_;
   std::array<bool, kMaxTouchContacts> used_ids_{};
+  std::optional<uint16_t> primary_id_;
   bool initialized_ = false;
   int64_t last_inject_ms_ = 0;
 };

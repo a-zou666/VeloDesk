@@ -69,7 +69,7 @@ class RateController {
   void on_rtt(double rtt_ms) { if (rtt_ms > 0) { rtt_ = rtt_ms; min_rtt_ = std::min(min_rtt_, rtt_ms); } }
   // queue_ms from the receiver; loss = smoothed loss (with peak); raw_loss = peak-free window loss for Probe-Down.
   void on_feedback(int64_t now_us, uint16_t queue_ms, double loss, double raw_loss = -1.0,
-                   bool fresh_delivery = true, uint32_t delivered_bps = 0) {
+                   bool fresh_delivery = true, uint32_t delivered_bps = 0, uint32_t sent_bps = 0) {
     // Heartbeats repeat the last closed delay window. They prove the path is alive, but
     // cannot justify repeatedly cutting (or probing up) while the video source is idle.
     if (!fresh_delivery || (queue_sample_started_ && now_us <= last_queue_sample_)) return;
@@ -88,7 +88,8 @@ class RateController {
     }
     const double instant_loss = raw_loss >= 0.0 ? raw_loss : loss;
     last_delivered_bps_ = delivered_bps;
-    if (!policer_cap_pending_ && delivered_bps > 0 && delivered_bps < rate_ * 0.85 &&
+    const bool app_limited = sent_bps > 0 && double(sent_bps) < rate_ * 0.65;
+    if (!policer_cap_pending_ && !app_limited && delivered_bps > 0 && delivered_bps < rate_ * 0.85 &&
         queue_ < 15 && instant_loss >= 0.10 && now_us >= policer_cooldown_until_ &&
         now_us >= hold_until_ && rate_ > min_ * 1.25) {
       if (!fast_loss_since_) fast_loss_since_ = now_us;

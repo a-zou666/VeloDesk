@@ -281,6 +281,22 @@ void policer_severe_loss_descends_without_restoring_cause() {
   CHECK(min_rate <= 2600000);
   CHECK(rc.rate() < 12000000);
 }
+
+void app_limited_loss_does_not_trigger_policer_cap() {
+  RateController app(4'000'000, 250'000, 12'000'000);
+  for (int64_t t = 0; t <= 400'000; t += 50'000)
+    app.on_feedback(t, 0, .15, .15, true, 300'000, 350'000);
+  CHECK(app.policer_cap() == 0);
+  CHECK(app.rate() >= 3'900'000);
+
+  RateController saturated(10'000'000, 250'000, 24'000'000);
+  bool converged = false;
+  for (int64_t t = 0; t <= 400'000; t += 50'000) {
+    saturated.on_feedback(t, 0, .20, .20, true, 4'000'000, 9'000'000);
+    if (saturated.policer_cap() > 0 && saturated.rate() <= 8'000'000) { converged = true; break; }
+  }
+  CHECK(converged);
+}
 }  // namespace
 
 int main() {
@@ -321,6 +337,7 @@ int main() {
   recovered_start_rate_is_bounded_and_preserved();
   queue_delay_baseline_survives_short_congestion_bursts();
   policer_severe_loss_descends_without_restoring_cause();
+  app_limited_loss_does_not_trigger_policer_cap();
   video_burst_then_idle_heartbeats();
   recovered_queue_does_not_compound_cuts();
   std::puts("rdpt_rate_tests passed");

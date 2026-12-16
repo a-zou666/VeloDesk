@@ -70,10 +70,14 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     private val touchMulti get() = touchContacts.multi
     private val touchScroll = TouchpadScroll()
     private var scrollDiagnostics = ScrollDiagnostics()
-    private var touchVelocity: VelocityTracker? = null
     private var touchScrolled = false
     private var touchFling: Pair<Float,Float>? = null
     private var touchFlingAt = 0L
+    private var scrollDragDx = 0f
+    private var scrollDragDy = 0f
+    private var scrollVelX = 0f
+    private var scrollVelY = 0f
+    private var lastScrollMoveAt = 0L
     private var touchScrollScheduled = false
     private val touchScrollTick = object : Runnable {
         override fun run() {
@@ -178,7 +182,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         ui = RemoteUi(this)
         refreshHardware()
         winSubstitute.choose(getSharedPreferences("connection", MODE_PRIVATE).getInt("winSubstitute", 0))
-        touchScroll.setMode(TouchpadScroll.Mode.values()[getSharedPreferences("connection",MODE_PRIVATE).getInt("scrollMode",0)])
+        touchScroll.setMode(TouchpadScroll.Mode.values()[getSharedPreferences("connection",MODE_PRIVATE).getInt("scrollModeV2",TouchpadScroll.Mode.SMOOTH.ordinal).coerceIn(0, TouchpadScroll.Mode.values().lastIndex)])
         ui.scrollMode.text="滚动：${touchScroll.mode.label}"
         status = ui.status; viewport = ui.viewport; winButton = ui.win
         ui.connect.setOnClickListener { connect() }
@@ -299,6 +303,19 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 surface.requestFocus()
                 if (touchDragging) { touchDragging=false; ui.selected(ui.drag,false) } else button(0, true)
                 button(0, false)
+            }
+        }
+        ui.onTouchpadLeftClick = {
+            if (epoch != 0L) {
+                surface.requestFocus()
+                if (touchDragging) { touchDragging = false; ui.selected(ui.drag, false) }
+                button(0, true); button(0, false)
+            }
+        }
+        ui.onTouchpadRightClick = {
+            if (epoch != 0L) {
+                surface.requestFocus(); button(1, true); button(1, false)
+                inputSurface.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             }
         }
         ui.mouseRight.setOnClickListener { ui.rightClick.performClick() }
@@ -648,7 +665,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             touchScroll.mode.ordinal
         ) { index ->
             stopTouchScroll(); touchScroll.setMode(TouchpadScroll.Mode.values()[index])
-            getSharedPreferences("connection", MODE_PRIVATE).edit().putInt("scrollMode", index).apply()
+            getSharedPreferences("connection", MODE_PRIVATE).edit().putInt("scrollModeV2", index).apply()
             ui.scrollMode.text = "滚动：${touchScroll.mode.label}"
         }
     }
@@ -717,7 +734,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             val rect = geometry()
             if (rect.contains(event.x, event.y)) {
                 lastTapRemoteY = rect.remoteY(event.y)
-                when (imeController.onDirectTap(event.eventTime)) {
+                when (imeController.onDirectTap(event.eventTime, sequence)) {
                     AutoImeController.Action.SHOW_IME -> { keyboardAnchorY = lastTapRemoteY; openPhoneKeyboard(auto = true) }
                     AutoImeController.Action.HIDE_IME -> closePhoneKeyboard(manual = false)
                     AutoImeController.Action.NONE -> {}
@@ -732,9 +749,8 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         useTouchPointer()
         if (!phoneKeyboardOpen) surface.requestFocus()
         if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
-            gestures.onTouchEvent(event); releaseKeys(); return true
+            gestures.onTouchEvent(event); releaseKeys(); stopTouchScroll(); cancelTouchGesture(); return true
         }
-        touchVelocity?.addMovement(event)
         var cx = 0f; var cy = 0f
         val lifted=if(event.actionMasked==MotionEvent.ACTION_POINTER_UP)event.actionIndex else -1
         var count=0
@@ -742,7 +758,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         cx /= count; cy /= count
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                stopTouchScroll();touchVelocity=VelocityTracker.obtain().also { it.addMovement(event) }
+                stopTouchScroll();resetScrollTracker()
                 scrollDiagnostics.begin(event.eventTime,touchScroll.mode.label);scrollDiagnostics.touch(count)
                 touchContacts.begin();touchScrolled=false
                 touchLastX=cx;touchLastY=cy;touchDownX=cx;touchDownY=cy;touchMoved=false
@@ -751,17 +767,17 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 touchContacts.changedPointers(count);cancelTouchGesture()
                 scrollDiagnostics.begin(event.eventTime,touchScroll.mode.label);scrollDiagnostics.touch(count)
                 if(touchDragging){button(0,false);touchDragging=false}
-                touchVelocity=VelocityTracker.obtain().also { it.addMovement(event) }
+                resetScrollTracker()
                 touchLastX=cx;touchLastY=cy
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 emitScroll(touchScroll.takeDrag(event.eventTime,true))
                 touchContacts.changedPointers(count)
-                if(count<2 && touchScrolled)touchVelocity?.let { tracker ->
-                    tracker.computeCurrentVelocity(1000,ViewConfiguration.get(this).scaledMaximumFlingVelocity.toFloat())
-                    var vx=0f;var vy=0f
-                    for(i in 0 until event.pointerCount){val id=event.getPointerId(i);vx+=tracker.getXVelocity(id);vy+=tracker.getYVelocity(id)}
-                    touchFling=vx/event.pointerCount to vy/event.pointerCount;touchFlingAt=event.eventTime
+                if(count<2 && touchScrolled) {
+                    val velocity=TouchpadScroll.sanitizeFling(scrollVelX,scrollVelY,scrollDragDx,scrollDragDy,
+                        resources.displayMetrics.density,event.eventTime-lastScrollMoveAt)
+                    touchFling=if(velocity.first==0f && velocity.second==0f)null else velocity
+                    touchFlingAt=event.eventTime
                 }
                 touchLastX=cx;touchLastY=cy
             }
@@ -772,6 +788,14 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 when(touchContacts.move(count)) {
                     TouchpadContacts.Motion.SCROLL -> {
                         scrollDiagnostics.hitScroll()
+                        scrollDragDx+=dx;scrollDragDy+=dy
+                        val dtMs=event.eventTime-lastScrollMoveAt
+                        if(lastScrollMoveAt>0L && dtMs in 1L..80L) {
+                            val instVx=dx*1000f/dtMs;val instVy=dy*1000f/dtMs
+                            scrollVelX=0.45f*scrollVelX+0.55f*instVx
+                            scrollVelY=0.45f*scrollVelY+0.55f*instVy
+                        } else if(dtMs>80L) { scrollVelX=0f;scrollVelY=0f }
+                        lastScrollMoveAt=event.eventTime
                         touchScroll.dragPixels(dx,dy,resources.displayMetrics.density);touchScrolled=touchScrolled||dx!=0f||dy!=0f
                         emitScroll(touchScroll.takeDrag(event.eventTime))
                         if(touchScroll.hasWork){scrollDiagnostics.pending();scheduleTouchScroll()}
@@ -780,7 +804,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                         val sensitivity=geometry().sensitivity
                         x=(x+dx*sensitivity).coerceIn(0f,(remoteW-1).toFloat());y=(y+dy*sensitivity).coerceIn(0f,(remoteH-1).toFloat());move()
                     }
-                    TouchpadContacts.Motion.RESET -> { cancelTouchGesture();touchVelocity=VelocityTracker.obtain().also { it.addMovement(event) } }
+                    TouchpadContacts.Motion.RESET -> { cancelTouchGesture();resetScrollTracker() }
                     TouchpadContacts.Motion.IGNORE -> {}
                 }
                 touchLastX=cx;touchLastY=cy
@@ -788,10 +812,13 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             MotionEvent.ACTION_UP -> {
                 emitScroll(touchScroll.takeDrag(event.eventTime,true))
                 if(touchMulti)touchFling?.let { velocity ->
-                    val fade=TouchpadScroll.decay(event.eventTime-touchFlingAt).toFloat()
-                    touchScroll.fling(velocity.first*fade,velocity.second*fade,resources.displayMetrics.density,android.os.SystemClock.uptimeMillis());scheduleTouchScroll()
+                    val liftGap=event.eventTime-touchFlingAt
+                    if(liftGap<180L) {
+                        val fade=TouchpadScroll.decay(liftGap).toFloat()
+                        if(touchScroll.fling(velocity.first*fade,velocity.second*fade,resources.displayMetrics.density,android.os.SystemClock.uptimeMillis()))scheduleTouchScroll()
+                    }
                 }
-                touchVelocity?.recycle();touchVelocity=null;touchFling=null
+                touchFling=null;resetScrollTracker()
                 if(!touchScroll.hasWork)scrollDiagnostics.finish(event.eventTime)
             }
         }
@@ -847,7 +874,11 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     private fun stopTouchScroll() {
         scrollDiagnostics.finish(android.os.SystemClock.uptimeMillis())
         main.removeCallbacks(touchScrollTick);touchScrollScheduled=false;touchScroll.newTouch()
-        touchVelocity?.recycle();touchVelocity=null;touchFling=null
+        touchFling=null;resetScrollTracker()
+    }
+
+    private fun resetScrollTracker() {
+        scrollDragDx=0f;scrollDragDy=0f;scrollVelX=0f;scrollVelY=0f;lastScrollMoveAt=0L
     }
 
     private fun connect() {
@@ -923,9 +954,10 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 if (viewing(event)) true else if (touchpadMode) { pointerDiagnostics.touch();touchpad(event) } else if (touchSupported) {
                 pointerDiagnostics.touch();useTouchPointer()
                 beginDirectTap(event)
-                if (::cursor.isInitialized) { cursor.visible = false; drawCursor() }
+                if (::cursor.isInitialized && cursor.visible) { cursor.visible = false; drawCursor() }
                 if (!phoneKeyboardOpen) surface.requestFocus()
                 val rect = geometry()
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) lastTouchMoveSentAt = 0L
                 if (event.actionMasked == MotionEvent.ACTION_DOWN && rect.contains(event.x, event.y)) {
                     x = rect.remoteX(event.x); y = rect.remoteY(event.y)
                 }
@@ -935,7 +967,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                     if (event.actionMasked == MotionEvent.ACTION_MOVE) {
                         val now = android.os.SystemClock.uptimeMillis()
                         val elapsed = now - lastTouchMoveSentAt
-                        if (elapsed >= 8L) {
+                        if (elapsed >= 4L) {
                             clearPendingTouchMove()
                             lastTouchMoveSentAt = now
                             send(Wire.TOUCH, payload)
@@ -943,7 +975,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                             pendingTouchMove = payload
                             if (!touchMoveScheduled) {
                                 touchMoveScheduled = true
-                                main.postDelayed(touchMoveTick, 8L - elapsed)
+                                main.postDelayed(touchMoveTick, 4L - elapsed)
                             }
                         }
                     } else {
@@ -1242,7 +1274,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 textSupported = capabilities and 1 != 0
                 touchSupported = capabilities and Wire.CAPABILITY_TOUCH != 0
                 val textEditable = capabilities and Wire.CAPABILITY_TEXT_EDITABLE != 0
-                when (imeController.onHostFocusUpdate(textSupported, textEditable, hardwareKeyboard, android.os.SystemClock.uptimeMillis())) {
+                when (imeController.onHostFocusUpdate(textSupported, textEditable, hardwareKeyboard, android.os.SystemClock.uptimeMillis(), ack)) {
                     AutoImeController.Action.SHOW_IME -> { keyboardAnchorY = lastTapRemoteY; openPhoneKeyboard(auto = true) }
                     AutoImeController.Action.HIDE_IME -> closePhoneKeyboard(manual = false)
                     AutoImeController.Action.NONE -> {}

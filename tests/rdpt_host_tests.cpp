@@ -153,6 +153,13 @@ static void admission_tests() {
 
 static void resolution_budget_tests() {
   constexpr double clarity_bpp = 0.028;
+  CHECK(rdpt_host_detail::should_refine_static(28, 0, 1000000, 30));
+  CHECK(!rdpt_host_detail::should_refine_static(23, 12000, 1000000, 30));
+  CHECK(rdpt_host_detail::should_refine_static(23, 30000, 1000000, 30));
+  CHECK(rdpt_host_detail::resolution_hold_us(true, true, 200) == 500000);
+  CHECK(rdpt_host_detail::resolution_hold_us(false, true, 0) == 1200000);
+  CHECK(rdpt_host_detail::resolution_hold_us(false, false, 24) == 1500000);
+  CHECK(rdpt_host_detail::resolution_hold_us(false, false, 25) == 2500000);
   using rdpt_host_detail::ResolutionFloor;
   const auto default_floor = rdpt_host_detail::parse_resolution_floor("1280x800");
   CHECK(default_floor && default_floor->width == 1280 && default_floor->height == 800);

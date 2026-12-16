@@ -327,10 +327,16 @@ class UdpLink {
               const auto common = decode_common(d.data(), d.size());
               if (common) {
                 std::lock_guard lock(fec_mutex_);
-                parity = sliding_enc_.on_shard(d.data(), d.size(), common->session,
-                                               swfec_loss_, swfec_burst_);
+                const double swfec_loss = swfec_loss_;
+                const double swfec_burst = swfec_burst_;
+                if (swfec_loss >= 0.005)
+                  parity = sliding_enc_.on_shard(d.data(), d.size(), common->session,
+                                                 swfec_loss, swfec_burst);
               }
-              for (const auto& p : parity) seal_send(p.data(), p.size(), *to, 2);
+              for (const auto& p : parity) {
+                if (seal_send(p.data(), p.size(), *to, 2))
+                  tokens -= double(p.size() + envelope_overhead + 48);
+              }
             }
           }
         }
@@ -373,7 +379,7 @@ class UdpLink {
   std::atomic<bool> prio_enabled_{false}, swfec_enabled_{false};
   std::atomic<uint64_t> swfec_recovered_{0};
   std::mutex fec_mutex_;
-  double swfec_loss_ = 0.05, swfec_burst_ = 4.0;
+  double swfec_loss_ = 0.0, swfec_burst_ = 4.0;
   SlidingFecEncoder sliding_enc_;
   SlidingFecDecoder sliding_dec_;
 };

@@ -5,6 +5,7 @@ class AutoImeController {
     enum class Action { SHOW_IME, HIDE_IME, NONE }
 
     private var tapAt: Long? = null
+    private var pendingTapSeq = 0L
     private var suppressedTapAt: Long? = null
     private var textSupported = false
     private var textEditable = false
@@ -13,40 +14,51 @@ class AutoImeController {
     private var autoOpened = false
     private var manualPinned = false
 
-    fun onDirectTap(nowMs: Long): Action {
+    fun onDirectTap(nowMs: Long, tapSeq: Long = 0L): Action {
         tapAt = nowMs
+        pendingTapSeq = tapSeq
         nonEditableSince = null
-        if (textEditable) return maybeShow(nowMs)
         return Action.NONE
     }
 
-    fun onHostFocusUpdate(textSupported: Boolean, textEditable: Boolean, hardwareKeyboard: Boolean, nowMs: Long): Action {
+    fun onHostFocusUpdate(textSupported: Boolean, textEditable: Boolean, hardwareKeyboard: Boolean, nowMs: Long, ackSeq: Long = Long.MAX_VALUE): Action {
         this.textSupported = textSupported
         this.hardwareKeyboard = hardwareKeyboard
         this.textEditable = textEditable
 
         if (!textSupported || hardwareKeyboard) {
             tapAt = null
+            pendingTapSeq = 0L
             nonEditableSince = null
-            return Action.NONE
-        }
-
-        if (textEditable) {
-            nonEditableSince = null
-            val tap = tapAt
-            if (tap != null && nowMs - tap in 0..TAP_WINDOW_MS) return maybeShow(nowMs)
-            if (tap != null && nowMs - tap > TAP_WINDOW_MS) tapAt = null
             return Action.NONE
         }
 
         val tap = tapAt
-        if (tap != null && nowMs - tap in 0..TAP_WINDOW_MS) {
-            tapAt = null
-            if (autoOpened && !manualPinned) {
-                autoOpened = false
+        if (tap != null) {
+            if (nowMs - tap !in 0..TAP_WINDOW_MS) {
+                tapAt = null
+                pendingTapSeq = 0L
+            } else if (ackSeq < pendingTapSeq) {
+                // Ignore focus updates that Windows emitted before processing this tap.
+                return Action.NONE
+            } else if (!textEditable) {
+                tapAt = null
+                pendingTapSeq = 0L
+                if (autoOpened && !manualPinned) {
+                    autoOpened = false
+                    nonEditableSince = null
+                    return Action.HIDE_IME
+                }
+            } else {
                 nonEditableSince = null
-                return Action.HIDE_IME
+                if (nowMs - tap >= POST_TAP_SETTLE_MS) return maybeShow(nowMs)
+                return Action.NONE
             }
+        }
+
+        if (textEditable) {
+            nonEditableSince = null
+            return Action.NONE
         }
 
         if (autoOpened && !manualPinned) {
@@ -65,10 +77,12 @@ class AutoImeController {
             manualPinned = true
             autoOpened = false
             tapAt = null
+            pendingTapSeq = 0L
         } else {
             manualPinned = false
             autoOpened = false
             tapAt = null
+            pendingTapSeq = 0L
         }
     }
 
@@ -76,11 +90,13 @@ class AutoImeController {
         autoOpened = false
         manualPinned = false
         tapAt = null
+        pendingTapSeq = 0L
         suppressedTapAt = nowMs
     }
 
     fun reset() {
         tapAt = null
+        pendingTapSeq = 0L
         suppressedTapAt = null
         textSupported = false
         textEditable = false
@@ -111,5 +127,6 @@ class AutoImeController {
     companion object {
         const val TAP_WINDOW_MS = 1200L
         const val HIDE_DEBOUNCE_MS = 250L
+        const val POST_TAP_SETTLE_MS = 100L
     }
 }

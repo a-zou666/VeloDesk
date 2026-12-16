@@ -5,8 +5,8 @@ import kotlin.math.exp
 import kotlin.math.hypot
 
 /** Fractional wheel units accumulate until a frame; inertia integrates exponential velocity. */
-class TouchpadScroll(initialMode: Mode = Mode.NOTCH) {
-    enum class Mode(val label: String) { NOTCH("整格"), SMOOTH("平滑") }
+class TouchpadScroll(initialMode: Mode = Mode.SMOOTH) {
+    enum class Mode(val label: String) { NOTCH("整格"), SMOOTH("平滑跟手") }
     var mode = initialMode
         private set
     data class Delta(val x: Int, val y: Int)
@@ -25,7 +25,7 @@ class TouchpadScroll(initialMode: Mode = Mode.NOTCH) {
         pendingX += dx / density * gain
         pendingY += dy / density * gain
     }
-    /** First MOVE sends immediately; MOVEs in the next 4 ms merge until the next
+    /** First MOVE sends immediately; MOVEs in the next 2 ms merge until the next
      * MOVE, a scheduled frame or pointer-up flush. */
     fun takeDrag(now: Long, force: Boolean = false): Delta {
         if(!force && dragSentAt?.let { now-it < MERGE_MS } == true) return Delta(0,0)
@@ -41,9 +41,15 @@ class TouchpadScroll(initialMode: Mode = Mode.NOTCH) {
     }
 
     fun fling(vxPixelsPerSecond: Float, vyPixelsPerSecond: Float, density: Float, now: Long): Boolean {
-        val vx = vxPixelsPerSecond / density.toDouble()
-        val vy = vyPixelsPerSecond / density.toDouble()
-        if (hypot(vx, vy) < MIN_FLING_DP_S) return false
+        if (density <= 0f) return false
+        var vx = vxPixelsPerSecond / density.toDouble()
+        var vy = vyPixelsPerSecond / density.toDouble()
+        val speed = hypot(vx, vy)
+        if (speed < MIN_FLING_DP_S) return false
+        if (speed > MAX_FLING_DP_S) {
+            val scale = MAX_FLING_DP_S / speed
+            vx *= scale; vy *= scale
+        }
         velocityX = vx; velocityY = vy; frameAt = now
         return true
     }
@@ -67,14 +73,34 @@ class TouchpadScroll(initialMode: Mode = Mode.NOTCH) {
 
     companion object {
         const val FRAME_MS = 8L
-        const val MERGE_MS = 4L
-        // Preserve 15 dp per notch for notched mode, with a lighter 10 units/dp smooth gain.
+        const val MERGE_MS = 2L
+        // Preserve 15 dp per notch for notched mode.
         const val DP_PER_NOTCH = 15.0
         const val UNITS_PER_DP = 10.0
-        // e^-3t gives a natural ~1.2-1.5 s glide instead of abrupt stopping.
-        const val FRICTION_PER_SECOND = 3.0
-        const val MIN_FLING_DP_S = 55.0
-        const val STOP_DP_S = 5.0
+        // Exponential friction gives a natural glide.
+        const val FRICTION_PER_SECOND = 5.5
+        const val MIN_FLING_DP_S = 220.0
+        const val MAX_FLING_DP_S = 1800.0
+        const val STOP_DP_S = 12.0
+        const val FLING_MIN_DRAG_DP = 12.0
+        const val FLING_MAX_DWELL_MS = 60L
+        fun sanitizeFling(vxPxPerSec: Float, vyPxPerSec: Float, dragDxPx: Float, dragDyPx: Float, density: Float, dwellMs: Long): Pair<Float, Float> {
+            if (density <= 0f || dwellMs >= FLING_MAX_DWELL_MS) return 0f to 0f
+            if (hypot(dragDxPx / density, dragDyPx / density) < FLING_MIN_DRAG_DP) return 0f to 0f
+            var vx = vxPxPerSec
+            var vy = vyPxPerSec
+            if (abs(dragDxPx) > 1f && vx * dragDxPx <= 0f) vx = 0f
+            if (abs(dragDyPx) > 1f && vy * dragDyPx <= 0f) vy = 0f
+            if (abs(dragDyPx) >= abs(dragDxPx) * 2f) vx = 0f
+            if (abs(dragDxPx) >= abs(dragDyPx) * 2f) vy = 0f
+            val speedDp = hypot(vx / density, vy / density)
+            if (speedDp < MIN_FLING_DP_S) return 0f to 0f
+            if (speedDp > MAX_FLING_DP_S) {
+                val scale = (MAX_FLING_DP_S * density / hypot(vx, vy)).toFloat()
+                vx *= scale; vy *= scale
+            }
+            return vx to vy
+        }
         fun decay(elapsedMs: Long) = exp(-FRICTION_PER_SECOND * elapsedMs / 1000.0)
     }
 }

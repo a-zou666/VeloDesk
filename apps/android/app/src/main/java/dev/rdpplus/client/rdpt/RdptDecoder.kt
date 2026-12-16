@@ -26,6 +26,7 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
     @Volatile var lockedCodec: Int = -1
         private set
     private var errors = 0
+    private var lastRenderMs = 0L
     @Volatile var decoded = 0L; private set
     @Volatile var name = "-"; private set
     private val decodeGate = RdptDecodeGate()
@@ -81,8 +82,9 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
         if (header.key && (codec == null || header.width != width || header.height != height || header.codec != videoCodec)) configure(header.width, header.height, header.codec)
         val c = codec ?: return inputLost()
         var index = c.dequeueInputBuffer(20_000)
-        if (index < 0 && (frame.key || frame.recovery)) {
-            val until = android.os.SystemClock.elapsedRealtime() + 100L
+        if (index < 0) {
+            val retryMs = if (frame.key || frame.recovery) 120L else 60L
+            val until = android.os.SystemClock.elapsedRealtime() + retryMs
             while (index < 0 && running && android.os.SystemClock.elapsedRealtime() < until) {
                 drain(info)
                 index = c.dequeueInputBuffer(10_000)
@@ -106,10 +108,32 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
     }
     private fun drain(info: MediaCodec.BufferInfo) {
         val c = codec ?: return
-        while (true) {
-            val index = c.dequeueOutputBuffer(info, 0)
-            if (index >= 0) { c.releaseOutputBuffer(index, true); decoded++; errors = 0 }
-            else if (index == MediaCodec.INFO_TRY_AGAIN_LATER) return
+        var prevIdx = -1
+        try {
+            while (true) {
+                val index = c.dequeueOutputBuffer(info, 0)
+                if (index == MediaCodec.INFO_TRY_AGAIN_LATER) break
+                if (index < 0) continue
+                if (prevIdx >= 0) {
+                    val nowMs = android.os.SystemClock.elapsedRealtime()
+                    val render = RdptDecodeGate.shouldRenderOutput(
+                        hasMoreReadyOutput = true, nowMs = nowMs, lastRenderedMs = lastRenderMs)
+                    c.releaseOutputBuffer(prevIdx, render)
+                    if (render) lastRenderMs = nowMs
+                    decoded++; errors = 0
+                }
+                prevIdx = index
+            }
+            if (prevIdx >= 0) {
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                c.releaseOutputBuffer(prevIdx, true)
+                lastRenderMs = android.os.SystemClock.elapsedRealtime()
+                decoded++; errors = 0
+                prevIdx = -1
+            }
+        } finally {
+            // Never strand a codec output buffer if dequeue/release fails mid-drain.
+            if (prevIdx >= 0) try { c.releaseOutputBuffer(prevIdx, true) } catch (_: Exception) {}
         }
     }
     @Synchronized private fun configure(w: Int, h: Int, codecType: Int) {

@@ -189,7 +189,7 @@ internal class RdptReceiver(private val session: Long) {
                 // They cannot be decoded before this key, so their presence must not cancel
                 // the key-frame progress window. Only a complete replacement can bypass it.
                 val progressing = (pf.key || pf.recovery) && (keyNeeded || recoveryNeeded) &&
-                    nowUs - pf.firstUs < 1_000_000L && nowUs - pf.lastUs <= limitUs
+                    nowUs - pf.firstUs < 1_000_000L && nowUs - pf.lastUs <= maxOf(limitUs, 180_000L)
                 if (!progressing && nowUs - pf.firstUs > limitUs) { requestRepair(nowUs); droppedFrames++; drop(next); continue }
                 return
             }

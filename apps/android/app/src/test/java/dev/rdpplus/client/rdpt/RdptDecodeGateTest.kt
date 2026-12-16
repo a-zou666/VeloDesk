@@ -6,6 +6,24 @@ import org.junit.Test
 class RdptDecodeGateTest {
     private fun frame(id: Long, key: Boolean, recovery: Boolean = false) = RdptReceiver.Frame(id, key, byteArrayOf(), 0, recovery)
 
+    @Test fun pendingFramesTracksQueuedFramesAndDefaultCapacityIsSix() {
+        val gate = RdptDecodeGate()
+        repeat(6) { assertTrue(gate.offer(frame(it.toLong(), key = it == 0))) }
+        assertEquals(6, gate.pendingFrames)
+        assertTrue(gate.offer(frame(6, true)))
+        assertEquals(1, gate.pendingFrames) // overflow clears stale frames and retains the incoming key
+        assertEquals(6L, gate.poll()!!.id)
+        assertEquals(0, gate.pendingFrames)
+    }
+
+    @Test fun onlySkipsWhenANewerReadyOutputWillReplaceItSoon() {
+        assertFalse(RdptDecodeGate.shouldRenderOutput(true, 50, 0))
+        assertTrue(RdptDecodeGate.shouldRenderOutput(false, 1, 0))
+        assertTrue(RdptDecodeGate.shouldRenderOutput(false, 50, 0))
+        assertFalse(RdptDecodeGate.shouldRenderOutput(true, 19, 10, maxStallRenderMs = 10))
+        assertTrue(RdptDecodeGate.shouldRenderOutput(true, 20, 10, maxStallRenderMs = 10))
+    }
+
     @Test fun startsAtKeyAndAcceptsDependentFramesAfterKeySubmission() {
         val gate = RdptDecodeGate()
         assertFalse(gate.canSubmit(false, false))
