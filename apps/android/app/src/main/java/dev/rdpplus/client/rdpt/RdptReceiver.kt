@@ -33,10 +33,12 @@ internal class RdptReceiver(private val session: Long) {
         const val GIVE_UP_US = 250_000L
         const val RFI_TIMEOUT_US = 500_000L
         const val STALE_QUEUE_MS = 180
+        private fun wrapDiff(a: Long, b: Long): Long = (a - b).toInt().toLong()
+        private fun wrapBefore(a: Long, b: Long): Boolean = wrapDiff(a, b) < 0
     }
     class Frame(val id: Long, val key: Boolean, val data: ByteArray, val captureMs: Long, val recovery: Boolean = false)
     private class Block(val k: Int) { var shards: Array<ByteArray?>? = arrayOfNulls(ReedSolomon.MAX_SHARDS); var count = 0; var done = false; var data: Array<ByteArray>? = null }
-    private class Pending(val size: Long, val layout: RdptWire.Layout, val key: Boolean, val recovery: Boolean, val captureMs: Long, val firstUs: Long) {
+    private class Pending(val size: Long, val layout: RdptWire.Layout, val key: Boolean, val recovery: Boolean, val droppable: Boolean, val captureMs: Long, val firstUs: Long) {
         var lastUs = firstUs; var done = false; var data: ByteArray? = null
         val blocks = layout.ks.map { Block(it) }
     }
@@ -46,32 +48,39 @@ internal class RdptReceiver(private val session: Long) {
     private var started = false; private var deliveredAny = false
     @Volatile var rfiEnabled = false
     @Volatile var rttMs = 60.0
+    @Volatile var deliveryEnabled = false
+    @Volatile var jitterMs = 0
+        set(value) { field = value.coerceIn(0, 1000) }
     private var queueDelayMs = 0
     var keyNeeded = true; private set
     var recoveryNeeded = false; private set
     private var recoveryRequestedAt = 0L
     var recoveredShards = 0L; private set
     var droppedFrames = 0L; private set
+    var t1Dropped = 0L; private set
+    private var deliveredBytes = 0L
+    private var deliveryWindowStartUs = 0L
 
     /** Excess one-way delay measured by RdptLink's clock-offset-independent QueueDelay. */
     fun setQueueDelay(delayMs: Int) { queueDelayMs = delayMs.coerceAtLeast(0) }
     fun resetPathDelay() { queueDelayMs = 0 }
 
-    fun onPacket(nowUs: Long, p: ByteArray, n: Int = p.size, countLoss: Boolean = true): List<Frame> {
+    @Synchronized fun onPacket(nowUs: Long, p: ByteArray, n: Int = p.size, countLoss: Boolean = true): List<Frame> {
         val out = ArrayList<Frame>()
         val h = RdptWire.decodeShard(p, n) ?: return out
         if (h.session != session) return out
         if (countLoss) loss.add(h.seq)
-        if (!started) { started = true; next = h.frame }
+        val frameId = if (!started) h.frame else next + wrapDiff(h.frame, next)
+        if (!started) { started = true; next = frameId }
         // A dependent frame may arrive first and be dropped. The earlier IDR remains usable
         // until we deliver the first picture, even after discarding those early P frames.
-        if (!deliveredAny && h.key && h.frame < next) next = h.frame
-        if (h.frame < next) return out
-        var pf = frames[h.frame]
+        if (!deliveredAny && h.key && wrapBefore(frameId, next)) next = frameId
+        if (wrapBefore(frameId, next)) return out
+        var pf = frames[frameId]
         if (pf == null) {
             val lay = RdptWire.layout(h.size) ?: return out
             if (lay.ks.size != h.blocks || lay.shardLen != h.len) return out
-            pf = Pending(h.size, lay, h.key, h.recovery, h.captureMs, nowUs); frames[h.frame] = pf
+            pf = Pending(h.size, lay, h.key, h.recovery, h.droppable, h.captureMs, nowUs); frames[frameId] = pf
         }
         if (pf.done || h.block !in pf.blocks.indices || h.k != pf.layout.ks[h.block]) { deliver(nowUs, out); return out }
         val b = pf.blocks[h.block]
@@ -85,16 +94,16 @@ internal class RdptReceiver(private val session: Long) {
         deliver(nowUs, out)
         return out
     }
-    fun poll(nowUs: Long): List<Frame> = ArrayList<Frame>().also { deliver(nowUs, it) }
+    @Synchronized fun poll(nowUs: Long): List<Frame> = ArrayList<Frame>().also { deliver(nowUs, it) }
     fun requireKey() { keyNeeded = true; recoveryNeeded = false; recoveryRequestedAt = 0L }
 
-    fun feedback(nowUs: Long): RdptWire.Feedback {
+    @Synchronized fun feedback(nowUs: Long): RdptWire.Feedback {
         val c = loss.take()
         val nacks = ArrayList<RdptWire.Nack>()
         val hi = if (frames.isEmpty()) next else frames.lastKey()
         val settleUs = (rttMs * 250.0).toLong().coerceIn(5_000L, 40_000L)
         for ((id, pf) in frames) {
-            if (pf.done || isUseless(pf) || nacks.size >= RdptWire.MAX_NACKS) continue
+            if (pf.done || pf.droppable || isUseless(pf) || nacks.size >= RdptWire.MAX_NACKS) continue
             val waitUs = if (id < hi) 2000L else if (pf.key && keyNeeded) settleUs else 5000L
             if (nowUs - pf.lastUs < waitUs) continue
             pf.blocks.forEachIndexed { i, b -> if (!b.done && nacks.size < RdptWire.MAX_NACKS) nacks.add(RdptWire.Nack(id, i, minOf(b.count, 254))) }
@@ -103,11 +112,14 @@ internal class RdptReceiver(private val session: Long) {
             var id = next
             while (id < hi && nacks.size < RdptWire.MAX_NACKS) { if (!frames.containsKey(id)) nacks.add(RdptWire.Nack(id, RdptWire.WHOLE_FRAME, 0)); id++ }
         }
+        val duration = if (deliveryWindowStartUs == 0L) 0 else ((nowUs - deliveryWindowStartUs) / 1000L).coerceIn(0,65535).toInt()
+        val feedbackDeliveredBytes = if (deliveryEnabled) deliveredBytes else 0L
+        val feedbackDuration = if (deliveryEnabled) duration else 0
         return RdptWire.Feedback(
             session, feedbackSeq++, c.received, c.lost, c.runs,
             keyNeeded, nacks, 0,
-            rfiEnabled && recoveryNeeded && !keyNeeded && deliveredAny, rfiEnabled && deliveredAny && !keyNeeded, lastDelivered
-        )
+            rfiEnabled && recoveryNeeded && !keyNeeded && deliveredAny, rfiEnabled && deliveredAny && !keyNeeded, lastDelivered, deliveryEnabled, feedbackDeliveredBytes, feedbackDuration
+        ).also { deliveredBytes=0; deliveryWindowStartUs=nowUs }
     }
 
     private fun complete(pf: Pending, b: Block) {
@@ -125,7 +137,8 @@ internal class RdptReceiver(private val session: Long) {
         pf.blocks.forEach { it.data = null }
     }
     private fun isUseless(pf: Pending) = (keyNeeded && !pf.key) || (recoveryNeeded && !pf.key && !pf.recovery)
-    private fun isStale(pf: Pending) = deliveredAny && pf.done && !pf.key && !pf.recovery && queueDelayMs > STALE_QUEUE_MS
+    private fun effectiveStaleQueueMs(): Int = if (deliveryEnabled) (3*jitterMs+60).coerceIn(80,220) else STALE_QUEUE_MS
+    private fun isStale(pf: Pending) = deliveredAny && pf.done && !pf.key && !pf.recovery && queueDelayMs > effectiveStaleQueueMs()
     private fun drop(id: Long) { frames.remove(id); next = id + 1 }
     private fun effectiveGiveUpUs(): Long =
         if (rfiEnabled && deliveredAny) ((rttMs * 2200.0).toLong() + 40_000L).coerceIn(120_000L, 450_000L) else GIVE_UP_US
@@ -168,8 +181,10 @@ internal class RdptReceiver(private val session: Long) {
                         continue
                     }
                     if (pf.key || pf.recovery) { keyNeeded = false; recoveryNeeded = false; recoveryRequestedAt = 0L }
-                    out.add(Frame(next, pf.key, pf.data!!, pf.captureMs, pf.recovery)); deliveredAny = true; lastDelivered = next; drop(next); continue
+                    out.add(Frame(next, pf.key, pf.data!!, pf.captureMs, pf.recovery)); deliveredBytes = (deliveredBytes + pf.size).coerceAtMost(0xFFFFFFFFL); deliveredAny = true; lastDelivered = next; drop(next); continue
                 }
+                val newer = frames.higherEntry(next)
+                if (pf.droppable && newer != null && (nowUs-pf.firstUs >= 25_000L || (newer.value.done && nowUs-pf.firstUs >= 12_000L))) { t1Dropped++; droppedFrames++; drop(next); continue }
                 // Dependent P frames can arrive while a large first key is still in flight.
                 // They cannot be decoded before this key, so their presence must not cancel
                 // the key-frame progress window. Only a complete replacement can bypass it.

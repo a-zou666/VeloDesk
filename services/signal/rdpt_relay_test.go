@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha1"
 	"encoding/binary"
@@ -12,6 +13,102 @@ import (
 	"testing"
 	"time"
 )
+
+type relayCaptureConn struct{ got chan []byte }
+
+func (c *relayCaptureConn) ReadFrom([]byte) (int, net.Addr, error) { return 0, nil, nil }
+func (c *relayCaptureConn) WriteTo(p []byte, _ net.Addr) (int, error) {
+	c.got <- append([]byte(nil), p...)
+	return len(p), nil
+}
+func (c *relayCaptureConn) Close() error                     { return nil }
+func (c *relayCaptureConn) LocalAddr() net.Addr              { return &net.UDPAddr{} }
+func (c *relayCaptureConn) SetDeadline(time.Time) error      { return nil }
+func (c *relayCaptureConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *relayCaptureConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestRelayPriorityShedding(t *testing.T) {
+	now := time.Unix(1000, 0)
+	r := newRdptRelay(nil, func() time.Time { return now })
+	a, b := mustAddrPort(t, 51001), mustAddrPort(t, 51002)
+	out := &relayCaptureConn{got: make(chan []byte, 8)}
+	pair := &relayPair{}
+	from := &relayEnd{addr: a, tokens: float64(relayBurstBytes), ctrlTokens: relayCtrlBurstBytes, filled: now}
+	to := &relayEnd{addr: b, conn: out}
+	pair.ends = [2]*relayEnd{from, to}
+	r.byAddr[a] = pair
+	for priority := byte(0); priority < 4; priority++ {
+		p := []byte{envelopeMagic, priority << 6, 1, 2, 3}
+		r.forward(a, p)
+		if got := <-out.got; !bytes.Equal(got, p) {
+			t.Fatalf("priority %d bytes %x want %x", priority, got, p)
+		}
+	}
+	if len([]byte{envelopeMagic}) != 1 {
+		t.Fatal("unreachable")
+	}
+	r.forward(a, []byte{envelopeMagic}) // truncated header is ignored
+	if r.prioForwarded[0].Load() != 1 || r.prioForwarded[1].Load() != 1 || r.prioForwarded[2].Load() != 1 || r.prioForwarded[3].Load() != 1 {
+		t.Fatal("priority parsing/forward counters")
+	}
+
+	// Directly set levels to isolate each shedding boundary.
+	from.mu.Lock()
+	from.tokens = .39 * float64(relayBurstBytes)
+	from.mu.Unlock()
+	r.forward(a, []byte{envelopeMagic, 0xC0, 1}) // P3 drops below 40%
+	from.mu.Lock()
+	from.tokens = .14 * float64(relayBurstBytes)
+	from.mu.Unlock()
+	r.forward(a, []byte{envelopeMagic, 0x80, 1}) // P2 drops below 15%
+	from.mu.Lock()
+	from.tokens = 3
+	from.mu.Unlock()
+	r.forward(a, []byte{envelopeMagic, 0x40, 1}) // P1 consumes to zero
+	<-out.got
+	from.mu.Lock()
+	from.tokens = 0
+	from.mu.Unlock()
+	r.forward(a, []byte{envelopeMagic, 0x00, 1}) // P0 uses reserved headroom
+	<-out.got
+	if r.prioDropped[3].Load() != 1 || r.prioDropped[2].Load() != 1 || r.prioForwarded[1].Load() != 2 || r.prioForwarded[0].Load() != 2 {
+		t.Fatalf("forwarded=%d,%d,%d,%d dropped=%d,%d,%d,%d", r.prioForwarded[0].Load(), r.prioForwarded[1].Load(), r.prioForwarded[2].Load(), r.prioForwarded[3].Load(), r.prioDropped[0].Load(), r.prioDropped[1].Load(), r.prioDropped[2].Load(), r.prioDropped[3].Load())
+	}
+}
+
+func TestRelayControlBurstCannotStarveP1(t *testing.T) {
+	now := time.Unix(1000, 0)
+	r := newRdptRelay(nil, func() time.Time { return now })
+	a, b := mustAddrPort(t, 51011), mustAddrPort(t, 51012)
+	out := &relayCaptureConn{got: make(chan []byte, 1)}
+	from := &relayEnd{addr: a, tokens: float64(relayBurstBytes), ctrlTokens: relayCtrlBurstBytes, filled: now}
+	pair := &relayPair{ends: [2]*relayEnd{from, {addr: b, conn: out}}}
+	r.byAddr[a] = pair
+
+	p0 := make([]byte, 1200)
+	p0[0] = envelopeMagic
+	for i := 0; i < int(relayCtrlBurstBytes)/len(p0)+1; i++ {
+		p0[1] = 0 // P0
+		r.forward(a, p0)
+		select {
+		case <-out.got:
+		default:
+		}
+	}
+	if from.tokens != float64(relayBurstBytes) {
+		t.Fatalf("P0 consumed media tokens: got %v, want %v", from.tokens, float64(relayBurstBytes))
+	}
+	p1 := []byte{envelopeMagic, 0x40, 1} // P1 keyframe/T0
+	r.forward(a, p1)
+	select {
+	case got := <-out.got:
+		if !bytes.Equal(got, p1) {
+			t.Fatalf("P1 bytes %x want %x", got, p1)
+		}
+	default:
+		t.Fatal("P1 was starved by a P0 burst")
+	}
+}
 
 func relayBindPacket(role byte, token [16]byte, nonce uint64, username, password string) []byte {
 	p := []byte{relayMagic, relayVersion, relayBind, role}
@@ -248,7 +345,7 @@ func TestRelayLimitsAndExpiry(t *testing.T) {
 	sinkAddr, _ := relayAddr(sink.LocalAddr())
 	relay.bind(server, sinkAddr, relayBindPacket(relayRoleClient, token, 1, clientUser, "pw-"+clientUser))
 	packet := make([]byte, 1200)
-	packet[0] = envelopeMagic
+	packet[0], packet[1] = envelopeMagic, 0xC0
 	for i := 0; i < 3000; i++ {
 		relay.forward(hostAddr, packet)
 	}

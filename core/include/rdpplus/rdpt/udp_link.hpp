@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -32,6 +33,7 @@
 #include "rdpplus/rdpt/control.hpp"
 #include "rdpplus/rdpt/envelope.hpp"
 #include "rdpplus/rdpt/relay.hpp"
+#include "rdpplus/rdpt/sliding_fec.hpp"
 #include "rdpplus/rdpt/wire.hpp"
 
 namespace rdpplus::rdpt {
@@ -146,7 +148,7 @@ class UdpLink {
   bool send_now(const std::vector<uint8_t>& datagram) {
     sockaddr_in6 to{};
     { std::lock_guard lock(peer_mutex_); if (!selected_) return false; to = endpoints_[*selected_].address; }
-    return seal_send(datagram.data(), datagram.size(), to);
+    return seal_send(datagram.data(), datagram.size(), to, datagram_priority(datagram));
   }
   void queue(std::vector<std::vector<uint8_t>> datagrams, bool urgent = false) {
     std::lock_guard lock(queue_mutex_);
@@ -157,6 +159,13 @@ class UdpLink {
   size_t queued_bytes() const { std::lock_guard lock(queue_mutex_); return queued_bytes_; }
   void clear_queue() { std::lock_guard lock(queue_mutex_); queue_.clear(); queued_bytes_ = 0; }
   void set_pacing_bps(uint32_t bps) { pacing_bps_ = bps; }
+  void set_v2_options(bool prio, bool swfec) { prio_enabled_ = prio; swfec_enabled_ = swfec; }
+  void set_swfec_loss(double loss, double burst) {
+    std::lock_guard lock(fec_mutex_);
+    swfec_loss_ = std::clamp(loss, 0.0, 1.0);
+    swfec_burst_ = std::clamp(burst, 1.0, 64.0);
+  }
+  uint64_t swfec_recovered() const { return swfec_recovered_.load(); }
   uint64_t sent_bytes() const { return sent_bytes_.load(); }
   uint64_t received_packets() const { return received_.load(); }
   uint64_t pongs() const { return pongs_.load(); }
@@ -169,9 +178,23 @@ class UdpLink {
     return sendto(socket_, reinterpret_cast<const char*>(p), int(n), 0,
                   reinterpret_cast<const sockaddr*>(&to), sizeof(to)) == int(n);
   }
-  bool seal_send(const uint8_t* p, size_t n, const sockaddr_in6& to) {
+  uint8_t datagram_priority(const std::vector<uint8_t>& d) const {
+    if (!prio_enabled_) return 0;
+    auto c = decode_common(d.data(), d.size());
+    if (!c) return 0;
+    if (c->type == Type::ping || c->type == Type::pong || c->type == Type::feedback) return 0;
+    if (c->type == Type::window_parity) return 2;
+    if (c->type == Type::shard) {
+      auto h = decode_shard(d.data(), d.size());
+      if (!h) return 0;
+      if (h->index >= h->k) return 2;
+      return h->droppable() && !h->key() && !h->recovery() ? 3 : 1;
+    }
+    return 0;
+  }
+  bool seal_send(const uint8_t* p, size_t n, const sockaddr_in6& to, uint8_t prio = 0) {
     std::lock_guard lock(seal_mutex_);
-    auto sealed = send_aead_.seal(send_dir_, ++counter_, p, n);
+    auto sealed = send_aead_.seal(send_dir_, ++counter_, p, n, prio);
     if (sealed.empty()) return false;
     const bool ok = raw_send(sealed.data(), sealed.size(), to);
     if (ok) sent_bytes_ += sealed.size() + 48;
@@ -215,7 +238,7 @@ class UdpLink {
       replay_.accept(head->counter);
       const int64_t now = link_now_us();
       if (c->type == Type::ping && plain->size() == common_size + 4) {
-        auto pong = *plain; pong[3] = uint8_t(Type::pong); seal_send(pong.data(), pong.size(), from);
+        auto pong = *plain; pong[3] = uint8_t(Type::pong); seal_send(pong.data(), pong.size(), from, 0);
       } else if (c->type == Type::pong && plain->size() == common_size + 4) {
         const uint32_t sent = uint32_t(detail::get(plain->data() + common_size, 4));
         const double rtt = double(uint32_t(uint32_t(now) - sent)) / 1000.0;
@@ -232,9 +255,19 @@ class UdpLink {
         }
         relay_verified_us_ = now; ++pongs_;
         const double old = rtt_ms_.load(); rtt_ms_ = old <= 0 ? std::max(rtt, 0.001) : old + 0.2 * (rtt - old);
+      } else if (c->type == Type::window_parity && swfec_enabled_) {
+        if (!locked_) continue;
+        auto rec = sliding_dec_.on_parity(plain->data(), plain->size());
+        swfec_recovered_ += rec.size();
+        for (const auto& d : rec) if (handler_) handler_(d.data(), d.size());
       } else {
         if (!locked_) continue;
         if (handler_) handler_(plain->data(), plain->size());
+        if (c->type == Type::shard && swfec_enabled_) {
+          auto rec = sliding_dec_.on_shard(plain->data(), plain->size());
+          swfec_recovered_ += rec.size();
+          for (const auto& d : rec) if (handler_) handler_(d.data(), d.size());
+        }
       }
       ++received_; last_heard_us_ = now;
     }
@@ -270,7 +303,7 @@ class UdpLink {
               targets.push_back(endpoints_[i].address);
         }
         for (const auto& to : targets) {
-          auto ping = encode_ping(Type::ping, 0, ping_seq++, uint32_t(now)); seal_send(ping.data(), ping.size(), to);
+          auto ping = encode_ping(Type::ping, 0, ping_seq++, uint32_t(now)); seal_send(ping.data(), ping.size(), to, datagram_priority(ping));
         }
         next_ping = now + (locked_ ? 250000 : 50000);
       }
@@ -287,7 +320,19 @@ class UdpLink {
         for (auto& d : ready) {
           const bool shard = set_shard_sequence(d, shard_seq);
           set_shard_capture_ms(d, uint32_t(now / 1000));
-          if (seal_send(d.data(), d.size(), *to) && shard) ++shard_seq;
+          if (seal_send(d.data(), d.size(), *to, datagram_priority(d)) && shard) {
+            ++shard_seq;
+            if (swfec_enabled_) {
+              std::vector<std::vector<uint8_t>> parity;
+              const auto common = decode_common(d.data(), d.size());
+              if (common) {
+                std::lock_guard lock(fec_mutex_);
+                parity = sliding_enc_.on_shard(d.data(), d.size(), common->session,
+                                               swfec_loss_, swfec_burst_);
+              }
+              for (const auto& p : parity) seal_send(p.data(), p.size(), *to, 2);
+            }
+          }
         }
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -325,6 +370,12 @@ class UdpLink {
   size_t queued_bytes_ = 0;
   std::atomic<uint32_t> pacing_bps_{0};
   std::atomic<int> loss_permille_{0}, loss_burst_{1};
+  std::atomic<bool> prio_enabled_{false}, swfec_enabled_{false};
+  std::atomic<uint64_t> swfec_recovered_{0};
+  std::mutex fec_mutex_;
+  double swfec_loss_ = 0.05, swfec_burst_ = 4.0;
+  SlidingFecEncoder sliding_enc_;
+  SlidingFecDecoder sliding_dec_;
 };
 }  // namespace rdpplus::rdpt
 #endif

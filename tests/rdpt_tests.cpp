@@ -10,6 +10,7 @@
 #include "rdpplus/rdpt/rate.hpp"
 #include "rdpplus/rdpt/gf256.hpp"
 #include "rdpplus/rdpt/rs.hpp"
+#include "rdpplus/rdpt/sliding_fec.hpp"
 #include "rdpplus/rdpt/wire.hpp"
 #include "rdpplus/rdpt/sender.hpp"
 #include "rdpplus/rdpt/receiver.hpp"
@@ -18,6 +19,7 @@
 #include <map>
 #include <queue>
 #include <string>
+#include <cmath>
 #define CHECK(value) do { if (!(value)) { std::fprintf(stderr, "Failed %s:%d: %s\n", __FILE__, __LINE__, #value); std::exit(1); } } while (0)
 using namespace rdpplus::rdpt;
 #ifdef _WIN32
@@ -241,14 +243,17 @@ void weak_network(const char* report_path) {
   SenderConfig fixed; fixed.fixed_rate = 0.2;
   const Mode modes[] = {{"nack_only", nack}, {"fixed_fec20", fixed}, {"rdpt", SenderConfig{}}};
   struct Case { double loss, burst, rtt; };
-  const Case cases[] = {{0, 1, 40}, {0.01, 1.5, 40}, {0.03, 2, 70}, {0.05, 3, 70}, {0.10, 3, 70}, {0.10, 6, 70}, {0.20, 4, 70}, {0.05, 3, 120}};
+  const Case cases[] = {{0, 1, 40}, {0.01, 1.5, 40}, {0.03, 2, 70}, {0.05, 2.5, 70}, {0.05, 3, 70}, {0.10, 3, 70}, {0.10, 6, 70}, {0.20, 4, 70}, {0.05, 3, 120}};
   std::map<std::string, Result> r;
   for (const auto& c : cases)
     for (const auto& m : modes) {
       auto res = simulate(m, c.loss, c.burst, c.rtt);
       CHECK(res.corrupt == 0);  // every delivered frame is byte-identical to what was sent
       char key[64];
-      std::snprintf(key, sizeof key, "%s/%.2f/%.0f/%.0f", m.name, c.loss, c.burst, c.rtt);
+      if (std::abs(c.burst - std::round(c.burst)) > 0.01)
+        std::snprintf(key, sizeof key, "%s/%.2f/%.1f/%.0f", m.name, c.loss, c.burst, c.rtt);
+      else
+        std::snprintf(key, sizeof key, "%s/%.2f/%.0f/%.0f", m.name, c.loss, c.burst, c.rtt);
       r[key] = res;
       char line[256];
       std::snprintf(line, sizeof line, "RDPT_SIM loss=%.0f%% burst=%.1f rtt=%.0fms mode=%-11s on_time=%5.1f%% overhead=%5.1f%% worst_stall=%.0fms\n",
@@ -262,7 +267,7 @@ void weak_network(const char* report_path) {
   CHECK(r["rdpt/0.00/1/40"].overhead < r["nack_only/0.00/1/40"].overhead + 0.005);
   // Lossy cross-carrier and congested-cell cases: clearly ahead of NACK-only and within 2 points
   // of fixed FEC, whose 20% share exceeds the reduced adaptive parity ceiling on light loss.
-  for (const char* c : {"0.05/3/70", "0.10/3/70", "0.20/4/70", "0.05/3/120"}) {
+  for (const char* c : {"0.05/2.5/70", "0.05/3/70", "0.10/3/70", "0.20/4/70", "0.05/3/120"}) {
     CHECK(r[std::string("rdpt/") + c].on_time >= r[std::string("nack_only/") + c].on_time + 0.25);
     CHECK(r[std::string("rdpt/") + c].on_time + 0.02 >= r[std::string("fixed_fec20/") + c].on_time);
   }
@@ -289,8 +294,9 @@ void control_messages() {
   CHECK(!decode_offer("rdpt-offer 1\nkey " + std::string(64, 'a') + "\nsession 3bad\nrelay " + std::string(32, 'b') + "\nrcand 1.2.3.4 5\n"));
   CHECK(!decode_offer("rdpt-offer 1\nkey " + std::string(64, 'a') + "\nsession 3\nrelay 00\nrcand 1.2.3.4 5\n"));
   CHECK(!parse_candidate("1.2.3.4 70000") && !parse_candidate("evil;host 5") && !parse_candidate("1.2.3.4 5 6"));
-  CHECK(decode_answer(encode_answer(true))->rfi);
-  CHECK(!decode_answer(encode_answer(false))->rfi);
+  Answer answer; answer.rfi = answer.prio = answer.t1 = answer.deliv = answer.swfec = answer.hevc = true;
+  const auto decoded_answer = decode_answer(encode_answer(answer));
+  CHECK(decoded_answer && decoded_answer->rfi && decoded_answer->prio && decoded_answer->t1 && decoded_answer->deliv && decoded_answer->swfec && decoded_answer->hevc);
   CHECK(!decode_answer("rdpt-answer 1\n"));
   CHECK(!decode_answer("rdpt-answer 1\nrelay 1\ncand 1.2.3.4 5\n"));
   CHECK(control_kind("rdpt-stop silent") == "rdpt-stop");
@@ -304,6 +310,15 @@ void control_messages() {
 }
 
 void envelope() {
+  for (uint8_t priority = 0; priority < 4; ++priority) {
+    const auto head = envelope_head(to_client, 0x1020304050607080ull, priority);
+    auto decoded = decode_envelope_head(head.data(), envelope_overhead);
+    CHECK(decoded && decoded->direction == to_client && decoded->counter == 0x1020304050607080ull && decoded->priority == priority);
+    CHECK(envelope_nonce(to_client, 5) == envelope_nonce(to_client, 5)); // priority is authenticated metadata, not nonce input
+  }
+  const auto legacy_head = envelope_head(to_host, 9);  // v1 senders leave the reserved priority bits at zero
+  auto legacy = decode_envelope_head(legacy_head.data(), envelope_overhead);
+  CHECK(legacy && legacy->priority == 0 && legacy->direction == to_host);
   ReplayWindow w;
   CHECK(w.check(5)); w.accept(5);
   CHECK(!w.check(5) && w.check(4) && w.check(6));
@@ -326,6 +341,59 @@ void envelope() {
   sealed[12] ^= 1; CHECK(!aead.open(sealed.data(), sealed.size()));
   sealed[12] ^= 1; sealed[1] = to_client; CHECK(!aead.open(sealed.data(), sealed.size()));  // the header is authenticated
 #endif
+}
+
+void sliding_fec_wire_bounds() {
+  uint8_t payload[8]{};
+  WindowParityHeader h; h.session = 3; h.seq = 9; h.base_seq = 4; h.seed = 17; h.window_len = 1; h.payload_len = 8;
+  auto wire = encode_window_parity(h, payload);
+  CHECK(!wire.empty());
+  auto decoded = decode_window_parity(wire.data(), wire.size());
+  CHECK(decoded && decoded->window_len == 1 && decoded->payload_len == 8 && decoded->base_seq == 4);
+  h.window_len = 0; CHECK(encode_window_parity(h, payload).empty());
+  h.window_len = 65; CHECK(encode_window_parity(h, payload).empty());
+  h.window_len = 64; h.payload_len = 0; CHECK(encode_window_parity(h, payload).empty());
+  h.payload_len = 1151; CHECK(encode_window_parity(h, payload).empty());
+  h.payload_len = 8; wire = encode_window_parity(h, payload); wire.pop_back();
+  CHECK(!decode_window_parity(wire.data(), wire.size()));
+}
+
+void sliding_fec_multi_erasure_gaussian_elimination() {
+  SlidingFecDecoder decoder;
+  std::vector<std::vector<uint8_t>> originals;
+  for (uint32_t seq = 100; seq < 106; ++seq) {
+    ShardHeader h; h.session = 19; h.seq = seq; h.frame = seq; h.size = 64;
+    h.blocks = 1; h.k = 1; h.index = 0; h.len = 64;
+    std::vector<uint8_t> payload(64);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = uint8_t(seq * 13 + i * 7);
+    originals.push_back(encode_shard(h, payload.data()));
+  }
+  std::map<uint32_t, std::vector<uint8_t>> recovered;
+  // Three overlapping equations have full rank for the two omitted adjacent shards.
+  for (size_t i : {size_t(0), size_t(3), size_t(4), size_t(5)})
+    for (auto& p : decoder.on_shard(originals[i].data(), originals[i].size())) if (auto h = decode_shard(p.data(), p.size())) recovered[h->seq] = p;
+  const uint16_t payload_len = uint16_t(originals[0].size() - common_size);
+  for (uint32_t n = 0; n < 3; ++n) {
+    WindowParityHeader h; h.session = 19; h.seq = n; h.base_seq = 100 + n; h.window_len = 4; h.payload_len = payload_len; h.seed = 0x1234 + n;
+    std::vector<uint8_t> parity(payload_len);
+    for (uint16_t j = 0; j < h.window_len; ++j) {
+      const auto sh = decode_shard(originals[n + j].data(), originals[n + j].size());
+      gf_mul_add(parity.data(), originals[n + j].data() + common_size, originals[n + j].size() - common_size, sliding_fec_coefficient(h.seed, j));
+    }
+    auto wire = encode_window_parity(h, parity.data());
+    for (auto& p : decoder.on_parity(wire.data(), wire.size())) if (auto dh = decode_shard(p.data(), p.size())) recovered[dh->seq] = p;
+  }
+  CHECK(recovered.count(101) && recovered.count(102));
+  CHECK(recovered.at(101) == originals[1] && recovered.at(102) == originals[2]);
+}
+
+void small_frame_burst_survival() {
+  Sender sender(73);
+  sender.set_rtt_ms(70);
+  Feedback fb; fb.session = 73; fb.received = 92; fb.lost = 8; fb.runs = 4;
+  for (int i = 0; i < 3; ++i) sender.on_feedback(i * 100000, fb);
+  const auto packets = sender.on_frame(400000, 4, std::vector<uint8_t>(900, 0x5a), false, false, false, true);
+  CHECK(packets.size() >= 2); // the small-T0 burst boost protects short frames with extra parity
 }
 
 void relay_wire() {
@@ -734,6 +802,9 @@ void udp_relay_loss(const char* report_path) {
 int main(int argc, char** argv) {
   control_messages();
   envelope();
+  sliding_fec_wire_bounds();
+  sliding_fec_multi_erasure_gaussian_elimination();
+  small_frame_burst_survival();
   relay_wire();
   relay_url_parsing();
   rate_control();

@@ -28,6 +28,7 @@ internal class RdptVideo(private val egl: EglBase.Context,
     @Volatile private var suspectAt = 0L   // elapsedRealtime when the current quiet spell began, 0 = none
     private var keyAskedAt = 0L
     private var path = "-"
+    private var answer: RdptControl.Answer? = null
     private var startedAt = 0L
     private var activeAt = 0L
     private var lastStats: LongArray? = null
@@ -85,8 +86,13 @@ internal class RdptVideo(private val egl: EglBase.Context,
         when (RdptControl.kind(text)) {
             "rdpt-answer" -> {
                 val answer = RdptControl.decodeAnswer(text) ?: run { stop("bad_answer", true); return }
+                this.answer = answer
+                decoder?.lockCodec(if (answer.hevc) 1 else 0)
                 state = State.PROBING
-                diagnostics.event("RDPT_ANSWER relay=1 rfi=${if (answer.rfi) 1 else 0}")
+                link?.prioEnabled = answer.prio
+                link?.swfecEnabled = answer.swfec
+                link?.setDeliveryEnabled(answer.deliv)
+                diagnostics.event("RDPT_ANSWER relay=1 rfi=${if (answer.rfi) 1 else 0} prio=${if(answer.prio)1 else 0} t1=${if(answer.t1)1 else 0} deliv=${if(answer.deliv)1 else 0} swfec=${if(answer.swfec)1 else 0} hevc=${if(answer.hevc)1 else 0} t1_drops=${link?.t1Dropped ?: 0} swfec_rec=${link?.fecRecovered ?: 0}")
                 link?.setRfiEnabled(answer.rfi)
                 link?.negotiated()
             }
@@ -172,7 +178,8 @@ internal class RdptVideo(private val egl: EglBase.Context,
     fun sample(): String {
         val l = link ?: return "RDPT_SAMPLE none"
         val relayState = relayState()
-        return "RDPT_SAMPLE path=${l.pathKind()} relay=$relayState rtt_ms=${l.rttMs.toInt()} packets=${l.packets} lost=${l.lostPackets} recovered=${l.recovered} dropped=${l.dropped} queue_ms=${l.queueMs} frames=$frames decoder=${decoder?.name ?: "-"}"
+        val a = answer
+        return "RDPT_SAMPLE path=${l.pathKind()} relay=$relayState rtt_ms=${l.rttMs.toInt()} packets=${l.packets} lost=${l.lostPackets} recovered=${l.recovered} swfec_rec=${l.fecRecovered} dropped=${l.dropped} t1_drops=${l.t1Dropped} queue_ms=${l.queueMs} frames=$frames prio=${if(a?.prio==true)1 else 0} t1=${if(a?.t1==true)1 else 0} deliv=${if(a?.deliv==true)1 else 0} swfec=${if(a?.swfec==true)1 else 0} hevc=${if(a?.hevc==true)1 else 0} decoder=${decoder?.name ?: "-"}"
     }
 
     /** "-" (no relay offered), refused, binding (no reply: UDP to the relay blocked or relay down), bound, ready. */
@@ -196,6 +203,7 @@ internal class RdptVideo(private val egl: EglBase.Context,
                 val d = try { RdptDecoder(egl, ::shown, { link?.wantKey() }, { reason -> main.post { stop(reason.substringBefore('_'), true) } }) }
                         catch (e: Exception) { stop("decoder", true); return@post }
                 decoder = d
+                answer?.let { d.lockCodec(if (it.hevc) 1 else 0) }
                 link?.streaming = true
                 keyAskedAt = android.os.SystemClock.elapsedRealtime()
                 playback.start(keyAskedAt)

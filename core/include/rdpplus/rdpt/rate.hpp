@@ -69,7 +69,7 @@ class RateController {
   void on_rtt(double rtt_ms) { if (rtt_ms > 0) { rtt_ = rtt_ms; min_rtt_ = std::min(min_rtt_, rtt_ms); } }
   // queue_ms from the receiver; loss = smoothed loss (with peak); raw_loss = peak-free window loss for Probe-Down.
   void on_feedback(int64_t now_us, uint16_t queue_ms, double loss, double raw_loss = -1.0,
-                   bool fresh_delivery = true) {
+                   bool fresh_delivery = true, uint32_t delivered_bps = 0) {
     // Heartbeats repeat the last closed delay window. They prove the path is alive, but
     // cannot justify repeatedly cutting (or probing up) while the video source is idle.
     if (!fresh_delivery || (queue_sample_started_ && now_us <= last_queue_sample_)) return;
@@ -87,6 +87,24 @@ class RateController {
       last_queue_sample_ = now_us;
     }
     const double instant_loss = raw_loss >= 0.0 ? raw_loss : loss;
+    last_delivered_bps_ = delivered_bps;
+    if (!policer_cap_pending_ && delivered_bps > 0 && delivered_bps < rate_ * 0.85 &&
+        queue_ < 15 && instant_loss >= 0.10 && now_us >= policer_cooldown_until_ &&
+        now_us >= hold_until_ && rate_ > min_ * 1.25) {
+      if (!fast_loss_since_) fast_loss_since_ = now_us;
+      if (now_us - fast_loss_since_ >= 200000) {
+        probe_down_pre_rate_ = rate_;
+        probe_down_pre_loss_ = instant_loss;
+        rate_ = std::max(min_, double(last_delivered_bps_) * 0.94);
+        policer_cap_ = rate_;
+        policer_cap_until_ = now_us + 2000000;
+        policer_cap_pending_ = true;
+        policer_confirm_since_ = 0;
+        fast_loss_since_ = 0;
+        state_ = "policer_cap";
+        return;
+      }
+    } else fast_loss_since_ = 0;
     if (policer_cap_pending_) {
       // A loss burst can end by itself during the probe. Keep the reduced rate
       // provisional until the improvement remains clean after the step; only then
@@ -98,6 +116,15 @@ class RateController {
           policer_cap_until_ = now_us + 45000000;
           state_ = "policer_cap";
         } else {
+          if (now_us >= policer_cap_until_) {
+            policer_cap_pending_ = false;
+            policer_cap_ = 0;
+            policer_confirm_since_ = 0;
+            policer_cooldown_until_ = now_us + 15000000;
+            rate_ = std::min(max_, probe_down_pre_rate_);
+            state_ = "hold";
+            return;
+          }
           state_ = "policer_cap";
           return;
         }
@@ -110,7 +137,16 @@ class RateController {
         state_ = "hold";
         return;
       } else {
-        state_ = "policer_cap";
+        if (now_us < policer_cap_until_) {
+          state_ = "policer_cap";
+          return;
+        }
+        policer_cap_pending_ = false;
+        policer_cap_ = 0;
+        policer_confirm_since_ = 0;
+        policer_cooldown_until_ = now_us + 15000000;
+        rate_ = std::min(max_, probe_down_pre_rate_);
+        state_ = "hold";
         return;
       }
     }
@@ -296,7 +332,9 @@ class RateController {
   int64_t last_update_ = INT64_MIN / 2, last_cut_ = INT64_MIN / 2, hold_until_ = 0;
   int64_t last_queue_sample_ = 0;
   int64_t policer_cap_until_ = 0, policer_high_loss_since_ = 0, policer_cooldown_until_ = 0, probe_down_until_ = 0;
+  int64_t fast_loss_since_ = 0;
   int64_t policer_confirm_since_ = 0;
+  uint32_t last_delivered_bps_ = 0;
   int64_t congested_since_ = 0;
   bool probe_down_active_ = false;
   bool policer_cap_pending_ = false;

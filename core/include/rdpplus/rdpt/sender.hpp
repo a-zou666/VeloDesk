@@ -134,24 +134,31 @@ class Sender {
     return key ? std::min(r * 1.4, 0.50) : r;
   }
 
-  std::vector<std::vector<uint8_t>> on_frame(int64_t now_us, uint32_t frame_id, std::vector<uint8_t> data, bool key, bool recovery = false) {
+  std::vector<std::vector<uint8_t>> on_frame(int64_t now_us, uint32_t frame_id, std::vector<uint8_t> data, bool key, bool recovery = false, bool droppable = false, bool gdr = false) {
     std::vector<std::vector<uint8_t>> out;
     auto lay = layout(uint32_t(data.size()));
     if (!lay) return out;
     State s;
-    s.capture_us = now_us; s.key = key; s.recovery = recovery; s.layout = *lay; s.size = uint32_t(data.size());
+    s.capture_us = now_us; s.key = key; s.recovery = recovery; s.droppable = droppable; s.gdr = gdr; s.layout = *lay; s.size = uint32_t(data.size());
     data.resize(lay->shards() * lay->shard_len, 0);  // zero padding for the last shard
     s.data = std::move(data);
-    const double r = fec_rate(now_us, key || recovery);
+    double r = fec_rate(now_us, key || recovery);
+    const double l = est_.loss(now_us);
+    if (droppable) r *= 0.5;
     const double capped_loss = std::min(est_.loss(now_us), 0.45);
     for (auto k : lay->ks) {
       int m = r > 0 ? int(std::ceil(k * r)) : 0;
+      if (droppable && k <= 4 && l < 0.05) m = 0;
       if (now_us < drain_until_ && cfg_.fixed_rate < 0 && r > 0 && !key && !recovery) {
         // With small video frames, ceil(k * 4%) can add a full extra packet per packet.
         // Carry fractional protection forward when we need to drain the path.
         parity_credit_ += k * r;
         m = int(parity_credit_);
         parity_credit_ -= m;
+      }
+      if (!droppable && !key && !recovery && k <= 6 && cfg_.fixed_rate < 0 &&
+          l >= 0.015 && est_.burst() >= 1.5 && now_us >= drain_until_) {
+        m = std::max(m, std::min(3, int(std::ceil(est_.burst()))));
       }
       s.next_parity.push_back(uint8_t(std::min(m, max_shards - k)));
       s.last_repair.push_back(INT64_MIN / 2);
@@ -227,6 +234,7 @@ class Sender {
       auto it = frames_.find(nack.frame);
       if (it == frames_.end()) continue;
       auto& st = it->second;
+      if (st.droppable && (skip_pframe_repairs || l > 0.10 || now_us > st.capture_us + 25000)) continue;
       if (skip_pframe_repairs && !st.key && !st.recovery) continue;
       if (now_us > st.capture_us + horizon_us + (st.key || st.recovery ? queue_delay_us : 0)) continue;  // would arrive after the receiver gave up
       if (l > 0.50 && !st.key && !st.recovery) continue;  // extreme loss: save bandwidth for key/recovery frames
@@ -277,7 +285,7 @@ class Sender {
   double repair_tokens_ = 0, parity_credit_ = 0;
   struct State {
     int64_t capture_us = 0;
-    bool key = false, recovery = false;
+    bool key = false, recovery = false, droppable = false, gdr = false;
     uint32_t size = 0;
     Layout layout;
     std::vector<uint8_t> data, next_parity, repair_start, repair_limit;
@@ -287,7 +295,8 @@ class Sender {
     ShardHeader h;
     h.session = session_; h.seq = seq_++; h.frame = frame_id; h.size = st.size; h.capture_ms = uint32_t(st.capture_us / 1000);
     h.block = uint8_t(block); h.blocks = uint8_t(st.layout.ks.size()); h.k = st.layout.ks[block]; h.index = uint8_t(index);
-    h.flags = uint8_t((st.key ? 1 : 0) | (st.recovery ? 2 : 0)); h.len = st.layout.shard_len;
+    h.flags = uint8_t((st.key ? 1 : 0) | (st.recovery ? 2 : 0) |
+                      (st.droppable ? shard_flag_droppable : 0) | (st.gdr ? shard_flag_gdr : 0)); h.len = st.layout.shard_len;
     const size_t first = st.layout.first_shard(block);
     std::vector<uint8_t> out;
     if (index < h.k) out = encode_shard(h, st.data.data() + (first + size_t(index)) * h.len);

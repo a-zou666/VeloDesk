@@ -23,6 +23,7 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     private val crypto = RdptCrypto(key)
     private val replay = ReplayWindow()
     private val receiver = RdptReceiver(session)
+    private val fec = SlidingFecDecoder(session)
     private val delay = QueueDelay()
     @Volatile private var running = true
     @Volatile var peer: InetSocketAddress? = null; private set
@@ -30,6 +31,12 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     @Volatile var lastHeardMs = 0L; private set
     @Volatile var streaming = false
     @Volatile var active = false
+    @Volatile var prioEnabled = false
+    @Volatile var swfecEnabled = false
+    @Volatile var fecRecovered = 0L; private set
+    private var lastShardArrivalUs = 0L
+    private var meanShardIntervalMs = 0.0
+    private var jitterEwmaMs = 0.0
     private var counter = 0L
     private var suspectReported = false
     private var silentReported = false
@@ -50,6 +57,8 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     fun wantKey() { keyWanted = true }
     fun heardAgoMs(): Long = if (lastHeardMs > 0) nowMs() - lastHeardMs else 0L
     fun setRfiEnabled(enabled: Boolean) { receiver.rfiEnabled = enabled }
+    fun setDeliveryEnabled(enabled: Boolean) { receiver.deliveryEnabled = enabled }
+    val t1Dropped: Long get() = receiver.t1Dropped
     @Volatile private var keyWanted = false
     private data class RelayEndpoint(val address: InetSocketAddress, var bound: Boolean = false, var paired: Boolean = false)
     @Volatile private var relays: List<RelayEndpoint> = emptyList()
@@ -101,7 +110,7 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
         catch (e: java.io.IOException) { if (running) events.suspect(heardAgoMs()) }
     }
     private fun send(plain: ByteArray, to: InetSocketAddress) =
-        sendDatagram(crypto.seal(RdptCrypto.TO_HOST, ++counter, plain), to)
+        sendDatagram(crypto.seal(RdptCrypto.TO_HOST, ++counter, plain, priority = 0), to)
 
     private fun loop() {
         val buffer = ByteArray(2048)
@@ -153,7 +162,9 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
         if (selected != null && selected != from) return
         if (RdptRelay.isControl(p, n)) { onRelayReply(p, n, endpoint); return }
         if (!answerReceived || !endpoint.bound || !endpoint.paired || relayRefused != 0) return
-        if (n < RdptCrypto.OVERHEAD || (p[0].toInt() and 0xFF) != RdptCrypto.MAGIC || p[1].toInt() != RdptCrypto.TO_CLIENT) return
+        if (n < RdptCrypto.OVERHEAD || (p[0].toInt() and 0xFF) != RdptCrypto.MAGIC ||
+            ((p[1].toInt() and 0xFF) and 0x03) != RdptCrypto.TO_CLIENT ||
+            ((p[1].toInt() and 0xFF) and 0x3C) != 0) return
         val opened = crypto.open(p, n) ?: return
         if (!replay.check(opened.counter)) return
         val plain = opened.plain
@@ -161,6 +172,7 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
         val shard = when (pktType) {
             RdptWire.PING, RdptWire.PONG -> { if (plain.size != RdptWire.COMMON_SIZE + 4) return; null }
             RdptWire.SHARD -> RdptWire.decodeShard(plain, plain.size)?.takeIf { it.session == session } ?: return
+            RdptWire.WINDOW_PARITY -> RdptWire.decodeWindowParity(plain, plain.size)?.takeIf { it.session == session } ?: return
             else -> return
         }
         replay.accept(opened.counter)
@@ -181,10 +193,27 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
             }
             RdptWire.SHARD -> {
                 if (peer == null) return
-                val h = shard!!
+                val h = shard as RdptWire.ShardHeader
+                val arrivalUs = nowUs()
+                if (lastShardArrivalUs != 0L) {
+                    val interval = (arrivalUs - lastShardArrivalUs) / 1000.0
+                    val delta = kotlin.math.abs(interval - meanShardIntervalMs)
+                    meanShardIntervalMs += 0.1 * (interval - meanShardIntervalMs)
+                    jitterEwmaMs += 0.1 * (delta - jitterEwmaMs)
+                    receiver.jitterMs = jitterEwmaMs.toInt().coerceIn(0, 1000)
+                } else meanShardIntervalMs = 1.0
+                lastShardArrivalUs = arrivalUs
                 delay.arrival(nowMs(), h.captureMs)
                 queueMs = delay.value(); receiver.setQueueDelay(queueMs)
                 for (f in receiver.onPacket(nowUs(), plain, plain.size)) events.frame(f)
+                if (swfecEnabled) for (recoveredShard in fec.onShard(plain)) {
+                    fecRecovered++
+                    for (f in receiver.onPacket(nowUs(), recoveredShard, recoveredShard.size, countLoss = false)) events.frame(f)
+                }
+            }
+            RdptWire.WINDOW_PARITY -> if (peer != null && swfecEnabled) for (recoveredShard in fec.onParity(plain)) {
+                fecRecovered++
+                for (f in receiver.onPacket(nowUs(), recoveredShard, recoveredShard.size, countLoss = false)) events.frame(f)
             }
         }
         packets++; bytes += n + 48

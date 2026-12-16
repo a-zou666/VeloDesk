@@ -255,6 +255,12 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
   }
   void OnCaptureResult(webrtc::DesktopCapturer::Result result,std::unique_ptr<webrtc::DesktopFrame> frame) override {
     if(result!=webrtc::DesktopCapturer::Result::SUCCESS||!frame){if(++errors_>180)failed=true;return;}errors_=0;
+    // When a software encoder is active, discard captures before allocating or
+    // converting a full desktop frame. Capture cadence can exceed its capacity.
+    const int sw_fps=sw_cap_fps_.load(std::memory_order_acquire);
+    const int64_t now=webrtc::TimeMicros();
+    if(sw_fps>0&&last_software_emit_us_&&now-last_software_emit_us_<1000000/sw_fps)return;
+    if(sw_fps>0)last_software_emit_us_=now;
     const int sourceW=frame->size().width(),sourceH=frame->size().height();
     const double ratio=std::min({1.0,double(quality_.width)/sourceW,double(quality_.height)/sourceH});
     int baseW=std::max(2,int(sourceW*ratio)&~1),baseH=std::max(2,int(sourceH*ratio)&~1);
@@ -303,7 +309,7 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
   std::optional<rp::ScaleLadder> ladder_;
   rdpt_host_detail::ResolutionFloor rdpt_min_resolution_;
   std::atomic<bool> rdpt_active_{false},scale_reset_requested_{false};
-  std::mutex geometry_mutex_;rp::DisplayGeometry geometry_;webrtc::VideoBroadcaster broadcaster_;std::thread thread_;std::atomic<bool> stopping_{false};std::atomic<int> sw_cap_fps_{0},sw_cap_w_{0},sw_cap_h_{0};bool synthetic_;rp::Quality quality_;int errors_=0;std::vector<uint8_t> scaled_;int64_t capture_started_us_=0;
+  std::mutex geometry_mutex_;rp::DisplayGeometry geometry_;webrtc::VideoBroadcaster broadcaster_;std::thread thread_;std::atomic<bool> stopping_{false};std::atomic<int> sw_cap_fps_{0},sw_cap_w_{0},sw_cap_h_{0};bool synthetic_;rp::Quality quality_;int errors_=0;std::vector<uint8_t> scaled_;int64_t capture_started_us_=0,last_software_emit_us_=0;
 };
 
 class SetDescription : public webrtc::SetSessionDescriptionObserver {

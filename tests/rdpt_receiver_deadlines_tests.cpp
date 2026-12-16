@@ -9,13 +9,13 @@
 using namespace rdpplus::rdpt;
 
 namespace {
-std::vector<uint8_t> shard(uint32_t frame, uint32_t size, uint8_t index, bool key, bool recovery = false) {
+std::vector<uint8_t> shard(uint32_t frame, uint32_t size, uint8_t index, bool key, bool recovery = false, bool droppable = false) {
   const auto l = layout(size);
   CHECK(l && l->ks.size() == 1 && index < l->ks[0]);
   ShardHeader h;
   h.session = 7; h.seq = frame * 10 + index; h.frame = frame; h.size = size;
   h.blocks = 1; h.k = l->ks[0]; h.index = index; h.len = l->shard_len;
-  h.flags = uint8_t((key ? 1 : 0) | (recovery ? 2 : 0));
+  h.flags = uint8_t((key ? 1 : 0) | (recovery ? 2 : 0) | (droppable ? 4 : 0));
   std::vector<uint8_t> data(h.len, uint8_t(frame + index));
   return encode_shard(h, data.data());
 }
@@ -243,6 +243,35 @@ void stable_large_path_latency_does_not_mark_frames_stale() {
   CHECK(delay.value() < 15);
   CHECK(receiver.dropped_frames() == 0);
 }
+
+void droppable_t1_skip_and_delivery_windows() {
+  Receiver receiver(7, true);
+  CHECK(receive(receiver, 1000, shard(0, 100, 0, true)).size() == 1);
+  CHECK(receive(receiver, 2000, shard(1, 3300, 0, false, false, true)).empty());
+  CHECK(receive(receiver, 20000, shard(2, 100, 0, false)).empty());
+  const auto skipped = receiver.poll(50000);
+  CHECK(skipped.size() == 1 && skipped[0].id == 2);
+  CHECK(receiver.t1_dropped() > 0 && !receiver.key_needed() && !receiver.recovery_needed());
+
+  receiver.set_delivery_enabled(true);
+  auto p = shard(3, 100, 0, false);
+  CHECK(receive(receiver, 60000, p).size() == 1);
+  auto first = receiver.feedback(160000);
+  CHECK(first.has_delivery && first.delivered_bytes > 0 && first.delivery_window_ms >= 99);
+  auto second = receiver.feedback(260000);
+  CHECK(second.has_delivery && second.delivered_bytes == 0 && second.delivery_window_ms >= 99);
+}
+
+void jitter_adapts_stale_queue_threshold() {
+  Receiver receiver(7);
+  receiver.set_delivery_enabled(true);
+  for (const auto& sample : {std::pair{0, 80}, std::pair{20, 120}, std::pair{40, 180}}) {
+    receiver.set_jitter_ms(sample.first);
+    CHECK(receiver.effective_stale_queue_ms() == sample.second);
+  }
+  receiver.set_jitter_ms(100);
+  CHECK(receiver.effective_stale_queue_ms() == 220);
+}
 }
 int main() {
   progressing_startup_key_with_later_delta();
@@ -255,5 +284,7 @@ int main() {
   high_queue_preserves_complete_recovery_points();
   rtt_deadline_allows_one_nack_round_trip();
   stable_large_path_latency_does_not_mark_frames_stale();
+  droppable_t1_skip_and_delivery_windows();
+  jitter_adapts_stale_queue_threshold();
   std::puts("rdpt_receiver_deadlines_tests passed");
 }

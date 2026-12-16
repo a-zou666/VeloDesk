@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <optional>
 #include <mutex>
 #include <string>
@@ -66,12 +67,21 @@ class D3DFrame final : public webrtc::VideoFrameBuffer {
     D3D11_TEXTURE2D_DESC desc{};texture_->GetDesc(&desc);desc.Usage=D3D11_USAGE_STAGING;desc.BindFlags=0;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;desc.MiscFlags=0;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;if(FAILED(gpu_->device->CreateTexture2D(&desc,nullptr,&staging)))return nullptr;
     auto i420=webrtc::I420Buffer::Create(width_,height_);
-    std::lock_guard lock(gpu_->mutex);
-    gpu_->context->CopyResource(staging.Get(),texture_.Get());
-    D3D11_MAPPED_SUBRESOURCE mapped{};if(FAILED(gpu_->context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped)))return nullptr;
-    auto y=static_cast<const uint8_t*>(mapped.pData),uv=y+size_t(mapped.RowPitch)*desc.Height;
-    libyuv::NV12ToI420(y,int(mapped.RowPitch),uv,int(mapped.RowPitch),i420->MutableDataY(),i420->StrideY(),i420->MutableDataU(),i420->StrideU(),i420->MutableDataV(),i420->StrideV(),width_,height_);
-    gpu_->context->Unmap(staging.Get(),0);return i420;
+    const size_t pitch=desc.Width, uv_offset=pitch*desc.Height;
+    std::vector<uint8_t> nv12(uv_offset+pitch*((desc.Height+1)/2));
+    UINT row_pitch=0;
+    {
+      std::lock_guard lock(gpu_->mutex);
+      gpu_->context->CopyResource(staging.Get(),texture_.Get());
+      D3D11_MAPPED_SUBRESOURCE mapped{};if(FAILED(gpu_->context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped)))return nullptr;
+      row_pitch=mapped.RowPitch;
+      for(UINT row=0;row<desc.Height; ++row)std::memcpy(nv12.data()+size_t(row)*pitch,static_cast<const uint8_t*>(mapped.pData)+size_t(row)*row_pitch,pitch);
+      const auto* uv=static_cast<const uint8_t*>(mapped.pData)+size_t(row_pitch)*desc.Height;
+      for(UINT row=0;row<(desc.Height+1)/2; ++row)std::memcpy(nv12.data()+uv_offset+size_t(row)*pitch,uv+size_t(row)*row_pitch,pitch);
+      gpu_->context->Unmap(staging.Get(),0);
+    }
+    libyuv::NV12ToI420(nv12.data(),int(pitch),nv12.data()+uv_offset,int(pitch),i420->MutableDataY(),i420->StrideY(),i420->MutableDataU(),i420->StrideU(),i420->MutableDataV(),i420->StrideV(),width_,height_);
+    return i420;
   }
   GpuShared* gpu()const{return gpu_;}
   ID3D11Texture2D* texture()const{return texture_.Get();}
@@ -124,11 +134,13 @@ class GpuDesktop {
     if(hr==DXGI_ERROR_ACCESS_LOST||hr==DXGI_ERROR_ACCESS_DENIED||hr==DXGI_ERROR_INVALID_CALL)return Result::lost;
     if(FAILED(hr))return Result::error;
     holding_=true;
+    struct FrameGuard { GpuDesktop* self; bool keep=false; ~FrameGuard(){if(!keep)self->release_frame();} } guard{this};
     if(info.LastPresentTime.QuadPart==0)return Result::unchanged;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;if(FAILED(resource.As(&texture)))return Result::error;
     D3D11_TEXTURE2D_DESC desc{};texture->GetDesc(&desc);
     if(desc.Format!=DXGI_FORMAT_B8G8R8A8_UNORM||int(desc.Width)!=source_width||int(desc.Height)!=source_height)return Result::lost;
     std::lock_guard lock(gpu_->mutex);gpu_->context->CopyResource(bgra_.Get(),texture.Get());
+    guard.keep=true;
     return Result::changed;
   }
   bool reopen(){release_frame();duplication_.Reset();return duplicate();}
@@ -176,12 +188,12 @@ class GpuDesktop {
       pending_index_=index;
     }
     const auto deadline=std::chrono::steady_clock::now()+poll_budget;
-    do{
+    bool missed=false,sleep_next=false;do{
       BOOL finished=FALSE;HRESULT hr;
       {std::lock_guard lock(gpu_->mutex);hr=gpu_->context->GetData(done_.Get(),&finished,sizeof(finished),0);}
       if(hr==S_OK&&finished){const size_t index=*pending_index_;pending_index_.reset();return pool_[index];}
       if(FAILED(hr)){failed_=true;return nullptr;}
-      std::this_thread::yield();
+      if(!missed){Sleep(1);missed=true;}else if(sleep_next){Sleep(1);sleep_next=false;}else{std::this_thread::yield();sleep_next=true;}
     }while(std::chrono::steady_clock::now()<deadline);
     return nullptr;
   }

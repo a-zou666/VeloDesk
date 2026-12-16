@@ -18,10 +18,11 @@ namespace rdpplus::rdpt {
 // followed by the H.264 Annex B access unit; SPS and PPS precede every key frame.
 constexpr uint16_t magic = 0x5452;
 constexpr uint8_t version = 1;
-enum class Type : uint8_t { shard = 1, feedback = 2, ping = 3, pong = 4 };
+enum class Type : uint8_t { shard = 1, feedback = 2, ping = 3, pong = 4, window_parity = 5 };
 constexpr size_t common_size = 12, shard_header_size = 32, feedback_header_size = 28, nack_size = 8;
 constexpr size_t max_nacks = 64;
 constexpr uint8_t whole_frame = 0xFF;
+constexpr uint8_t shard_flag_droppable = 4, shard_flag_gdr = 8;
 // Keeps a datagram well under the 1280-byte IPv6 minimum MTU once encryption is added.
 constexpr size_t max_shard_payload = 1100;
 constexpr size_t max_data_shards_per_block = 64;
@@ -38,7 +39,7 @@ inline void common(std::vector<uint8_t>& out, Type type, uint32_t session, uint3
 struct Common { Type type; uint32_t session, seq; };
 inline std::optional<Common> decode_common(const uint8_t* p, size_t n) {
   if (n < common_size || detail::get(p, 2) != magic || p[2] != version) return std::nullopt;
-  if (p[3] < 1 || p[3] > 4) return std::nullopt;
+  if (p[3] < 1 || p[3] > 5) return std::nullopt;
   return Common{Type(p[3]), uint32_t(detail::get(p + 4, 4)), uint32_t(detail::get(p + 8, 4))};
 }
 
@@ -85,6 +86,8 @@ struct ShardHeader {
   uint16_t len = 0;
   bool key() const { return flags & 1; }
   bool recovery() const { return (flags & 2) != 0; }
+  bool droppable() const { return (flags & shard_flag_droppable) != 0; }
+  bool gdr() const { return (flags & shard_flag_gdr) != 0; }
 };
 inline std::vector<uint8_t> encode_shard(const ShardHeader& h, const uint8_t* shard) {
   std::vector<uint8_t> out;
@@ -119,17 +122,21 @@ struct Feedback {
   bool ref_invalid = false;
   bool has_ack = false;
   uint32_t ack_frame = 0;
+  bool has_delivery = false;
+  uint32_t delivered_bytes = 0;
+  uint16_t delivery_window_ms = 0;
 };
 inline std::vector<uint8_t> encode_feedback(const Feedback& f) {
   std::vector<uint8_t> out;
   const size_t count = f.nacks.size() < max_nacks ? f.nacks.size() : max_nacks;
-  const uint8_t flags = uint8_t((f.key_request ? 1 : 0) | (f.has_ack ? 2 : 0) | (f.ref_invalid ? 4 : 0));
-  out.reserve(feedback_header_size + count * nack_size + (f.has_ack ? 4 : 0));
+  const uint8_t flags = uint8_t((f.key_request ? 1 : 0) | (f.has_ack ? 2 : 0) | (f.ref_invalid ? 4 : 0) | (f.has_delivery ? 8 : 0));
+  out.reserve(feedback_header_size + count * nack_size + (f.has_ack ? 4 : 0) + (f.has_delivery ? 6 : 0));
   detail::common(out, Type::feedback, f.session, f.seq);
   detail::put(out, f.received, 4); detail::put(out, f.lost, 4); detail::put(out, f.runs, 4);
   detail::put(out, flags, 1); detail::put(out, count, 1); detail::put(out, f.delay_ms, 2);
   for (size_t i = 0; i < count; ++i) { detail::put(out, f.nacks[i].frame, 4); detail::put(out, f.nacks[i].block, 1); detail::put(out, f.nacks[i].have, 1); detail::put(out, 0, 2); }
   if (f.has_ack) detail::put(out, f.ack_frame, 4);
+  if (f.has_delivery) { detail::put(out, f.delivered_bytes, 4); detail::put(out, f.delivery_window_ms, 2); }
   return out;
 }
 inline std::optional<Feedback> decode_feedback(const uint8_t* p, size_t n) {
@@ -142,30 +149,43 @@ inline std::optional<Feedback> decode_feedback(const uint8_t* p, size_t n) {
   f.key_request = (flags & 1) != 0;
   f.has_ack = (flags & 2) != 0;
   f.ref_invalid = (flags & 4) != 0;
+  f.has_delivery = (flags & 8) != 0;
   f.delay_ms = uint16_t(detail::get(p + 26, 2));
   const size_t count = p[25];
-  const size_t expected = feedback_header_size + count * nack_size + (f.has_ack ? 4 : 0);
+  const size_t expected = feedback_header_size + count * nack_size + (f.has_ack ? 4 : 0) + (f.has_delivery ? 6 : 0);
   if (count > max_nacks || n != expected) return std::nullopt;
   for (size_t i = 0; i < count; ++i) {
     const uint8_t* q = p + feedback_header_size + i * nack_size;
     f.nacks.push_back({uint32_t(detail::get(q, 4)), q[4], q[5]});
   }
   if (f.has_ack) f.ack_frame = uint32_t(detail::get(p + feedback_header_size + count * nack_size, 4));
+  if (f.has_delivery) { const size_t at = feedback_header_size + count * nack_size + (f.has_ack ? 4 : 0); f.delivered_bytes = uint32_t(detail::get(p + at, 4)); f.delivery_window_ms = uint16_t(detail::get(p + at + 4, 2)); }
   return f;
 }
-struct VideoHeader { uint16_t width = 0, height = 0; bool key = false; };
-inline std::vector<uint8_t> video_payload(uint16_t width, uint16_t height, bool key, const uint8_t* au, size_t n) {
+struct VideoHeader { uint16_t width = 0, height = 0; bool key = false; uint8_t codec = 0; };
+inline std::vector<uint8_t> video_payload(uint16_t width, uint16_t height, bool key, const uint8_t* au, size_t n, uint8_t codec = 0) {
   std::vector<uint8_t> out;
   out.reserve(video_header_size + n);
-  detail::put(out, width, 2); detail::put(out, height, 2); detail::put(out, key ? 1 : 0, 1); detail::put(out, 0, 3);
+  detail::put(out, width, 2); detail::put(out, height, 2); detail::put(out, key ? 1 : 0, 1); detail::put(out, codec, 1); detail::put(out, 0, 2);
   out.insert(out.end(), au, au + n);
   return out;
 }
 inline std::optional<VideoHeader> decode_video_header(const uint8_t* p, size_t n) {
   if (n <= video_header_size) return std::nullopt;
-  VideoHeader h{uint16_t(detail::get(p, 2)), uint16_t(detail::get(p + 2, 2)), (p[4] & 1) != 0};
+  VideoHeader h{uint16_t(detail::get(p, 2)), uint16_t(detail::get(p + 2, 2)), (p[4] & 1) != 0, p[5]};
   if (!h.width || !h.height) return std::nullopt;
   return h;
+}
+struct WindowParityHeader { uint32_t session = 0, seq = 0, base_seq = 0, seed = 0; uint16_t window_len = 0, payload_len = 0; };
+inline std::vector<uint8_t> encode_window_parity(const WindowParityHeader& h, const uint8_t* bytes) {
+  if (h.window_len < 1 || h.window_len > 64 || h.payload_len < 1 || h.payload_len > 1150) return {};
+  std::vector<uint8_t> out; out.reserve(24 + h.payload_len); detail::common(out, Type::window_parity, h.session, h.seq);
+  detail::put(out, h.base_seq, 4); detail::put(out, h.window_len, 2); detail::put(out, h.payload_len, 2); detail::put(out, h.seed, 4); out.insert(out.end(), bytes, bytes + h.payload_len); return out;
+}
+inline std::optional<WindowParityHeader> decode_window_parity(const uint8_t* p, size_t n) {
+  auto c = decode_common(p, n); if (!c || c->type != Type::window_parity || n < 24) return std::nullopt;
+  WindowParityHeader h{c->session,c->seq,uint32_t(detail::get(p+12,4)),uint32_t(detail::get(p+20,4)),uint16_t(detail::get(p+16,2)),uint16_t(detail::get(p+18,2))};
+  if (h.window_len < 1 || h.window_len > 64 || h.payload_len < 1 || h.payload_len > 1150 || n != 24 + h.payload_len) return std::nullopt; return h;
 }
 inline std::vector<uint8_t> encode_ping(Type type, uint32_t session, uint32_t seq, uint32_t time_ms) {
   std::vector<uint8_t> out;

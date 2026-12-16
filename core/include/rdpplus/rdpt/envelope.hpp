@@ -14,24 +14,26 @@ constexpr uint8_t envelope_magic = 0xD7;
 constexpr size_t envelope_header = 10, envelope_tag = 16, envelope_overhead = envelope_header + envelope_tag;
 constexpr uint8_t to_client = 1, to_host = 2;
 
-struct EnvelopeHeader { uint8_t direction; uint64_t counter; };
-inline std::array<uint8_t, envelope_header> envelope_head(uint8_t direction, uint64_t counter) {
+struct EnvelopeHeader { uint8_t direction; uint64_t counter; uint8_t priority = 0; };
+inline std::array<uint8_t, envelope_header> envelope_head(uint8_t direction, uint64_t counter, uint8_t priority = 0) {
   std::array<uint8_t, envelope_header> h{};
-  h[0] = envelope_magic; h[1] = direction;
+  h[0] = envelope_magic; h[1] = uint8_t(((priority & 3) << 6) | (direction & 3));
   for (int i = 0; i < 8; ++i) h[size_t(2 + i)] = uint8_t(counter >> (8 * i));
   return h;
 }
 inline std::array<uint8_t, 12> envelope_nonce(uint8_t direction, uint64_t counter) {
   std::array<uint8_t, 12> n{};
-  n[0] = direction;
+  n[0] = direction & 3;
   for (int i = 0; i < 8; ++i) n[size_t(4 + i)] = uint8_t(counter >> (8 * i));
   return n;
 }
 inline std::optional<EnvelopeHeader> decode_envelope_head(const uint8_t* p, size_t n) {
-  if (n < envelope_overhead || p[0] != envelope_magic || (p[1] != to_client && p[1] != to_host)) return std::nullopt;
+  if (n < envelope_overhead) return std::nullopt;
+  const uint8_t direction = p[1] & 3;
+  if (p[0] != envelope_magic || (p[1] & 0x3c) != 0 || (direction != to_client && direction != to_host)) return std::nullopt;
   uint64_t c = 0;
   for (int i = 0; i < 8; ++i) c |= uint64_t(p[2 + i]) << (8 * i);
-  return EnvelopeHeader{p[1], c};
+  return EnvelopeHeader{direction, c, uint8_t((p[1] >> 6) & 3)};
 }
 
 // Sliding 1024-packet window: a counter is accepted once, and only if it is not older than the window.
@@ -86,9 +88,9 @@ class Aead {
   Aead(const Aead&) = delete;
   Aead& operator=(const Aead&) = delete;
   bool ok() const { return key_ != nullptr; }
-  std::vector<uint8_t> seal(uint8_t direction, uint64_t counter, const uint8_t* p, size_t n) {
+  std::vector<uint8_t> seal(uint8_t direction, uint64_t counter, const uint8_t* p, size_t n, uint8_t priority = 0) {
     std::vector<uint8_t> out(envelope_overhead + n);
-    auto head = envelope_head(direction, counter);
+    auto head = envelope_head(direction, counter, priority);
     std::memcpy(out.data(), head.data(), head.size());
     auto nonce = envelope_nonce(direction, counter);
     BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info; BCRYPT_INIT_AUTH_MODE_INFO(info);

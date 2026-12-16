@@ -39,6 +39,15 @@ class NvEncoder : public webrtc::VideoEncoder {
   explicit NvEncoder(std::unique_ptr<webrtc::VideoEncoder> fallback,bool enable_rfi=false):fallback_(std::move(fallback)),enable_rfi_(enable_rfi){}
   ~NvEncoder()override{Release();}
   static bool available(){NvEncoder probe(nullptr);return probe.open();}
+  static bool hevc_available(){NvEncoder probe(nullptr);if(!probe.open())return false;NV_ENC_PRESET_CONFIG p{NV_ENC_PRESET_CONFIG_VER};p.presetCfg.version=NV_ENC_CONFIG_VER;return probe.api_.nvEncGetEncodePresetConfigEx(probe.encoder_,NV_ENC_CODEC_HEVC_GUID,NV_ENC_PRESET_P1_GUID,NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,&p)==NV_ENC_SUCCESS;}
+  void set_hevc_enabled(bool enabled){hevc_enabled_=enabled;}
+  bool is_hevc()const{return hevc_active_;}
+  void set_gdr_enabled(bool enabled){gdr_enabled_=enabled;}
+  bool gdr_supported()const{return gdr_supported_;}
+  bool last_frame_gdr()const{return last_frame_gdr_;}
+  void set_temporal_t1_enabled(bool enabled){temporal_t1_enabled_=enabled;}
+  bool last_frame_droppable()const{return last_frame_droppable_;}
+  bool temporal_t1_supported()const{return temporal_t1_supported_;}
   int InitEncode(const webrtc::VideoCodec* codec,const Settings& settings)override{
     Release();codec_=*codec;settings_=settings;network_fps=240;int result=initialize();
     if(result!=0&&fallback_){Release();software_=true;std::cerr<<"NVENC unavailable; software H264 fallback\n";return fallback_->InitEncode(codec,settings);}
@@ -48,7 +57,7 @@ class NvEncoder : public webrtc::VideoEncoder {
   int32_t Release()override{
     if(encoder_){for(auto& r:registrations_)api_.nvEncUnregisterResource(encoder_,r.handle);registrations_.clear();if(input_)api_.nvEncDestroyInputBuffer(encoder_,input_);if(output_)api_.nvEncDestroyBitstreamBuffer(encoder_,output_);api_.nvEncDestroyEncoder(encoder_);}
     input_=nullptr;output_=nullptr;encoder_=nullptr;device_.Reset();gpu_=nullptr;if(library_)FreeLibrary(library_);library_=nullptr;
-    if(fallback_&&software_)fallback_->Release();software_=false;first_=true;refs_.clear();ltr_slots_={};pending_use_ltr_slot_=-1;last_marked_ltr_slot_=-1;frames_since_ltr_=0;ltr_enabled_=false;has_acked_=false;last_acked_frame_=0;last_encode_ts_=0;ref_seq_=0;keyframes_gate_.reset();return 0;
+    if(fallback_&&software_)fallback_->Release();software_=false;first_=true;hevc_active_=false;hevc_init_failed_=false;encoded_frames_=0;last_frame_gdr_=last_frame_droppable_=false;gdr_supported_=temporal_t1_supported_=false;refs_.clear();ltr_slots_={};pending_use_ltr_slot_=-1;last_marked_ltr_slot_=-1;frames_since_ltr_=0;ltr_enabled_=false;has_acked_=false;last_acked_frame_=0;last_encode_ts_=0;ref_seq_=0;keyframes_gate_.reset();return 0;
   }
   void observe_ack(uint32_t ack_frame){
     last_acked_frame_.store(ack_frame);
@@ -141,13 +150,15 @@ class NvEncoder : public webrtc::VideoEncoder {
     const uint64_t pic_ts=enable_rfi_?(++ref_seq_):uint64_t(frame.rtp_timestamp());
     last_encode_ts_=pic_ts;
     NV_ENC_PIC_PARAMS pic{NV_ENC_PIC_PARAMS_VER};pic.inputWidth=codec_.width;pic.inputHeight=codec_.height;pic.outputBitstream=output_;pic.pictureStruct=NV_ENC_PIC_STRUCT_FRAME;pic.inputTimeStamp=pic_ts;pic.encodePicFlags=key?(NV_ENC_PIC_FLAG_FORCEIDR|NV_ENC_PIC_FLAG_OUTPUT_SPSPPS):0;
+    last_frame_gdr_=!key&&gdr_supported_&&gdr_enabled_&&((encoded_frames_%90u)<15u);
+    last_frame_droppable_=false;
+    if(!key&&temporal_t1_enabled_&&temporal_t1_supported_&&!last_frame_gdr_&&!ltr_enabled_&&pending_use_ltr_slot_<0&&(encoded_frames_%2u)==1u){pic.pictureType=NV_ENC_PIC_TYPE_NONREF_P;last_frame_droppable_=true;}
     last_marked_ltr_slot_=-1;
     if(key){pending_use_ltr_slot_=-1;frames_since_ltr_=0;}
     else if(ltr_enabled_){
       if(pending_use_ltr_slot_>=0){
-        pic.codecPicParams.h264PicParams.ltrUseFrames=1;
-        pic.codecPicParams.h264PicParams.ltrUseFrameBitmap=1u<<pending_use_ltr_slot_;
-        pic.codecPicParams.h264PicParams.ltrUsageMode=0;
+        if(hevc_active_){pic.codecPicParams.hevcPicParams.ltrUseFrames=1;pic.codecPicParams.hevcPicParams.ltrUseFrameBitmap=1u<<pending_use_ltr_slot_;pic.codecPicParams.hevcPicParams.ltrUsageMode=0;}
+        else{pic.codecPicParams.h264PicParams.ltrUseFrames=1;pic.codecPicParams.h264PicParams.ltrUseFrameBitmap=1u<<pending_use_ltr_slot_;pic.codecPicParams.h264PicParams.ltrUsageMode=0;}
         pending_use_ltr_slot_=-1;
       }else if(!ltr_slots_[0].valid||frames_since_ltr_>=8){
         int slot=!ltr_slots_[0].valid?0:(!ltr_slots_[1].valid?1:-1);
@@ -159,8 +170,8 @@ class NvEncoder : public webrtc::VideoEncoder {
           else if(!c0&&c1)slot=0;
           else slot=ltr_slots_[0].frame_id<=ltr_slots_[1].frame_id?0:1;
         }
-        pic.codecPicParams.h264PicParams.ltrMarkFrame=1;
-        pic.codecPicParams.h264PicParams.ltrMarkFrameIdx=uint32_t(slot);
+        if(hevc_active_){pic.codecPicParams.hevcPicParams.ltrMarkFrame=1;pic.codecPicParams.hevcPicParams.ltrMarkFrameIdx=uint32_t(slot);}
+        else{pic.codecPicParams.h264PicParams.ltrMarkFrame=1;pic.codecPicParams.h264PicParams.ltrMarkFrameIdx=uint32_t(slot);}
         last_marked_ltr_slot_=slot;
         frames_since_ltr_=0;
       }else{
@@ -182,7 +193,9 @@ class NvEncoder : public webrtc::VideoEncoder {
         libyuv::I420ToNV12(image->DataY(),image->StrideY(),image->DataU(),image->StrideU(),image->DataV(),image->StrideV(),y,input.pitch,uv,input.pitch,codec_.width,codec_.height);
         api_.nvEncUnlockInputBuffer(encoder_,input_);pic.inputBuffer=input_;pic.bufferFmt=NV_ENC_BUFFER_FORMAT_NV12;
       }
-      if(api_.nvEncEncodePicture(encoder_,&pic)!=NV_ENC_SUCCESS){if(mapped)api_.nvEncUnmapInputResource(encoder_,mapped);return WEBRTC_VIDEO_CODEC_ERROR;}
+      NVENCSTATUS encode_status=api_.nvEncEncodePicture(encoder_,&pic);
+      if(encode_status==NV_ENC_ERR_INVALID_PARAM&&pic.pictureType==NV_ENC_PIC_TYPE_NONREF_P){temporal_t1_supported_=false;pic.pictureType=NV_ENC_PIC_TYPE_P;last_frame_droppable_=false;encode_status=api_.nvEncEncodePicture(encoder_,&pic);}
+      if(encode_status!=NV_ENC_SUCCESS){if(mapped)api_.nvEncUnmapInputResource(encoder_,mapped);return WEBRTC_VIDEO_CODEC_ERROR;}
     }
     auto unmap=[&]{if(mapped){std::lock_guard lock(gpu_->mutex);api_.nvEncUnmapInputResource(encoder_,mapped);}};
     NV_ENC_LOCK_BITSTREAM bits{NV_ENC_LOCK_BITSTREAM_VER};bits.outputBitstream=output_;
@@ -193,8 +206,8 @@ class NvEncoder : public webrtc::VideoEncoder {
     encoded.SetPlayoutDelay(webrtc::VideoPlayoutDelay(webrtc::TimeDelta::Zero(),webrtc::TimeDelta::Millis(20)));
     bool idr=bits.pictureType==NV_ENC_PIC_TYPE_IDR;encoded._frameType=idr?webrtc::VideoFrameType::kVideoFrameKey:webrtc::VideoFrameType::kVideoFrameDelta;encoded.qp_=int(bits.frameAvgQP);
     api_.nvEncUnlockBitstream(encoder_,output_);unmap();first_=false;
-    record(frame.timestamp_us(),texture!=nullptr,bits.bitstreamSizeInBytes,idr);
-    webrtc::CodecSpecificInfo info{};info.codecType=webrtc::kVideoCodecH264;info.codecSpecific.H264.packetization_mode=webrtc::H264PacketizationMode::NonInterleaved;info.codecSpecific.H264.idr_frame=idr;
+    record(frame.timestamp_us(),texture!=nullptr,bits.bitstreamSizeInBytes,idr);++encoded_frames_;
+    webrtc::CodecSpecificInfo info{};info.codecType=hevc_active_?webrtc::kVideoCodecH265:webrtc::kVideoCodecH264;if(!hevc_active_){info.codecSpecific.H264.packetization_mode=webrtc::H264PacketizationMode::NonInterleaved;info.codecSpecific.H264.idr_frame=idr;}
     return callback_->OnEncodedImage(encoded,&info).error==webrtc::EncodedImageCallback::Result::OK?0:WEBRTC_VIDEO_CODEC_ERROR;
   }
   void SetRates(const RateControlParameters& rates)override{
@@ -207,10 +220,11 @@ class NvEncoder : public webrtc::VideoEncoder {
     // its proportional share of the target bitrate.
     auto fps=uint32_t(std::clamp<double>(rates.framerate_fps>0?rates.framerate_fps:double(codec_.maxFramerate),8.0,double(std::max<uint32_t>(8u,codec_.maxFramerate))));
     const auto max_qp=max_qp_for_bitrate(bitrate);
+    const uint32_t min_qp=bitrate<1500000?20u:18u;
     const uint32_t vbv_frames=bitrate<1500000?1u:(bitrate<3000000?3u:2u);
     const uint32_t vbv_size=std::max(12000u,uint32_t(uint64_t(bitrate)*vbv_frames/std::max(1u,fps)));
     if(config_.rcParams.averageBitRate==bitrate&&init_.frameRateNum==fps&&config_.rcParams.maxQP.qpInterP==max_qp.qpInterP&&config_.rcParams.vbvBufferSize==vbv_size)return;
-    auto old=config_;auto oldInit=init_;config_.rcParams.averageBitRate=bitrate;config_.rcParams.maxBitRate=bitrate;config_.rcParams.maxQP=max_qp;config_.rcParams.vbvBufferSize=vbv_size;config_.rcParams.vbvInitialDelay=config_.rcParams.vbvBufferSize;
+    auto old=config_;auto oldInit=init_;config_.rcParams.averageBitRate=bitrate;config_.rcParams.maxBitRate=uint32_t(std::min<uint64_t>(50000000ULL,uint64_t(bitrate)*5/4));config_.rcParams.enableMinQP=1;config_.rcParams.minQP=NV_ENC_QP{min_qp,min_qp,min_qp};config_.rcParams.maxQP=max_qp;config_.rcParams.vbvBufferSize=vbv_size;config_.rcParams.vbvInitialDelay=config_.rcParams.vbvBufferSize;
     init_.frameRateNum=fps;NV_ENC_RECONFIGURE_PARAMS update{NV_ENC_RECONFIGURE_PARAMS_VER};update.reInitEncodeParams=init_;
     if(api_.nvEncReconfigureEncoder(encoder_,&update)!=NV_ENC_SUCCESS){config_=old;init_=oldInit;}
   }
@@ -246,9 +260,14 @@ class NvEncoder : public webrtc::VideoEncoder {
     // Keep the texture alive while NVENC holds a registration for it.
     registrations_.push_back({frame.id(),frame.texture(),resource.registeredResource});return resource.registeredResource;
   }
+  bool query_cap(GUID guid,NV_ENC_CAPS cap,int& value){
+    if(!encoder_||!api_.nvEncGetEncodeCaps)return false;
+    NV_ENC_CAPS_PARAM p{NV_ENC_CAPS_PARAM_VER};p.capsToQuery=cap;value=0;
+    return api_.nvEncGetEncodeCaps(encoder_,guid,&p,&value)==NV_ENC_SUCCESS;
+  }
   struct Registration{uint64_t id;Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;NV_ENC_REGISTERED_PTR handle;};
   bool open(){
-    library_=LoadLibraryExW(L"nvEncodeAPI64.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);if(!library_)return false;
+    if(!library_)library_=LoadLibraryExW(L"nvEncodeAPI64.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);if(!library_)return false;
     auto create=reinterpret_cast<NVENCSTATUS(NVENCAPI*)(NV_ENCODE_API_FUNCTION_LIST*)>(GetProcAddress(library_,"NvEncodeAPICreateInstance"));
     api_={NV_ENCODE_API_FUNCTION_LIST_VER};if(!create||create(&api_)!=NV_ENC_SUCCESS)return false;
     gpu_=nvidia_gpu();if(!gpu_)return false;device_=gpu_->device;
@@ -258,29 +277,49 @@ class NvEncoder : public webrtc::VideoEncoder {
   }
   int initialize(){
     if(!open())return WEBRTC_VIDEO_CODEC_ERROR;
+    hevc_active_=hevc_enabled_&&!hevc_init_failed_&&hevc_available();
+    if(gdr_enabled_&&enable_rfi_)gdr_enabled_=true;
+    const GUID codec_guid=hevc_active_?NV_ENC_CODEC_HEVC_GUID:NV_ENC_CODEC_H264_GUID;
+    int cap=0;gdr_supported_=query_cap(codec_guid,NV_ENC_CAPS_SUPPORT_INTRA_REFRESH,cap)&&cap!=0;
+    int ltr_cap=0;query_cap(codec_guid,NV_ENC_CAPS_NUM_MAX_LTR_FRAMES,ltr_cap);
     NV_ENC_PRESET_CONFIG preset{NV_ENC_PRESET_CONFIG_VER};preset.presetCfg.version=NV_ENC_CONFIG_VER;
-    if(api_.nvEncGetEncodePresetConfigEx(encoder_,NV_ENC_CODEC_H264_GUID,NV_ENC_PRESET_P1_GUID,NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,&preset)!=NV_ENC_SUCCESS)return WEBRTC_VIDEO_CODEC_ERROR;
-    config_=preset.presetCfg;config_.profileGUID=NV_ENC_H264_PROFILE_HIGH_GUID;config_.gopLength=NVENC_INFINITE_GOPLENGTH;config_.frameIntervalP=1;
+    if(api_.nvEncGetEncodePresetConfigEx(encoder_,codec_guid,NV_ENC_PRESET_P1_GUID,NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,&preset)!=NV_ENC_SUCCESS)return WEBRTC_VIDEO_CODEC_ERROR;
+    config_=preset.presetCfg;config_.profileGUID=hevc_active_?NV_ENC_HEVC_PROFILE_MAIN_GUID:NV_ENC_H264_PROFILE_HIGH_GUID;config_.gopLength=NVENC_INFINITE_GOPLENGTH;config_.frameIntervalP=1;
+    temporal_t1_supported_=config_.frameIntervalP==1&&gdr_supported_;
     config_.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CBR;config_.rcParams.averageBitRate=std::max(100000u,codec_.startBitrate*1000);config_.rcParams.maxBitRate=config_.rcParams.averageBitRate;
-    config_.rcParams.enableLookahead=0;config_.rcParams.zeroReorderDelay=1;config_.rcParams.enableAQ=1;config_.rcParams.aqStrength=6;config_.rcParams.enableMaxQP=1;config_.rcParams.maxQP=max_qp_for_bitrate(config_.rcParams.averageBitRate);config_.rcParams.multiPass=NV_ENC_MULTI_PASS_DISABLED;
+    config_.rcParams.enableLookahead=0;config_.rcParams.zeroReorderDelay=1;config_.rcParams.enableAQ=1;config_.rcParams.aqStrength=6;config_.rcParams.enableMinQP=1;config_.rcParams.minQP=NV_ENC_QP{config_.rcParams.averageBitRate<1500000?20u:18u,config_.rcParams.averageBitRate<1500000?20u:18u,config_.rcParams.averageBitRate<1500000?20u:18u};config_.rcParams.enableMaxQP=1;config_.rcParams.maxQP=max_qp_for_bitrate(config_.rcParams.averageBitRate);config_.rcParams.multiPass=NV_ENC_MULTI_PASS_DISABLED;
     const uint32_t initial_vbv_frames=config_.rcParams.averageBitRate<1500000?1u:(config_.rcParams.averageBitRate<3000000?3u:2u);
     config_.rcParams.vbvBufferSize=std::max(12000u,uint32_t(uint64_t(config_.rcParams.averageBitRate)*initial_vbv_frames/std::max(1u,codec_.maxFramerate)));config_.rcParams.vbvInitialDelay=config_.rcParams.vbvBufferSize;
     const uint32_t mbs=uint32_t(((codec_.width+15)/16)*((codec_.height+15)/16));
     dpb_refs_=enable_rfi_?(mbs>20000?4u:6u):1u;
+    if(hevc_active_){
+      config_.encodeCodecConfig.hevcConfig.repeatSPSPPS=1;config_.encodeCodecConfig.hevcConfig.idrPeriod=NVENC_INFINITE_GOPLENGTH;config_.encodeCodecConfig.hevcConfig.maxNumRefFramesInDPB=dpb_refs_;
+      config_.encodeCodecConfig.hevcConfig.enableIntraRefresh=gdr_supported_&&gdr_enabled_?1:0;
+      config_.encodeCodecConfig.hevcConfig.intraRefreshPeriod=90;config_.encodeCodecConfig.hevcConfig.intraRefreshCnt=15;
+      if(enable_rfi_){config_.encodeCodecConfig.hevcConfig.enableLTR=1;config_.encodeCodecConfig.hevcConfig.ltrTrustMode=0;config_.encodeCodecConfig.hevcConfig.ltrNumFrames=uint32_t(std::clamp(ltr_cap,0,3));}
+    }else{
     config_.encodeCodecConfig.h264Config.repeatSPSPPS=1;config_.encodeCodecConfig.h264Config.idrPeriod=NVENC_INFINITE_GOPLENGTH;config_.encodeCodecConfig.h264Config.maxNumRefFrames=dpb_refs_;
+    config_.encodeCodecConfig.h264Config.enableIntraRefresh=gdr_supported_&&gdr_enabled_?1:0;config_.encodeCodecConfig.h264Config.intraRefreshPeriod=90;config_.encodeCodecConfig.h264Config.intraRefreshCnt=15;
     if(enable_rfi_){
       config_.encodeCodecConfig.h264Config.enableLTR=1;
       config_.encodeCodecConfig.h264Config.ltrTrustMode=0;
-      config_.encodeCodecConfig.h264Config.ltrNumFrames=2;
+      config_.encodeCodecConfig.h264Config.ltrNumFrames=uint32_t(std::clamp(ltr_cap,0,3));
     }
-    init_={NV_ENC_INITIALIZE_PARAMS_VER};init_.encodeGUID=NV_ENC_CODEC_H264_GUID;init_.presetGUID=NV_ENC_PRESET_P1_GUID;init_.tuningInfo=NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;init_.encodeWidth=codec_.width;init_.encodeHeight=codec_.height;init_.darWidth=codec_.width;init_.darHeight=codec_.height;init_.maxEncodeWidth=codec_.width;init_.maxEncodeHeight=codec_.height;init_.frameRateNum=codec_.maxFramerate;init_.frameRateDen=1;init_.enablePTD=1;init_.encodeConfig=&config_;
+    }
+    init_={NV_ENC_INITIALIZE_PARAMS_VER};init_.encodeGUID=codec_guid;init_.presetGUID=NV_ENC_PRESET_P1_GUID;init_.tuningInfo=NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;init_.encodeWidth=codec_.width;init_.encodeHeight=codec_.height;init_.darWidth=codec_.width;init_.darHeight=codec_.height;init_.maxEncodeWidth=codec_.width;init_.maxEncodeHeight=codec_.height;init_.frameRateNum=codec_.maxFramerate;init_.frameRateDen=1;init_.enablePTD=1;init_.encodeConfig=&config_;
     NVENCSTATUS init_status=api_.nvEncInitializeEncoder(encoder_,&init_);
-    if(init_status!=NV_ENC_SUCCESS&&enable_rfi_&&config_.encodeCodecConfig.h264Config.enableLTR){
+    if(hevc_active_&&init_status!=NV_ENC_SUCCESS&&enable_rfi_&&config_.encodeCodecConfig.hevcConfig.enableLTR){
+      std::cout<<"NVENC HEVC LTR unavailable status="<<int(init_status)<<"; using DPB RFI\n";
+      config_.encodeCodecConfig.hevcConfig.enableLTR=0;config_.encodeCodecConfig.hevcConfig.ltrNumFrames=0;
+      init_status=api_.nvEncInitializeEncoder(encoder_,&init_);
+    }
+    if(init_status!=NV_ENC_SUCCESS&&hevc_active_){api_.nvEncDestroyEncoder(encoder_);encoder_=nullptr;hevc_init_failed_=true;hevc_active_=false;return initialize();}
+    if(!hevc_active_&&init_status!=NV_ENC_SUCCESS&&enable_rfi_&&config_.encodeCodecConfig.h264Config.enableLTR){
       std::cout<<"NVENC LTR unavailable status="<<int(init_status)<<"; using DPB RFI\n";
       config_.encodeCodecConfig.h264Config.enableLTR=0;config_.encodeCodecConfig.h264Config.ltrNumFrames=0;
       init_status=api_.nvEncInitializeEncoder(encoder_,&init_);
     }
-    if(init_status!=NV_ENC_SUCCESS){
+    if(!hevc_active_&&init_status!=NV_ENC_SUCCESS){
       config_.profileGUID=NV_ENC_H264_PROFILE_BASELINE_GUID;
       init_status=api_.nvEncInitializeEncoder(encoder_,&init_);
       if(init_status!=NV_ENC_SUCCESS&&enable_rfi_&&config_.encodeCodecConfig.h264Config.enableLTR){
@@ -289,7 +328,7 @@ class NvEncoder : public webrtc::VideoEncoder {
         init_status=api_.nvEncInitializeEncoder(encoder_,&init_);
       }
     }
-    ltr_enabled_=enable_rfi_&&config_.encodeCodecConfig.h264Config.enableLTR!=0&&init_status==NV_ENC_SUCCESS;
+    ltr_enabled_=enable_rfi_&&init_status==NV_ENC_SUCCESS&&(hevc_active_?config_.encodeCodecConfig.hevcConfig.enableLTR!=0:config_.encodeCodecConfig.h264Config.enableLTR!=0);
     if(init_status!=NV_ENC_SUCCESS)return WEBRTC_VIDEO_CODEC_ERROR;
     NV_ENC_CREATE_INPUT_BUFFER input{NV_ENC_CREATE_INPUT_BUFFER_VER};input.width=codec_.width;input.height=codec_.height;input.bufferFmt=NV_ENC_BUFFER_FORMAT_NV12;
     if(api_.nvEncCreateInputBuffer(encoder_,&input)!=NV_ENC_SUCCESS)return WEBRTC_VIDEO_CODEC_ERROR;input_=input.inputBuffer;
@@ -301,6 +340,8 @@ class NvEncoder : public webrtc::VideoEncoder {
   struct LtrSlot{bool valid=false;uint32_t frame_id=0;uint64_t ts=0;};
   webrtc::VideoCodec codec_{};std::optional<Settings> settings_;webrtc::EncodedImageCallback* callback_=nullptr;std::unique_ptr<webrtc::VideoEncoder> fallback_;
   bool software_=false,first_=true,paused_=false,enable_rfi_=false,ltr_enabled_=false,publish_network_stats_=true;
+  bool hevc_enabled_=false,hevc_active_=false,hevc_init_failed_=false,gdr_enabled_=true,gdr_supported_=false,last_frame_gdr_=false,temporal_t1_enabled_=false,temporal_t1_supported_=false,last_frame_droppable_=false;
+  uint32_t encoded_frames_=0;
   uint32_t dpb_refs_=1,frames_since_ltr_=0;uint64_t ref_seq_=0,last_encode_ts_=0;std::deque<std::pair<uint32_t,uint64_t>> refs_;
   std::array<LtrSlot,2> ltr_slots_{};int pending_use_ltr_slot_=-1,last_marked_ltr_slot_=-1;
   std::atomic<bool> has_acked_{false};std::atomic<uint32_t> last_acked_frame_{0};

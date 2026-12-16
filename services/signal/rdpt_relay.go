@@ -21,40 +21,43 @@ import (
 )
 
 const (
-	relayMagic        = 0xA5
-	envelopeMagic     = 0xD7
-	relayVersion      = 1
-	relayBind         = 1
-	relayBound        = 2
-	relayRefused      = 3
-	relayRoleHost     = 1
-	relayRoleClient   = 2
-	refuseAuth        = 1
-	refuseCapacity    = 2
-	refuseMismatch    = 3
+	relayMagic      = 0xA5
+	envelopeMagic   = 0xD7
+	relayVersion    = 1
+	relayBind       = 1
+	relayBound      = 2
+	relayRefused    = 3
+	relayRoleHost   = 1
+	relayRoleClient = 2
+	refuseAuth      = 1
+	refuseCapacity  = 2
+	refuseMismatch  = 3
 	// RDPT sends authenticated link heartbeats while a session is idle. Keep a
 	// full heartbeat interval of slack so scheduling pauses do not evict a pair.
 	relayEndIdle      = 45 * time.Second
 	relayMaxPairs     = 256
 	relayPairsPerRoom = 4
 	// Per pair and direction.
-	relayRateBytes  = 50_000_000 / 8
-	relayBurstBytes = 2_500_000
+	relayRateBytes      = 50_000_000 / 8
+	relayBurstBytes     = 2_500_000
+	relayCtrlBurstBytes = 0.25 * relayBurstBytes
+	relayCtrlRateBytes  = 0.15 * relayRateBytes
 )
 
 // relayCredentials checks a TURN username and returns its password, room and role.
 type relayCredentials func(username string, now time.Time) (password, room string, role byte, expired, ok bool)
 
 type relayEnd struct {
-	mu       sync.Mutex
-	conn     net.PacketConn
-	udpConn  *net.UDPConn
-	addr     netip.AddrPort
-	nonce    uint64
-	seen     time.Time
-	username string
-	tokens   float64
-	filled   time.Time
+	mu         sync.Mutex
+	conn       net.PacketConn
+	udpConn    *net.UDPConn
+	addr       netip.AddrPort
+	nonce      uint64
+	seen       time.Time
+	username   string
+	tokens     float64
+	ctrlTokens float64
+	filled     time.Time
 }
 
 type relayPair struct {
@@ -81,6 +84,8 @@ type rdptRelay struct {
 	writeFailed     atomic.Uint64
 	bindWriteFailed atomic.Uint64
 	rebindings      atomic.Uint64
+	prioForwarded   [4]atomic.Uint64
+	prioDropped     [4]atomic.Uint64
 	lastLog         atomic.Int64
 	lastLoggedBytes atomic.Uint64
 }
@@ -223,7 +228,7 @@ func (r *rdptRelay) bind(conn net.PacketConn, addr netip.AddrPort, p []byte) []b
 	} else if expired {
 		return relayReply(relayRefused, role, token, refuseAuth)
 	} else {
-		end = &relayEnd{tokens: relayBurstBytes, filled: now}
+		end = &relayEnd{tokens: relayBurstBytes, ctrlTokens: relayCtrlBurstBytes, filled: now}
 		pair.ends[role-1] = end
 	}
 	if end.addr.IsValid() && end.addr != addr && r.byAddr[end.addr] == pair {
@@ -256,6 +261,10 @@ func (r *rdptRelay) bind(conn net.PacketConn, addr netip.AddrPort, p []byte) []b
 }
 
 func (r *rdptRelay) forward(addr netip.AddrPort, p []byte) {
+	if len(p) < 2 || p[0] != envelopeMagic {
+		return
+	}
+	priority := (p[1] >> 6) & 0x03
 	r.mu.RLock()
 	pair := r.byAddr[addr]
 	var from, to *relayEnd
@@ -279,22 +288,45 @@ func (r *rdptRelay) forward(addr netip.AddrPort, p []byte) {
 	now := r.now()
 	from.seen = now
 	// Token bucket per sending end: a relay is shared, one pair must not take it all.
-	if elapsed := now.Sub(from.filled); elapsed > 0 {
+	elapsed := now.Sub(from.filled)
+	if elapsed > 0 {
 		from.tokens += elapsed.Seconds() * relayRateBytes
+		from.ctrlTokens += elapsed.Seconds() * relayCtrlRateBytes
 		from.filled = now
 	}
 	if from.tokens > relayBurstBytes {
 		from.tokens = relayBurstBytes
 	}
-	if from.tokens < float64(len(p)) {
+	if from.ctrlTokens > relayCtrlBurstBytes {
+		from.ctrlTokens = relayCtrlBurstBytes
+	}
+	threshold := float64(len(p))
+	shed := from.tokens < threshold
+	switch priority {
+	case 0:
+		// Control traffic has an independent bucket and cannot borrow video
+		// capacity, so it can never starve P1 keyframes or T0 base data.
+		shed = from.ctrlTokens < threshold
+	case 1:
+	case 2:
+		shed = shed || from.tokens < 0.15*float64(relayBurstBytes)
+	case 3:
+		shed = shed || from.tokens < 0.40*float64(relayBurstBytes)
+	}
+	if shed {
 		from.mu.Unlock()
 		r.dropped.Add(1)
 		r.droppedBytes.Add(uint64(len(p)))
 		r.bucketDropped.Add(1)
+		r.prioDropped[priority].Add(1)
 		r.maybeLogStats()
 		return
 	}
-	from.tokens -= float64(len(p))
+	if priority == 0 {
+		from.ctrlTokens -= threshold
+	} else {
+		from.tokens -= threshold
+	}
 	from.mu.Unlock()
 	var n int
 	var err error
@@ -310,6 +342,7 @@ func (r *rdptRelay) forward(addr netip.AddrPort, p []byte) {
 	} else {
 		r.forwarded.Add(1)
 		r.forwardedBytes.Add(uint64(n))
+		r.prioForwarded[priority].Add(1)
 	}
 	r.maybeLogStats()
 }
@@ -378,8 +411,19 @@ func (r *rdptRelay) maybeLogStats() {
 	// shared TURN read loop on one log write per failed datagram. Payload byte
 	// rates exclude UDP/IP headers and include RDPT envelopes. The first line
 	// establishes the baseline, so it has no meaningful interval rate.
-	log.Printf("RDPT_RELAY pairs=%d forwarded=%d forwarded_bytes=%d payload_mbps=%s dropped=%d dropped_bytes=%d bucket_dropped=%d unpaired_dropped=%d write_failed=%d bind_write_failed=%d rebindings=%d",
-		pairs, forwarded, forwardedBytes, payloadMbps, dropped, droppedBytes, bucket, r.unpairedDropped.Load(), r.writeFailed.Load(), r.bindWriteFailed.Load(), r.rebindings.Load())
+	prioDrops := [4]uint64{}
+	anyPrioDrops := false
+	for i := range prioDrops {
+		prioDrops[i] = r.prioDropped[i].Load()
+		anyPrioDrops = anyPrioDrops || prioDrops[i] != 0
+	}
+	if anyPrioDrops {
+		log.Printf("RDPT_RELAY pairs=%d forwarded=%d forwarded_bytes=%d payload_mbps=%s dropped=%d dropped_bytes=%d bucket_dropped=%d priority_dropped=p0:%d,p1:%d,p2:%d,p3:%d unpaired_dropped=%d write_failed=%d bind_write_failed=%d rebindings=%d",
+			pairs, forwarded, forwardedBytes, payloadMbps, dropped, droppedBytes, bucket, prioDrops[0], prioDrops[1], prioDrops[2], prioDrops[3], r.unpairedDropped.Load(), r.writeFailed.Load(), r.bindWriteFailed.Load(), r.rebindings.Load())
+	} else {
+		log.Printf("RDPT_RELAY pairs=%d forwarded=%d forwarded_bytes=%d payload_mbps=%s dropped=%d dropped_bytes=%d bucket_dropped=%d unpaired_dropped=%d write_failed=%d bind_write_failed=%d rebindings=%d",
+			pairs, forwarded, forwardedBytes, payloadMbps, dropped, droppedBytes, bucket, r.unpairedDropped.Load(), r.writeFailed.Load(), r.bindWriteFailed.Load(), r.rebindings.Load())
+	}
 }
 
 // relayDemux hands RDPT datagrams to the relay and everything else to the TURN server.
@@ -413,16 +457,16 @@ func (d *relayDemux) ReadFrom(p []byte) (int, net.Addr, error) {
 
 // serveRelayOnly runs the relay on a socket TURN does not use (the IPv6 entry).
 func serveRelayOnly(conn *net.UDPConn, relay *rdptRelay) {
-	buffer := make([]byte, 2048)
+	var buf [4096]byte
 	for {
-		n, addr, err := conn.ReadFromUDPAddrPort(buffer)
+		n, addr, err := conn.ReadFromUDPAddrPort(buf[:])
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				continue
 			}
 			return
 		}
-		relay.handle(conn, addr, buffer[:n])
+		relay.handle(conn, addr, buf[:n])
 	}
 }
 

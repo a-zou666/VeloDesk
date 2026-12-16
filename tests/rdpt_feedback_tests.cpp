@@ -3,6 +3,7 @@
 #include <vector>
 #include "rdpplus/rdpt/receiver.hpp"
 #include "rdpplus/rdpt/sender.hpp"
+#include "rdpplus/rdpt/control.hpp"
 
 using namespace rdpplus::rdpt;
 
@@ -23,6 +24,33 @@ std::vector<uint8_t> shard(uint32_t seq, uint32_t frame, size_t size, uint8_t in
 }
 
 int main() {
+  {
+    Feedback f; f.session = 19; f.seq = 23; f.has_delivery = true;
+    f.delivered_bytes = 987654; f.delivery_window_ms = 125;
+    for (bool ack : {false, true}) {
+      f.has_ack = ack; f.ack_frame = ack ? 0x12345678u : 0;
+      const auto bytes = encode_feedback(f);
+      const auto decoded = decode_feedback(bytes.data(), bytes.size());
+      check(bool(decoded) && decoded->has_delivery && decoded->delivered_bytes == f.delivered_bytes &&
+            decoded->delivery_window_ms == f.delivery_window_ms && decoded->has_ack == ack &&
+            (!ack || decoded->ack_frame == f.ack_frame), "delivery feedback did not roundtrip with ack variants");
+    }
+    ShardHeader h; h.session = 7; h.seq = 1; h.frame = 2; h.size = 1; h.blocks = h.k = h.len = 1;
+    h.flags = uint8_t(shard_flag_droppable | shard_flag_gdr);
+    const uint8_t b = 0xA5; auto packet = encode_shard(h, &b); auto sh = decode_shard(packet.data(), packet.size());
+    check(sh && sh->droppable() && sh->gdr(), "shard droppable/GDR flags did not roundtrip");
+    const uint8_t au[] = {1, 2, 3}; auto vp = video_payload(1280, 720, false, au, sizeof au, 2);
+    auto vh = decode_video_header(vp.data(), vp.size());
+    check(vh && vh->codec == 2 && !vh->key, "video codec field did not roundtrip");
+    Offer offer; offer.session = 77; offer.relays.push_back({"203.0.113.1", 3478});
+    offer.prio = offer.t1 = offer.deliv = offer.swfec = offer.hevc = true;
+    auto decoded_offer = decode_offer(encode_offer(offer));
+    check(decoded_offer && decoded_offer->prio && decoded_offer->t1 && decoded_offer->deliv && decoded_offer->swfec && decoded_offer->hevc,
+          "offer capability flags did not roundtrip");
+    auto decoded_answer = decode_answer("rdpt-answer 1\nrelay 1\nprio 1\nt1 1\ndeliv 1\nswfec 1\nhevc 1\n");
+    check(decoded_answer && decoded_answer->prio && decoded_answer->t1 && decoded_answer->deliv && decoded_answer->swfec && decoded_answer->hevc,
+          "answer capability flags did not roundtrip");
+  }
   {
     // A burst leaves 48 KB queued on a ~2 Mbps path. Preserve key-frame repair
     // while suppressing ordinary P-frame repairs.

@@ -61,6 +61,8 @@ class Receiver {
   void set_rfi_enabled(bool enabled) { rfi_enabled_ = enabled; }
   void set_rtt_ms(double rtt_ms) { if (rtt_ms > 0) rtt_ms_ = rtt_ms; }
   void set_queue_delay_ms(uint16_t queue_ms) { queue_delay_ms_ = queue_ms; }
+  void set_delivery_enabled(bool enabled) { delivery_enabled_ = enabled; }
+  void set_jitter_ms(int jitter_ms) { jitter_ms_ = jitter_ms; }
   void require_key() { need_key_ = true; need_recovery_ = false; recovery_requested_at_ = 0; }
 
   std::vector<Frame> on_packet(int64_t now_us, const uint8_t* p, size_t n, bool count_loss = true) {
@@ -68,6 +70,7 @@ class Receiver {
     auto h = decode_shard(p, n);
     if (!h || h->session != session_) return out;
     if (count_loss) loss_.add(h->seq);
+    if (!delivery_window_started_) { delivery_window_start_us_ = now_us; delivery_window_started_ = true; }
     if (!started_) { started_ = true; next_ = h->frame; }
     // A later P-frame can reach us before the startup key because of loss or reordering.
     // Until any frame is displayed, a complete older key is still the best recovery point.
@@ -78,7 +81,7 @@ class Receiver {
       auto lay = layout(h->size);
       if (!lay || lay->ks.size() != h->blocks || lay->shard_len != h->len) return out;
       Pending pf;
-      pf.size = h->size; pf.layout = *lay; pf.key = h->key(); pf.recovery = h->recovery();
+      pf.size = h->size; pf.layout = *lay; pf.key = h->key(); pf.recovery = h->recovery(); pf.droppable = h->droppable();
       pf.capture_ms = h->capture_ms; pf.first_us = now_us;
       pf.blocks.resize(lay->ks.size());
       it = frames_.emplace(h->frame, std::move(pf)).first;
@@ -90,6 +93,7 @@ class Receiver {
     if (!b.done && b.shards[h->index].empty()) {
       pf.last_us = now_us;
       b.shards[h->index].assign(p + shard_header_size, p + shard_header_size + h->len);
+      delivered_bytes_window_ += h->len;
       if (++b.count >= h->k) complete_block(pf, h->block);
     }
     if (!pf.done && std::all_of(pf.blocks.begin(), pf.blocks.end(), [](const Block& x) { return x.done; })) assemble(pf);
@@ -108,10 +112,19 @@ class Receiver {
     f.ref_invalid = rfi_enabled_ && need_recovery_ && !need_key_ && delivered_any_;
     f.has_ack = rfi_enabled_ && delivered_any_ && !need_key_;
     f.ack_frame = last_delivered_;
+    if (delivery_enabled_) {
+      f.has_delivery = true;
+      f.delivered_bytes = delivered_bytes_window_;
+      f.delivery_window_ms = uint16_t(std::clamp<int64_t>((now_us - delivery_window_start_us_) / 1000, 1, 65535));
+      delivered_bytes_window_ = 0;
+      delivery_window_start_us_ = now_us;
+      delivery_window_started_ = true;
+    }
     const uint32_t hi = frames_.empty() ? next_ : frames_.rbegin()->first;
     const int64_t settle_us = std::clamp<int64_t>(int64_t(rtt_ms_ * 250.0), 5000, 40000);
     for (auto& [id, pf] : frames_) {
       if (pf.done || is_useless(pf) || f.nacks.size() >= max_nacks) continue;
+      if (pf.droppable && (now_us - pf.first_us > 15000 || id < hi)) continue;
       // Pace startup key repairs, but leave subsequent frames time for a repair round trip.
       const int64_t wait = id < hi ? 2000 : (pf.key && need_key_ ? settle_us : 5000);
       if (now_us - pf.last_us < wait) continue;
@@ -128,7 +141,11 @@ class Receiver {
   bool recovery_needed() const { return need_recovery_; }
   uint64_t recovered_shards() const { return recovered_; }
   uint64_t dropped_frames() const { return dropped_; }
+  uint64_t t1_dropped() const { return t1_dropped_; }
   uint16_t queue_delay_ms() const { return queue_delay_ms_; }
+  uint16_t effective_stale_queue_ms() const {
+    return delivery_enabled_ ? uint16_t(std::clamp(3 * jitter_ms_ + 60, 80, 220)) : stale_queue_ms;
+  }
 
  private:
   struct Block {
@@ -140,7 +157,7 @@ class Receiver {
   struct Pending {
     uint32_t size = 0;
     Layout layout;
-    bool key = false, recovery = false, done = false;
+    bool key = false, recovery = false, done = false, droppable = false;
     int64_t capture_ms = 0, first_us = 0, last_us = 0;
     std::vector<Block> blocks;
     std::vector<uint8_t> data;
@@ -173,7 +190,7 @@ class Receiver {
     if (pf.key || pf.recovery) return false;
     // Keep startup capable of displaying its first complete key frame. There is no prior image
     // to preserve and its first shards may be spread over several pacing intervals.
-    return delivered_any_ && pf.done && queue_delay_ms_ > stale_queue_ms;
+    return delivered_any_ && pf.done && queue_delay_ms_ > effective_stale_queue_ms();
   }
   void drop(uint32_t id) { frames_.erase(id); next_ = id + 1; }
   int64_t effective_give_up_us() const {
@@ -196,6 +213,21 @@ class Receiver {
     }
     while (true) {
       auto it = frames_.find(next_);
+      if (it != frames_.end() && !it->second.done && it->second.droppable &&
+          !it->second.key && !it->second.recovery) {
+        auto newer = frames_.upper_bound(next_);
+        const bool newer_complete_aged = std::any_of(newer, frames_.end(), [&](const auto& entry) {
+          return entry.second.done && now_us - entry.second.first_us > 12000;
+        });
+        const int64_t droppable_wait = std::min<int64_t>(25000, int64_t(rtt_ms_ * 500));
+        if (newer != frames_.end() &&
+            (now_us - it->second.first_us > droppable_wait || newer_complete_aged)) {
+          ++t1_dropped_;
+          ++dropped_;
+          drop(next_);
+          continue;
+        }
+      }
       // A complete independent frame can replace an incomplete frame and every gap before it.
       // Normal delta frames still wait for their references or the normal recovery deadline.
       if (it == frames_.end() || !it->second.done || is_useless(it->second)) {
@@ -248,11 +280,14 @@ class Receiver {
   }
   uint32_t session_, next_ = 0, feedback_seq_ = 0, last_delivered_ = 0;
   bool started_ = false, delivered_any_ = false, need_key_ = true, need_recovery_ = false, rfi_enabled_ = false;
+  bool delivery_enabled_ = false, delivery_window_started_ = false;
+  int jitter_ms_ = 0;
   double rtt_ms_ = 60.0;
-  int64_t recovery_requested_at_ = 0;
+  int64_t recovery_requested_at_ = 0, delivery_window_start_us_ = 0;
   std::map<uint32_t, Pending> frames_;
   LossWindow loss_;
   uint16_t queue_delay_ms_ = 0;
-  uint64_t recovered_ = 0, dropped_ = 0;
+  uint64_t recovered_ = 0, dropped_ = 0, t1_dropped_ = 0;
+  uint32_t delivered_bytes_window_ = 0;
 };
 }  // namespace rdpplus::rdpt

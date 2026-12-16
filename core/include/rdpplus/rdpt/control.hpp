@@ -28,11 +28,12 @@ struct Offer {
   std::array<uint8_t, 32> key{};
   uint32_t session = 0;
   bool rfi = false;
+  bool prio = false, t1 = false, deliv = false, swfec = false, hevc = false;
   std::array<uint8_t, 16> relay_token{};
   std::vector<Candidate> relays;  // at most 2 endpoints of the configured relay
 };
 constexpr size_t max_relay_candidates = 2;
-struct Answer { bool rfi = false; };
+struct Answer { bool rfi = false; bool prio = false, t1 = false, deliv = false, swfec = false, hevc = false; };
 
 inline std::string to_hex(const uint8_t* p, size_t n) {
   static const char* digits = "0123456789abcdef";
@@ -87,10 +88,17 @@ inline std::string encode_offer(const Offer& o) {
   std::string s = "rdpt-offer 1\nkey " + to_hex(o.key.data(), o.key.size()) + "\nsession " + std::to_string(o.session) + "\n";
   s += "relay " + to_hex(o.relay_token.data(), o.relay_token.size()) + "\n" + relay_candidate_lines(o.relays);
   if (o.rfi) s += "rfi 1\n";
+  if (o.prio) s += "prio 1\n"; if (o.t1) s += "t1 1\n"; if (o.deliv) s += "deliv 1\n"; if (o.swfec) s += "swfec 1\n"; if (o.hevc) s += "hevc 1\n";
   return s;
 }
 inline std::string encode_answer(bool rfi = true) {
   return "rdpt-answer 1\nrelay 1\n" + std::string(rfi ? "rfi 1\n" : "");
+}
+inline std::string encode_answer(const Answer& a) {
+  std::string s = "rdpt-answer 1\nrelay 1\n";
+  if (a.rfi) s += "rfi 1\n";
+  if (a.prio) s += "prio 1\n"; if (a.t1) s += "t1 1\n"; if (a.deliv) s += "deliv 1\n"; if (a.swfec) s += "swfec 1\n"; if (a.hevc) s += "hevc 1\n";
+  return s;
 }
 
 // Control text is "kind ...\nbody"; kind is the first word of the first line.
@@ -124,6 +132,8 @@ inline std::optional<Offer> decode_offer(const std::string& text) {
     else if (line.rfind("relay ", 0) == 0) { auto t = from_hex(line.substr(6)); if (t && t->size() == 16) { std::copy(t->begin(), t->end(), o.relay_token.begin()); relay = true; } }
     else if (line.rfind("rcand ", 0) == 0) { if (auto c = parse_candidate(line.substr(6)); c && o.relays.size() < max_relay_candidates) o.relays.push_back(*c); }
     else if (line == "rfi 1") { o.rfi = true; }
+    else if (line == "prio 1") o.prio = true; else if (line == "t1 1") o.t1 = true;
+    else if (line == "deliv 1") o.deliv = true; else if (line == "swfec 1") o.swfec = true; else if (line == "hevc 1") o.hevc = true;
     else if (line.rfind("cand ", 0) == 0) return std::nullopt;
   }
   if (!key || !session || !relay || o.relays.empty()) return std::nullopt;
@@ -139,6 +149,8 @@ inline std::optional<Answer> decode_answer(const std::string& text) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line == "relay 1") relay = true;
     else if (line == "rfi 1") a.rfi = true;
+    else if (line == "prio 1") a.prio = true; else if (line == "t1 1") a.t1 = true;
+    else if (line == "deliv 1") a.deliv = true; else if (line == "swfec 1") a.swfec = true; else if (line == "hevc 1") a.hevc = true;
     else if (line.rfind("cand ", 0) == 0 || line.rfind("rcand ", 0) == 0) return std::nullopt;
   }
   return relay ? std::optional<Answer>(a) : std::nullopt;

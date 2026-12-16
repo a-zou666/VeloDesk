@@ -37,7 +37,7 @@ class RdptTransportTest {
         val relays = listOf(RdptControl.Candidate("203.0.113.10", 3478), RdptControl.Candidate("2001:db8::5", 50001))
         val offer = RdptControl.encodeOffer(key, 77, token, relays)
         assertEquals("rdpt-offer 1\nkey " + hex(key) + "\nsession 77\nrelay " + hex(token) +
-            "\nrcand 203.0.113.10 3478\nrcand 2001:db8::5 50001\nrfi 1\n", offer)
+            "\nrcand 203.0.113.10 3478\nrcand 2001:db8::5 50001\nrfi 1\nprio 1\nt1 1\ndeliv 1\nswfec 1\n", offer)
         assertEquals("rdpt-offer", RdptControl.kind(offer))
         assertTrue(RdptControl.decodeAnswer("rdpt-answer 1\nrelay 1\nrfi 1\n")!!.rfi)
         assertFalse(RdptControl.decodeAnswer("rdpt-answer 1\nrelay 1\n")!!.rfi)

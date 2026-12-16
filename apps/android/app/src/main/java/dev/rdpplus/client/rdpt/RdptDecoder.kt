@@ -22,6 +22,9 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
     private var codec: MediaCodec? = null
     private var width = 0
     private var height = 0
+    private var videoCodec = -1
+    @Volatile var lockedCodec: Int = -1
+        private set
     private var errors = 0
     @Volatile var decoded = 0L; private set
     @Volatile var name = "-"; private set
@@ -35,32 +38,47 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
     fun submit(frame: RdptReceiver.Frame) {
         if (!decodeGate.offer(frame)) wantKey()
     }
+    @Synchronized fun lockCodec(codecType: Int) {
+        require(codecType in 0..1) { "Unsupported RDPT codec: $codecType" }
+        check(videoCodec < 0 || videoCodec == codecType) { "RDPT codec already configured" }
+        check(lockedCodec < 0 || lockedCodec == codecType) { "RDPT codec already locked" }
+        decodeGate.lockCodec(codecType)
+        lockedCodec = codecType
+    }
     fun close() {
         running = false
-        try { thread.join(1000) } catch (_: InterruptedException) {}
-        release()
-        helper.stopListening(); surface.release(); helper.dispose()
+        if (Thread.currentThread() === thread) return
+        try { thread.join(2000) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
     }
     private fun loop() {
         val info = MediaCodec.BufferInfo()
-        while (running) {
-            val frame = try { decodeGate.poll() } catch (_: InterruptedException) { null }
-            try {
-                drain(info)
-                if (frame != null) feed(frame, info)
-            } catch (e: Exception) {
-                decodeGate.discontinuity(requireIdr = true); release(); wantKey()
-                if (++errors >= 3) { running = false; failed("decoder_${e.javaClass.simpleName}") }
+        try {
+            while (running) {
+                val frame = try { decodeGate.poll() } catch (_: InterruptedException) { null }
+                try {
+                    drain(info)
+                    if (frame != null) feed(frame, info)
+                } catch (e: Exception) {
+                    decodeGate.discontinuity(requireIdr = true); release(); wantKey()
+                    if (++errors >= 3) { running = false; failed("decoder_${e.javaClass.simpleName}") }
+                }
+            }
+        } finally {
+            release()
+            try { helper.stopListening() } finally {
+                try { surface.release() } finally { helper.dispose() }
             }
         }
     }
     private fun feed(frame: RdptReceiver.Frame, info: MediaCodec.BufferInfo) {
         val header = RdptWire.decodeVideoHeader(frame.data) ?: return inputLost()
-        if (!decodeGate.canSubmit(frame.key, header.key, recovery = frame.recovery)) {
+        val expectedCodec = if (lockedCodec >= 0) lockedCodec else videoCodec
+        if (expectedCodec >= 0 && header.codec != expectedCodec) return inputLost()
+        if (!decodeGate.canSubmit(frame.key, header.key, recovery = frame.recovery) || !decodeGate.configureForKey(frame.key, header.key, header.codec, header.width, header.height)) {
             if (frame.key != header.key) wantKey()
             return
         }
-        if (header.key && (codec == null || header.width != width || header.height != height)) configure(header.width, header.height)
+        if (header.key && (codec == null || header.width != width || header.height != height || header.codec != videoCodec)) configure(header.width, header.height, header.codec)
         val c = codec ?: return inputLost()
         var index = c.dequeueInputBuffer(20_000)
         if (index < 0 && (frame.key || frame.recovery)) {
@@ -94,18 +112,19 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
             else if (index == MediaCodec.INFO_TRY_AGAIN_LATER) return
         }
     }
-    private fun configure(w: Int, h: Int) {
+    @Synchronized private fun configure(w: Int, h: Int, codecType: Int) {
         release()
         helper.setTextureSize(w, h)
         var setupCodec: MediaCodec? = null
         try {
-            val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).also { setupCodec = it }
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
+            val mime = if (codecType == 1) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+            val c = MediaCodec.createDecoderByType(mime).also { setupCodec = it }
+            val format = MediaFormat.createVideoFormat(mime, w, h)
             format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(w * h, 1 shl 20))
             format.setInteger(MediaFormat.KEY_PRIORITY, 0)
             val codecName = c.name.lowercase()
             if (Build.VERSION.SDK_INT >= 30) {
-                val caps = c.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                val caps = c.codecInfo.getCapabilitiesForType(mime)
                 if (caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
             }
             // Vendor switches that stop the decoder holding frames back for reordering we never use.
@@ -113,7 +132,7 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
             if ("mtk" in codecName) format.setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
             c.configure(format, surface, null, 0)
             c.start()
-            codec = c; width = w; height = h; name = c.name
+            codec = c; width = w; height = h; videoCodec = codecType; name = c.name
         } catch (error: Exception) {
             if (codec == null) {
                 setupCodec?.let { failedCodec ->

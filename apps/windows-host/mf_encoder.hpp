@@ -16,6 +16,7 @@
 #include "rtc_base/time_utils.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -23,6 +24,7 @@
 #include <deque>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -52,6 +54,14 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   bool is_software() const { return !hardware_; }
   bool fell_back_to_software() const { return fell_back_to_software_; }
   void set_publish_network_stats(bool enabled) { publish_network_stats_ = enabled; }
+  const char* encoder_mode_label() const { return hardware_ ? "mf_hw" : "mf_sw"; }
+  double encode_ms_ewma() const { return encode_ms_ewma_.load(std::memory_order_relaxed); }
+  int recommended_fps_cap() const { const double ewma = encode_ms_ewma_.load(std::memory_order_relaxed); return hardware_ || ewma < 12.0 ? 60 : (ewma > 28.0 ? 24 : (ewma > 20.0 ? 30 : int(init_fps_))); }
+  bool last_frame_droppable() const { return false; }
+  bool last_frame_gdr() const { return false; }
+  static bool temporal_t1_supported() { return false; }
+  bool is_hevc() const { return is_hevc_; }
+  void set_hevc_enabled(bool enabled) { std::lock_guard<std::mutex> lock(hevc_mutex_); if (!session_started_) hevc_requested_ = enabled; }
 
   static bool software_available() {
     const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -104,10 +114,37 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
 
   static bool available() { return hardware_available() || software_available(); }
 
+  static bool hevc_hardware_available() {
+    const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool com_owned = hr_com == S_OK || hr_com == S_FALSE;
+    if (FAILED(hr_com) && hr_com != RPC_E_CHANGED_MODE) return false;
+    const HRESULT hr_mf = MFStartup(MF_VERSION);
+    bool found = false;
+    if (SUCCEEDED(hr_mf)) {
+      MFT_REGISTER_TYPE_INFO out_reg{MFMediaType_Video, MFVideoFormat_HEVC};
+      IMFActivate** acts = nullptr; UINT32 count = 0;
+      if (SUCCEEDED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, nullptr, &out_reg, &acts, &count))) {
+        for (UINT32 i = 0; i < count; ++i) {
+          if (!acts[i]) continue;
+          if (!found) { Microsoft::WRL::ComPtr<IMFTransform> m; found = SUCCEEDED(acts[i]->ActivateObject(IID_PPV_ARGS(&m))); if (found) { m.Reset(); acts[i]->ShutdownObject(); } }
+          acts[i]->Release();
+        }
+        CoTaskMemFree(acts);
+      }
+      MFShutdown();
+    }
+    if (com_owned) CoUninitialize();
+    return found;
+  }
+
   int InitEncode(const webrtc::VideoCodec* codec, const Settings&) override {
     Release();
     if (!codec || codec->width < 2 || codec->height < 2) return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
     codec_ = *codec;
+    // This implementation's output parser and WebRTC metadata are H.264-specific.
+    // Keep the session on H.264 until a complete HEVC output path is available.
+    { std::lock_guard<std::mutex> lock(hevc_mutex_); is_hevc_ = false; session_started_ = true; }
+    encode_ms_ewma_.store(0.0, std::memory_order_relaxed);
     if (publish_network_stats_) network_fps = 240;
 
     const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -147,6 +184,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
 
   int32_t Release() override {
     reset_transform_state();
+    { std::lock_guard<std::mutex> lock(hevc_mutex_); session_started_ = false; is_hevc_ = false; }
     max_qp_update_disabled_ = false;
     if (mf_) { MFShutdown(); mf_ = false; }
     if (com_) { CoUninitialize(); com_ = false; }
@@ -156,6 +194,8 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   int32_t Encode(const webrtc::VideoFrame& frame, const std::vector<webrtc::VideoFrameType>* types) override {
     if (!transform_ || !callback_) return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
     if (paused_) return WEBRTC_VIDEO_CODEC_OK;
+    const auto encode_started = std::chrono::steady_clock::now();
+    struct EncodeTimer { MfH264Encoder* self; std::chrono::steady_clock::time_point start; ~EncodeTimer() { if (!self->hardware_) { const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); const double prev = self->encode_ms_ewma_.load(std::memory_order_relaxed); self->encode_ms_ewma_.store(prev == 0.0 ? ms : prev * 0.85 + ms * 0.15, std::memory_order_relaxed); } } } timer{this, encode_started};
 
     auto i420 = frame.video_frame_buffer()->ToI420();
     if (!i420 || i420->width() != codec_.width || i420->height() != codec_.height) {
@@ -235,6 +275,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     // MFT paces per-frame bits by init_fps_; scale its mean bitrate so reduced fps gets full target/eff_fps bits.
     const uint32_t scaled_bps = uint32_t(std::clamp<uint64_t>(uint64_t(target) * init_fps_ / eff_fps, 100000ULL, 50000000ULL));
     bitrate_ = target;
+    apply_rate_config(scaled_bps, target);
     if (scaled_bps != applied_mft_bps_) {
       if (SUCCEEDED(set_u32(CODECAPI_AVEncCommonMeanBitRate, scaled_bps))) applied_mft_bps_ = scaled_bps;
     }
@@ -262,6 +303,20 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
  private:
   bool max_qp_update_disabled_ = false;
   struct FrameMeta { uint32_t rtp_ts; int64_t capture_ms; int64_t ntp_ms; webrtc::VideoRotation rotation; };
+
+  void apply_rate_config(uint32_t scaled_bps, uint32_t target_bps) {
+    set_u32(CODECAPI_AVEncCommonMaxBitRate,
+            uint32_t(std::min<uint64_t>(50000000ULL, uint64_t(target_bps) * 5 / 4)));
+    // H.264 CODECAPI_AVEncCommonBufferSize is in bytes; scaled_bps / 32 is ~250 ms of VBV.
+    set_u32(CODECAPI_AVEncCommonBufferSize, std::max<uint32_t>(8192, scaled_bps / 32));
+    if (!hardware_) {
+      // Windows CodecAPI: 0 is fastest/lowest complexity; 100 is highest quality/heaviest CPU.
+      // Favor speed under heavy software load or at 1080p+, and sharp text when lightweight.
+      const double encode_ms = encode_ms_ewma_.load(std::memory_order_relaxed);
+      set_u32(CODECAPI_AVEncCommonQualityVsSpeed,
+              encode_ms >= 12.0 || codec_.width >= 1920 || codec_.height >= 1080 ? 30u : 60u);
+    }
+  }
 
   void reset_transform_state() {
     if (transform_) {
@@ -373,15 +428,14 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     }
     if (!in_ok) return false;
 
-    if (FAILED(set_u32(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR))) {
-      set_u32(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_UnconstrainedVBR);
-    }
+    if (FAILED(set_u32(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR)))
+      set_u32(CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_PeakConstrainedVBR);
+    apply_rate_config(applied_mft_bps_, applied_mft_bps_);
     set_bool(CODECAPI_AVLowLatencyMode, true);
     set_bool(CODECAPI_AVEncCommonLowLatency, true);
     if (FAILED(set_u32(CODECAPI_AVEncCommonMeanBitRate, applied_mft_bps_))) return false;
     set_u32(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
     set_u32(CODECAPI_AVEncMPVGOPSize, 300);
-    set_u32(CODECAPI_AVEncCommonQualityVsSpeed, 50);
     set_u32(CODECAPI_AVEncVideoMaxQP, 40);
 
     if (FAILED(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)) ||
@@ -548,14 +602,13 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     out_id_ = 0;
     is_async_ = false;
     hardware_ = false;
+    const unsigned hw_threads = std::thread::hardware_concurrency();
+    const uint32_t workers = std::clamp<uint32_t>(hw_threads ? hw_threads / 2 : 2u, 2u, 6u);
+    set_u32(CODECAPI_AVEncNumWorkerThreads, workers);
     if (!configure_common_types_and_start()) {
       reset_transform_state();
       return false;
     }
-    // Bound software worker threads so pure-CPU encoding does not starve desktop apps.
-    const unsigned hw_threads = std::thread::hardware_concurrency();
-    const uint32_t workers = std::clamp<uint32_t>(hw_threads ? hw_threads / 2 : 2u, 2u, 4u);
-    set_u32(CODECAPI_AVEncNumWorkerThreads, workers);
     std::cout << "ENCODER MediaFoundation Software H264 " << codec_.width << "x" << codec_.height
               << " target=" << fps_ << " threads=" << workers << '\n';
     return true;
@@ -838,4 +891,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   EncoderProgress progress_;
   bool hardware_ = false, is_async_ = false;
   bool pending_key_ = false, fell_back_to_software_ = false;
+  mutable std::mutex hevc_mutex_;
+  bool hevc_requested_ = false, is_hevc_ = false, session_started_ = false;
+  std::atomic<double> encode_ms_ewma_{0.0};
 };

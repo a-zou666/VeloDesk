@@ -10,6 +10,7 @@
 #include <wrl/implements.h>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cmath>
 #include <deque>
 #include <mutex>
@@ -23,7 +24,14 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
   explicit LoopbackAudio(bool synthetic):synthetic_(synthetic){}
   ~LoopbackAudio()override{StopRecording();StopPlayout();}
   int32_t ActiveAudioLayer(AudioLayer* layer)const override{*layer=kDummyAudio;return 0;}
-  int32_t RegisterAudioCallback(webrtc::AudioTransport* callback)override{std::lock_guard lock(callback_mutex_);callback_=callback;return 0;}
+  int32_t RegisterAudioCallback(webrtc::AudioTransport* callback)override{
+    std::lock_guard registration_lock(callback_registration_mutex_);
+    std::unique_lock lock(callback_mutex_);
+    callback_=nullptr;
+    callback_cv_.wait(lock,[this]{return recording_callbacks_in_flight_==0;});
+    callback_=callback;
+    return 0;
+  }
   int32_t Init()override{initialized_=true;return 0;}
   int32_t Terminate()override{StopRecording();StopPlayout();initialized_=false;return 0;}
   bool Initialized()const override{return initialized_;}
@@ -184,9 +192,20 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
     return {};
   }
   void deliver(const std::array<int16_t,960>& stereo){
-    std::lock_guard lock(callback_mutex_);if(!callback_)return;uint32_t level=0;
-    if(stereo_)callback_->RecordedDataIsAvailable(stereo.data(),480,4,2,48000,10,0,0,false,level);
-    else{std::array<int16_t,480> mono;for(size_t i=0;i<480;++i)mono[i]=(int(stereo[i*2])+stereo[i*2+1])/2;callback_->RecordedDataIsAvailable(mono.data(),480,2,1,48000,10,0,0,false,level);}
+    webrtc::AudioTransport* callback=nullptr;
+    {
+      std::lock_guard lock(callback_mutex_);
+      callback=callback_;
+      if(!callback)return;
+      ++recording_callbacks_in_flight_;
+    }
+    uint32_t level=0;
+    if(stereo_)callback->RecordedDataIsAvailable(stereo.data(),480,4,2,48000,10,0,0,false,level);
+    else{std::array<int16_t,480> mono;for(size_t i=0;i<480;++i)mono[i]=(int(stereo[i*2])+stereo[i*2+1])/2;callback->RecordedDataIsAvailable(mono.data(),480,2,1,48000,10,0,0,false,level);}
+    {
+      std::lock_guard lock(callback_mutex_);
+      if(--recording_callbacks_in_flight_==0)callback_cv_.notify_all();
+    }
   }
   void run(){
     struct Timer{Timer(){timeBeginPeriod(1);}~Timer(){timeEndPeriod(1);}} timer;
@@ -277,6 +296,9 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
   bool synthetic_,initialized_=false,play_initialized_=false,record_initialized_=false;
   std::atomic<bool> playing_{false},recording_{false},stereo_{true};
   std::thread thread_,play_thread_;
+  std::mutex callback_registration_mutex_;
   std::mutex callback_mutex_;
+  std::condition_variable callback_cv_;
+  size_t recording_callbacks_in_flight_=0;
   webrtc::AudioTransport* callback_=nullptr;
 };

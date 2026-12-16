@@ -6,7 +6,12 @@ internal object RdptControl {
     /** Pause the original WebRTC desktop until the initial video carrier has been selected. */
     const val STRICT = "rdpt-strict"
     data class Candidate(val ip: String, val port: Int)
-    data class Answer(val rfi: Boolean)
+    data class Answer(val rfi: Boolean, val prio: Boolean = false, val t1: Boolean = false, val deliv: Boolean = false, val swfec: Boolean = false, val hevc: Boolean = false)
+    private fun hasHevcDecoder(): Boolean = try {
+        android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+            !info.isEncoder && info.supportedTypes.any { it.equals(android.media.MediaFormat.MIMETYPE_VIDEO_HEVC, true) }
+        }
+    } catch (_: Throwable) { false }
 
     fun kind(text: String) = text.substringBefore('\n').substringBefore(' ')
     fun hex(p: ByteArray) = p.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
@@ -15,7 +20,8 @@ internal object RdptControl {
         append("rdpt-offer 1\nkey ").append(hex(key)).append("\nsession ").append(session).append('\n')
         append("relay ").append(hex(relayToken)).append('\n')
         for (r in relays.take(RdptRelay.MAX_RELAYS)) append("rcand ").append(r.ip).append(' ').append(r.port).append('\n')
-        append("rfi 1\n")
+        append("rfi 1\nprio 1\nt1 1\ndeliv 1\nswfec 1\n")
+        if (hasHevcDecoder()) append("hevc 1\n")
     }
     private fun plausible(ip: String) = ip.isNotEmpty() && ip.length <= 45 && ip.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == '.' || it == ':' }
     fun parseCandidate(rest: String): Candidate? {
@@ -29,7 +35,8 @@ internal object RdptControl {
         val lines = text.split('\n').map { it.trimEnd('\r') }
         if (lines.firstOrNull() != "rdpt-answer 1" || "relay 1" !in lines ||
             lines.any { it.startsWith("cand ") || it.startsWith("rcand ") }) return null
-        return Answer("rfi 1" in lines)
+        fun enabled(name: String) = "$name 1" in lines
+        return Answer(enabled("rfi"), enabled("prio"), enabled("t1"), enabled("deliv"), enabled("swfec"), enabled("hevc"))
     }
     fun pathLabel(kind: String): String = "抗丢包线路 · " +
         if (kind == "relay4" || kind == "relay6") "经服务器中转" else "连接中"

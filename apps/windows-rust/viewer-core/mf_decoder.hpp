@@ -37,15 +37,29 @@ inline Metrics metrics;
 struct MetricsWindow{std::mutex mutex;Metrics samples;};
 inline void record(std::vector<double>& values,double value,unsigned count){if(values.size()<1024)values.push_back(value);else values[(count-1)%1024]=value;}
 
+inline bool probe_hevc_available(){
+  HRESULT co=CoInitializeEx(nullptr,COINIT_MULTITHREADED);const bool uninit=(co==S_OK||co==S_FALSE);if(FAILED(co)&&co!=RPC_E_CHANGED_MODE)return false;
+  HRESULT startup=MFStartup(MF_VERSION,MFSTARTUP_LITE);if(FAILED(startup)){if(uninit)CoUninitialize();return false;}
+  IMFActivate** activates=nullptr;UINT32 count=0;MFT_REGISTER_TYPE_INFO input{MFMediaType_Video,MFVideoFormat_HEVC};
+  HRESULT hr=MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,MFT_ENUM_FLAG_HARDWARE|MFT_ENUM_FLAG_SORTANDFILTER,&input,nullptr,&activates,&count);bool found=false;
+  if(SUCCEEDED(hr))for(UINT32 i=0;i<count&&!found;++i){ComPtr<IMFTransform> transform;ComPtr<IMFAttributes> attrs;if(SUCCEEDED(activates[i]->ActivateObject(IID_PPV_ARGS(&transform)))&&SUCCEEDED(transform->GetAttributes(&attrs))){UINT32 aware=FALSE;if(SUCCEEDED(attrs->GetUINT32(MF_SA_D3D11_AWARE,&aware))&&aware)found=true;}}
+  if(activates){for(UINT32 i=0;i<count;++i){activates[i]->ShutdownObject();activates[i]->Release();}CoTaskMemFree(activates);}
+  MFShutdown();if(uninit)CoUninitialize();return found;
+}
+
 // Viewer-only synchronous Microsoft H264 MFT with a D3D11 device manager.
 // Software output is an error: the probe must prove DXVA output, not infer it.
 class Decoder final:public webrtc::VideoDecoder {
  public:
+  enum class Codec { h264, hevc };
+  static bool hevc_available(){return probe_hevc_available();}
   explicit Decoder(std::shared_ptr<MetricsWindow> window=nullptr):window_(std::move(window)){}
   ~Decoder() override{Release();}
-  bool Configure(const Settings&) override {Release();configured_=true;return true;}
+  bool Configure(const Settings&) override {Release();configured_=true;codec_locked_=true;return true;}
+  void set_codec(Codec c){if(!codec_locked_&&!transform_)codec_=c;}
+  Codec codec()const{return codec_;}
   int32_t RegisterDecodeCompleteCallback(webrtc::DecodedImageCallback* c) override {callback_=c;return WEBRTC_VIDEO_CODEC_OK;}
-  DecoderInfo GetDecoderInfo()const override{return {"Media Foundation H264 / D3D11",hardware_};}
+  DecoderInfo GetDecoderInfo()const override{return {codec_==Codec::h264?"Media Foundation H264 / D3D11":"Media Foundation HEVC / D3D11",hardware_};}
   int32_t Decode(const webrtc::EncodedImage& image,int64_t)override {
     try {
       if(!configured_||!callback_)return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
@@ -56,16 +70,18 @@ class Decoder final:public webrtc::VideoDecoder {
       // RTP timestamp maps exactly to this sample's output; no FIFO guessing.
       const LONGLONG time=LONGLONG(image.RtpTimestamp())*10000000/90000;
       check(sample->SetSampleTime(time),"SetSampleTime");check(sample->SetSampleDuration(10000000/60),"SetSampleDuration");
-      if(pending_.size()>=64)throw std::runtime_error("H264 decoder output stalled (64 pending samples)");
+      if(pending_.size()>=64)throw std::runtime_error("Video decoder output stalled (64 pending samples)");
       pending_[time]={image.RtpTimestamp(),Clock::now()};
       check(transform_->ProcessInput(0,sample.Get(),0),"ProcessInput");
       output();return WEBRTC_VIDEO_CODEC_OK;
     }catch(const std::exception& e){last_error=e.what();std::cerr<<"MF_DECODER_ERROR "<<last_error<<'\n';return WEBRTC_VIDEO_CODEC_ERROR;}
   }
-  int32_t Release()override {transform_.Reset();manager_.Reset();staging_.Reset();completion_.Reset();context_.Reset();device_.Reset();pending_.clear();hardware_=false;configured_=false;if(com_){CoUninitialize();com_=false;}return WEBRTC_VIDEO_CODEC_OK;}
+  int32_t Release()override {cleanup_open_state();configured_=false;codec_locked_=false;return WEBRTC_VIDEO_CODEC_OK;}
   std::string last_error;
  private:
   void open(){
+    codec_locked_=true;
+    try {
     HRESULT hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);if(hr==S_OK||hr==S_FALSE)com_=true;else if(hr!=RPC_E_CHANGED_MODE)check(hr,"CoInitializeEx");
     ComPtr<IDXGIFactory1> factory;check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"DXGI factory");
     ComPtr<IDXGIAdapter1> adapter;
@@ -74,14 +90,24 @@ class Decoder final:public webrtc::VideoDecoder {
     D3D11_QUERY_DESC completion_desc{D3D11_QUERY_EVENT,0};check(device_->CreateQuery(&completion_desc,&completion_),"completion query");
     ComPtr<ID3D10Multithread> multi;check(device_.As(&multi),"ID3D10Multithread");multi->SetMultithreadProtected(TRUE);
     UINT reset=0;check(MFCreateDXGIDeviceManager(&reset,&manager_),"MFCreateDXGIDeviceManager");check(manager_->ResetDevice(device_.Get(),reset),"ResetDevice");
-    check(CoCreateInstance(CLSID_CMSH264DecoderMFT,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&transform_)),"CMSH264DecoderMFT");
-    ComPtr<IMFAttributes> attributes;check(transform_->GetAttributes(&attributes),"GetAttributes");UINT aware=0;check(attributes->GetUINT32(MF_SA_D3D11_AWARE,&aware),"D3D11 aware");if(!aware)throw std::runtime_error("H264 MFT not D3D11 aware");
+    if(codec_==Codec::h264)check(CoCreateInstance(CLSID_CMSH264DecoderMFT,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&transform_)),"CMSH264DecoderMFT");
+    else {
+      MFT_REGISTER_TYPE_INFO input_info{MFMediaType_Video,MFVideoFormat_HEVC};IMFActivate** activates=nullptr;UINT32 count=0;
+      check(MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER,MFT_ENUM_FLAG_HARDWARE|MFT_ENUM_FLAG_SORTANDFILTER,&input_info,nullptr,&activates,&count),"Enumerate hardware HEVC decoders");
+      HRESULT activation_error=MF_E_TOPO_CODEC_NOT_FOUND;
+      for(UINT32 i=0;i<count&&!transform_;++i){ComPtr<IMFTransform> candidate;HRESULT candidate_hr=activates[i]->ActivateObject(IID_PPV_ARGS(&candidate));if(SUCCEEDED(candidate_hr)){ComPtr<IMFAttributes> candidate_attrs;UINT32 aware=FALSE;candidate_hr=candidate->GetAttributes(&candidate_attrs);if(SUCCEEDED(candidate_hr))candidate_hr=candidate_attrs->GetUINT32(MF_SA_D3D11_AWARE,&aware);if(SUCCEEDED(candidate_hr)&&aware){transform_=candidate;active_hevc_=activates[i];break;}candidate_hr=MF_E_UNSUPPORTED_D3D_TYPE;}activation_error=candidate_hr;}
+      for(UINT32 i=0;i<count;++i){if(!active_hevc_||active_hevc_.Get()!=activates[i])activates[i]->ShutdownObject();activates[i]->Release();}CoTaskMemFree(activates);
+      if(!transform_)check(activation_error,"No D3D11-aware hardware HEVC decoder");
+    }
+    ComPtr<IMFAttributes> attributes;check(transform_->GetAttributes(&attributes),"GetAttributes");UINT aware=0;check(attributes->GetUINT32(MF_SA_D3D11_AWARE,&aware),"D3D11 aware");if(!aware)throw std::runtime_error(codec_==Codec::h264?"H264 MFT not D3D11 aware":"HEVC MFT not D3D11 aware");
     check(attributes->SetUINT32(MF_LOW_LATENCY,TRUE),"MF_LOW_LATENCY");
     check(transform_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,reinterpret_cast<ULONG_PTR>(manager_.Get())),"SET_D3D_MANAGER");
-    ComPtr<IMFMediaType> input;check(MFCreateMediaType(&input),"input media type");check(input->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Video),"input major");check(input->SetGUID(MF_MT_SUBTYPE,MFVideoFormat_H264),"input H264");check(input->SetUINT32(MF_MT_INTERLACE_MODE,MFVideoInterlace_Progressive),"input progressive");
-    check(transform_->SetInputType(0,input.Get(),0),"SetInputType H264");
+    ComPtr<IMFMediaType> input;check(MFCreateMediaType(&input),"input media type");check(input->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Video),"input major");check(input->SetGUID(MF_MT_SUBTYPE,codec_==Codec::h264?MFVideoFormat_H264:MFVideoFormat_HEVC),"input video subtype");check(input->SetUINT32(MF_MT_INTERLACE_MODE,MFVideoInterlace_Progressive),"input progressive");
+    check(transform_->SetInputType(0,input.Get(),0),"SetInputType video");
     check(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0),"BEGIN_STREAMING");check(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0),"START_OF_STREAM");
+    } catch (...) { cleanup_open_state(); throw; }
   }
+  void cleanup_open_state(){transform_.Reset();if(active_hevc_){active_hevc_->ShutdownObject();active_hevc_.Reset();}manager_.Reset();staging_.Reset();completion_.Reset();context_.Reset();device_.Reset();pending_.clear();hardware_=false;if(com_){CoUninitialize();com_=false;}}
   void select_output(){
     for(DWORD i=0;;++i){ComPtr<IMFMediaType> type;HRESULT hr=transform_->GetOutputAvailableType(0,i,&type);if(hr==MF_E_NO_MORE_TYPES)throw std::runtime_error("No NV12 output type");check(hr,"GetOutputAvailableType");GUID subtype{};check(type->GetGUID(MF_MT_SUBTYPE,&subtype),"output subtype");if(subtype!=MFVideoFormat_NV12)continue;
       check(transform_->SetOutputType(0,type.Get(),0),"SetOutputType NV12");check(MFGetAttributeSize(type.Get(),MF_MT_FRAME_SIZE,&width_,&height_),"output size");MFVideoArea aperture{};UINT32 aperture_size=0;HRESULT aperture_result=type->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE,reinterpret_cast<UINT8*>(&aperture),sizeof(aperture),&aperture_size);crop_x_=crop_y_=0;if(aperture_result!=MF_E_ATTRIBUTENOTFOUND){check(aperture_result,"display aperture");if(aperture_size!=sizeof(aperture)||aperture.OffsetX.fract||aperture.OffsetY.fract||aperture.OffsetX.value<0||aperture.OffsetY.value<0||aperture.OffsetX.value%2||aperture.OffsetY.value%2||aperture.Area.cx<=0||aperture.Area.cy<=0||UINT(aperture.OffsetX.value+aperture.Area.cx)>width_||UINT(aperture.OffsetY.value+aperture.Area.cy)>height_)throw std::runtime_error("Invalid NV12 display aperture");crop_x_=aperture.OffsetX.value;crop_y_=aperture.OffsetY.value;width_=aperture.Area.cx;height_=aperture.Area.cy;}std::cout<<"MF_VISIBLE_SIZE "<<width_<<"x"<<height_<<"\n";return;}
@@ -107,8 +133,8 @@ class Decoder final:public webrtc::VideoDecoder {
   }
   std::shared_ptr<MetricsWindow> window_;
   webrtc::DecodedImageCallback* callback_=nullptr;
-  ComPtr<IMFTransform> transform_;ComPtr<IMFDXGIDeviceManager> manager_;ComPtr<ID3D11Device> device_;ComPtr<ID3D11DeviceContext> context_;ComPtr<ID3D11Texture2D> staging_;ComPtr<ID3D11Query> completion_;
-  UINT crop_x_=0,crop_y_=0,width_=0,height_=0,stage_width_=0,stage_height_=0;bool com_=false,configured_=false,hardware_=false;
+  ComPtr<IMFTransform> transform_;ComPtr<IMFActivate> active_hevc_;ComPtr<IMFDXGIDeviceManager> manager_;ComPtr<ID3D11Device> device_;ComPtr<ID3D11DeviceContext> context_;ComPtr<ID3D11Texture2D> staging_;ComPtr<ID3D11Query> completion_;
+  UINT crop_x_=0,crop_y_=0,width_=0,height_=0,stage_width_=0,stage_height_=0;bool com_=false,configured_=false,hardware_=false,codec_locked_=false;Codec codec_=Codec::h264;
   std::map<LONGLONG,std::pair<uint32_t,Clock::time_point>> pending_;
 };
 class Factory final:public webrtc::VideoDecoderFactory {

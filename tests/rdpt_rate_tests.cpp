@@ -211,6 +211,11 @@ void sustained_loss_probes_then_distinguishes_random_loss_from_a_policer() {
   CHECK(policer.policer_cap() > 250000);
   CHECK(policer.policer_cap() < policer_pre_probe);
   CHECK(std::string(policer.state()) == "policer_cap");
+  // A confirmed capacity cap is time bounded; later clean delivery restores probing.
+  for (int64_t now = 3500000; now <= 50000000; now += 100000)
+    policer.on_feedback(now, 0, 0.0, 0.0);
+  CHECK(policer.policer_cap() == 0);
+  CHECK(policer.rate() > 250000);
 }
 
 
@@ -279,6 +284,23 @@ void policer_severe_loss_descends_without_restoring_cause() {
 }  // namespace
 
 int main() {
+  {
+    RateController fast(10'000'000, 250'000, 24'000'000);
+    bool converged = false;
+    for (int64_t t = 0; t <= 400'000; t += 50'000) {
+      fast.on_feedback(t, 0, .20, .20, true, 4'000'000);
+      if (fast.rate() <= 8'000'000) { converged = true; break; }
+    }
+    CHECK(converged);
+    RateController wireless(10'000'000, 250'000, 24'000'000);
+    for (int64_t t = 0; t <= 400'000; t += 50'000)
+      wireless.on_feedback(t, 0, .20, .20, true, 10'000'000);
+    CHECK(wireless.rate() >= 9'500'000);
+    RateController no_delivery(10'000'000, 250'000, 24'000'000);
+    for (int64_t t = 0; t <= 400'000; t += 50'000)
+      no_delivery.on_feedback(t, 0, .20, .20, true, 0);
+    CHECK(no_delivery.rate() >= 9'500'000);
+  }
   // Absolute monotonic timestamps and gaps between samples must not amplify one update.
   RateController rc(10000000, 250000, 24000000);
   const int64_t start = 86'400'000'000;

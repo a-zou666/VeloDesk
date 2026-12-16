@@ -17,12 +17,13 @@ internal class RdptCrypto(key: ByteArray) {
         const val OVERHEAD = HEADER + TAG
         const val TO_CLIENT = 1
         const val TO_HOST = 2
-        fun head(direction: Int, counter: Long) = ByteArray(HEADER).also { h ->
-            h[0] = MAGIC.toByte(); h[1] = direction.toByte()
+        fun head(direction: Int, counter: Long, priority: Int = 0) = ByteArray(HEADER).also { h ->
+            require(priority in 0..3 && direction in 1..2)
+            h[0] = MAGIC.toByte(); h[1] = ((priority shl 6) or (direction and 3)).toByte()
             for (i in 0 until 8) h[2 + i] = (counter ushr (8 * i)).toByte()
         }
         fun nonce(direction: Int, counter: Long) = ByteArray(12).also { n ->
-            n[0] = direction.toByte()
+            n[0] = (direction and 3).toByte()
             for (i in 0 until 8) n[4 + i] = (counter ushr (8 * i)).toByte()
         }
     }
@@ -31,25 +32,27 @@ internal class RdptCrypto(key: ByteArray) {
     private val encrypt = Cipher.getInstance("AES/GCM/NoPadding")
     private val decrypt = Cipher.getInstance("AES/GCM/NoPadding")
 
-    fun seal(direction: Int, counter: Long, plain: ByteArray, n: Int = plain.size): ByteArray {
-        val head = head(direction, counter)
+    fun seal(direction: Int, counter: Long, plain: ByteArray, n: Int = plain.size, priority: Int = 0): ByteArray {
+        val head = head(direction, counter, priority)
         encrypt.init(Cipher.ENCRYPT_MODE, spec, GCMParameterSpec(TAG * 8, nonce(direction, counter)))
         encrypt.updateAAD(head)
         val body = encrypt.doFinal(plain, 0, n)
         return head + body
     }
-    class Opened(val direction: Int, val counter: Long, val plain: ByteArray)
+    class Opened(val direction: Int, val counter: Long, val plain: ByteArray, val priority: Int = 0)
     /** Null unless the tag verifies; the caller checks direction and replay. */
     fun open(p: ByteArray, n: Int): Opened? {
         if (n < OVERHEAD || (p[0].toInt() and 0xFF) != MAGIC) return null
-        val direction = p[1].toInt() and 0xFF
-        if (direction != TO_CLIENT && direction != TO_HOST) return null
+        val rawDirByte = p[1].toInt() and 0xFF
+        val direction = rawDirByte and 0x03
+        val priority = (rawDirByte ushr 6) and 0x03
+        if ((rawDirByte and 0x3C) != 0 || direction != TO_CLIENT && direction != TO_HOST) return null
         var counter = 0L
         for (i in 0 until 8) counter = counter or ((p[2 + i].toLong() and 0xFF) shl (8 * i))
         return try {
             decrypt.init(Cipher.DECRYPT_MODE, spec, GCMParameterSpec(TAG * 8, nonce(direction, counter)))
             decrypt.updateAAD(p, 0, HEADER)
-            Opened(direction, counter, decrypt.doFinal(p, HEADER, n - HEADER))
+            Opened(direction, counter, decrypt.doFinal(p, HEADER, n - HEADER), priority)
         } catch (_: java.security.GeneralSecurityException) { null }
     }
 }
@@ -60,11 +63,16 @@ internal class ReplayWindow {
     private val bits = LongArray((SIZE / 64).toInt())
     private var top = 0L
     private var any = false
-    fun check(c: Long): Boolean = !any || java.lang.Long.compareUnsigned(c, top) > 0 || (top - c < SIZE && !bit(c))
+    fun check(c: Long): Boolean = !any || java.lang.Long.compareUnsigned(c, top) > 0 ||
+        (java.lang.Long.compareUnsigned(top - c, SIZE) < 0 && !bit(c))
     fun accept(c: Long) {
         if (!any) { any = true; top = c; bits.fill(0); set(c); return }
         if (java.lang.Long.compareUnsigned(c, top) > 0) {
-            if (c - top >= SIZE) bits.fill(0) else { var i = top + 1; while (i <= c) { clear(i); i++ } }
+            val delta = c - top
+            if (java.lang.Long.compareUnsigned(delta, SIZE) >= 0) bits.fill(0) else {
+                var i = 1L
+                while (java.lang.Long.compareUnsigned(i, delta) <= 0) { clear(top + i); i++ }
+            }
             top = c
         }
         set(c)

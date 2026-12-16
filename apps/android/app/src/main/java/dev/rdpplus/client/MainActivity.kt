@@ -915,7 +915,12 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         layoutDesktop()
         inputSurface.setOnTouchListener { _, event ->
             if (event.actionMasked==MotionEvent.ACTION_DOWN && ui.consumeStatusTap()) return@setOnTouchListener true
-            if (epoch == 0L) false else if (PointerRouting.isMouseSource(event.source)) mouse(event,false,"surface-touch") else if (!event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) false else if (viewing(event)) true else if (touchpadMode) { pointerDiagnostics.touch();touchpad(event) } else if (touchSupported) {
+            if (epoch == 0L) false else if (PointerRouting.isMouseSource(event.source)) mouse(event,false,"surface-touch") else if (!event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) false else {
+                if (!touchSupported && event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+                    main.removeCallbacks(fallbackLongPress)
+                    directTapEligible = false
+                }
+                if (viewing(event)) true else if (touchpadMode) { pointerDiagnostics.touch();touchpad(event) } else if (touchSupported) {
                 pointerDiagnostics.touch();useTouchPointer()
                 beginDirectTap(event)
                 if (::cursor.isInitialized) { cursor.visible = false; drawCursor() }
@@ -952,7 +957,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 }
                 finishDirectTap(event)
                 true
-            } else {
+                } else {
                 pointerDiagnostics.touch();useTouchPointer()
                 if (!phoneKeyboardOpen) surface.requestFocus()
                 beginDirectTap(event)
@@ -980,6 +985,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                         finishDirectTap(event);directTouchActive=false;fallbackDragging=false
                     }
                 };true
+                }
             }
         }
         surface.setOnCapturedPointerListener { _, event -> if (surface.hasPointerCapture()) mouse(event,true,"captured-pointer") else false }
