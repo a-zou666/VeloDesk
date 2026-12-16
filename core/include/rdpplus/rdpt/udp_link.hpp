@@ -165,6 +165,7 @@ class UdpLink {
  private:
   struct Endpoint { sockaddr_in6 address; bool bound = false, paired = false; };
   bool raw_send(const uint8_t* p, size_t n, const sockaddr_in6& to) {
+    if (n > size_t(INT_MAX)) return false;
     return sendto(socket_, reinterpret_cast<const char*>(p), int(n), 0,
                   reinterpret_cast<const sockaddr*>(&to), sizeof(to)) == int(n);
   }

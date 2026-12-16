@@ -79,6 +79,7 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
           path_ = link_.path_kind();
           hooks_.event("RDPT_PATH " + path_ + " rtt_ms=" + std::to_string(int(link_.rtt_ms())));
           streaming_ = true;
+          starting_ms_ = now;
           state_ = State::starting;
           if (!hooks_.send("rdpt-start")) { stop("channel", false); return; }
         } else if (now - started_ms_ > 5000) { stop("no_path", true); return; }
@@ -88,7 +89,7 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
       case State::starting: {
         const int64_t heard = link_.last_heard_us();
         const bool media_progress = heard && rdpplus::rdpt::link_now_us() - heard < 500000;
-        if (now - started_ms_ > (media_progress ? 6000 : 4500)) { stop("no_video", true); return; }
+        if (now - starting_ms_ > (media_progress ? 6000 : 4500)) { stop("no_video", true); return; }
         break;
       }
       case State::active: break;  // stalls are judged below: suspect after 2.5 s, stopped after 15 s
@@ -298,7 +299,7 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
   std::atomic<bool> running_{false}, streaming_{false}, first_shown_{false}, decoder_failed_{false}, key_wanted_{false};
   State state_ = State::offered;
   std::string reason_, path_ = "-";
-  int64_t started_ms_ = 0, active_at_ms_ = 0, active_for_ms_ = 0, suspect_since_ = 0, last_key_ask_ms_ = 0;
+  int64_t started_ms_ = 0, starting_ms_ = 0, active_at_ms_ = 0, active_for_ms_ = 0, suspect_since_ = 0, last_key_ask_ms_ = 0;
   std::deque<int64_t> recovery_times_;
   uint64_t last_recovery_frames_ = 0;
   bool suspect_ = false,host_active_notified_=false;

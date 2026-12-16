@@ -41,7 +41,25 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     private var phoneKeyboardOpen = false
     private var imeWasVisible = false
     private var keyboardAnchorY = 0f
-    private var touchpadMode = true
+    private var touchpadMode = false
+    private val imeController = AutoImeController()
+    private var hardwareKeyboard = false
+    private var lastTapRemoteY = 0f
+    private var directTapDownAt = 0L
+    private var directTapDownX = 0f
+    private var directTapDownY = 0f
+    private var directTapEligible = false
+    private var fallbackLongPressed = false
+    private var fallbackDragging = false
+    private val fallbackLongPress = Runnable {
+        if (directTapEligible && !fallbackDragging && epoch != 0L) {
+            fallbackLongPressed = true
+            directTapEligible = false
+            locate(directTapDownX, directTapDownY)
+            button(1, true); button(1, false)
+            inputSurface.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        }
+    }
     private var touchDragging = false
     private var touchLastX = 0f
     private var touchLastY = 0f
@@ -245,13 +263,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         ui.keyboardPanel.onClose = { releaseCapture(); ui.showKeyboard(false) }
         ui.phoneKeyboard.setOnClickListener {
             if (!textSupported) Toast.makeText(this,"请先更新电脑端以使用手机键盘",Toast.LENGTH_SHORT).show()
-            else if (phoneKeyboardOpen) closePhoneKeyboard() else {
-                releaseCapture(); keyboardAnchorY=y; ui.showKeyboard(false); ui.showMouse(false); ui.showTools(false)
-                phoneKeyboardOpen=true; ui.phoneKeyboard.text="收起手机键盘"
-                ui.ime.requestFocus()
-                (getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).showSoftInput(ui.ime,android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
-                ui.root.requestApplyInsets(); layoutDesktop(); drawCursor()
-            }
+            else if (phoneKeyboardOpen) closePhoneKeyboard() else openPhoneKeyboard(auto = false)
         }
         ui.ime.onText = { text ->
             if (epoch != 0L && textSupported) {
@@ -414,6 +426,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 val imeVisible = insets.isVisible(WindowInsets.Type.ime())
                 val imeClosed=phoneKeyboardOpen && imeWasVisible && !imeVisible
                 if (imeClosed) {
+                    imeController.onImeClosedExternally(android.os.SystemClock.uptimeMillis())
                     phoneKeyboardOpen=false; ui.phoneKeyboard.text="手机键盘"
                     if (::surface.isInitialized && epoch!=0L) surface.requestFocus()
                 }
@@ -504,8 +517,20 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     }
     private fun leaveSession(reason:String) { disconnect(reason);finish() }
     private fun surfaceCapture() = ::surface.isInitialized && surface.hasPointerCapture()
-    private fun closePhoneKeyboard() {
+    private fun openPhoneKeyboard(auto: Boolean) {
+        if (!::ui.isInitialized || !textSupported || hardwareKeyboard) return
+        if (!auto) imeController.onManualKeyboardToggle(true)
+        releaseCapture(); keyboardAnchorY=if (auto) lastTapRemoteY else y
+        ui.showKeyboard(false); ui.showMouse(false); ui.showTools(false)
+        phoneKeyboardOpen=true; ui.phoneKeyboard.text="收起手机键盘"
+        ui.ime.requestFocus()
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+            .showSoftInput(ui.ime, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+        ui.root.requestApplyInsets(); layoutDesktop(); drawCursor()
+    }
+    private fun closePhoneKeyboard(manual: Boolean = true) {
         if (!::ui.isInitialized) return
+        if (manual) imeController.onManualKeyboardToggle(false)
         phoneKeyboardOpen=false; imeWasVisible=false; ui.phoneKeyboard.text="手机键盘"
         (getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager).hideSoftInputFromWindow(ui.ime.windowToken,0)
         ui.ime.clearFocus(); ui.setImeHeight(0)
@@ -671,6 +696,37 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             else -> super.onBackPressed()
         }
     }
+    private fun beginDirectTap(event: MotionEvent) {
+        if (event.actionMasked != MotionEvent.ACTION_DOWN) return
+        directTapDownAt = event.eventTime
+        directTapDownX = event.x; directTapDownY = event.y
+        directTapEligible = true; fallbackLongPressed = false; fallbackDragging = false
+    }
+
+    private fun finishDirectTap(event: MotionEvent) {
+        if (event.actionMasked == MotionEvent.ACTION_CANCEL || event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+            directTapEligible = false
+            main.removeCallbacks(fallbackLongPress)
+            return
+        }
+        if (event.actionMasked != MotionEvent.ACTION_UP) return
+        main.removeCallbacks(fallbackLongPress)
+        val distance = kotlin.math.hypot((event.x - directTapDownX).toDouble(), (event.y - directTapDownY).toDouble())
+        val duration = event.eventTime - directTapDownAt
+        if (directTapEligible && event.pointerCount == 1 && distance < 24f * resources.displayMetrics.density && duration < 450L) {
+            val rect = geometry()
+            if (rect.contains(event.x, event.y)) {
+                lastTapRemoteY = rect.remoteY(event.y)
+                when (imeController.onDirectTap(event.eventTime)) {
+                    AutoImeController.Action.SHOW_IME -> { keyboardAnchorY = lastTapRemoteY; openPhoneKeyboard(auto = true) }
+                    AutoImeController.Action.HIDE_IME -> closePhoneKeyboard(manual = false)
+                    AutoImeController.Action.NONE -> {}
+                }
+            }
+        }
+        directTapEligible = false
+    }
+
     private fun touchpad(event: MotionEvent): Boolean {
         scrollDiagnostics.touch(event.pointerCount)
         useTouchPointer()
@@ -748,6 +804,10 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         val active=zoomViewing || viewingGesture || (!touchpadMode && !touchSupported && (event.pointerCount>=2 ||
             desktopTransform.mode==DesktopDisplayMode.FILL || desktopTransform.zoom!=1f))
         if(!active)return false
+        if (!touchSupported) {
+            main.removeCallbacks(fallbackLongPress)
+            directTapEligible = false
+        }
         if(!viewingGesture) {
             if(directTouchActive){button(0,false);directTouchActive=false}
             cancelDirectTouch();cancelTouchGesture();stopTouchScroll();viewingGesture=true
@@ -857,6 +917,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             if (event.actionMasked==MotionEvent.ACTION_DOWN && ui.consumeStatusTap()) return@setOnTouchListener true
             if (epoch == 0L) false else if (PointerRouting.isMouseSource(event.source)) mouse(event,false,"surface-touch") else if (!event.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)) false else if (viewing(event)) true else if (touchpadMode) { pointerDiagnostics.touch();touchpad(event) } else if (touchSupported) {
                 pointerDiagnostics.touch();useTouchPointer()
+                beginDirectTap(event)
                 if (::cursor.isInitialized) { cursor.visible = false; drawCursor() }
                 if (!phoneKeyboardOpen) surface.requestFocus()
                 val rect = geometry()
@@ -889,18 +950,35 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                         }
                     }
                 }
+                finishDirectTap(event)
                 true
             } else {
                 pointerDiagnostics.touch();useTouchPointer()
                 if (!phoneKeyboardOpen) surface.requestFocus()
-                if (event.actionMasked == MotionEvent.ACTION_CANCEL) { releaseKeys();directTouchActive=false;return@setOnTouchListener true }
-                if (event.actionMasked == MotionEvent.ACTION_DOWN) directTouchActive = geometry().contains(event.x, event.y)
+                beginDirectTap(event)
+                if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                    main.removeCallbacks(fallbackLongPress); releaseKeys();directTouchActive=false;directTapEligible=false
+                    return@setOnTouchListener true
+                }
+                if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) finishDirectTap(event)
+                if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                    directTouchActive = geometry().contains(event.x, event.y)
+                    if (directTouchActive) main.postDelayed(fallbackLongPress, ViewConfiguration.getLongPressTimeout().toLong())
+                }
                 if (!directTouchActive) return@setOnTouchListener true
                 locate(event.x,event.y)
                 when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> button(0,true)
-                    MotionEvent.ACTION_MOVE -> move()
-                    MotionEvent.ACTION_UP -> { button(0,false); directTouchActive=false }
+                    MotionEvent.ACTION_MOVE -> {
+                        if (directTapEligible && kotlin.math.hypot((event.x-directTapDownX).toDouble(),(event.y-directTapDownY).toDouble()) >= ViewConfiguration.get(this).scaledTouchSlop) {
+                            directTapEligible=false; fallbackDragging=true; main.removeCallbacks(fallbackLongPress); button(0,true)
+                        }
+                        if (fallbackDragging) move()
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        if (fallbackDragging) button(0,false)
+                        else if (!fallbackLongPressed && directTapEligible && event.eventTime-directTapDownAt < 450L) { button(0,true); button(0,false) }
+                        finishDirectTap(event);directTouchActive=false;fallbackDragging=false
+                    }
                 };true
             }
         }
@@ -1157,6 +1235,12 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 val capabilities=message.payload.short.toInt()
                 textSupported = capabilities and 1 != 0
                 touchSupported = capabilities and Wire.CAPABILITY_TOUCH != 0
+                val textEditable = capabilities and Wire.CAPABILITY_TEXT_EDITABLE != 0
+                when (imeController.onHostFocusUpdate(textSupported, textEditable, hardwareKeyboard, android.os.SystemClock.uptimeMillis())) {
+                    AutoImeController.Action.SHOW_IME -> { keyboardAnchorY = lastTapRemoteY; openPhoneKeyboard(auto = true) }
+                    AutoImeController.Action.HIDE_IME -> closePhoneKeyboard(manual = false)
+                    AutoImeController.Action.NONE -> {}
+                }
                 ui.capabilities(textSupported,capabilities and 2 != 0)
                 if(capabilities and 2 != 0)session?.enableClipboardCapability()
                 if(capabilities and Wire.CAPABILITY_POINTER != 0)session?.enablePointerCapability(epoch)
@@ -1251,6 +1335,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     private fun refreshHardware() {
         if (!::ui.isInitialized) return
         val (mouse, keyboard) = HardwareInput.scan()
+        hardwareKeyboard = keyboard
         ui.setHardware(mouse, keyboard)
     }
     private fun connectionFailed(reason: String) {
@@ -1303,7 +1388,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         viewingGesture=false;zoomViewing=false;desktopTransform.reset();ui.selected(ui.zoomView,false)
         keyOnce.clear()
         clipboardSync?.stop();clipboardSync=null
-        textSupported=false; touchSupported=false; directTouch.clear(); clearPendingTouchMove(); closePhoneKeyboard()
+        textSupported=false; touchSupported=false; imeController.reset(); directTouch.clear(); clearPendingTouchMove(); closePhoneKeyboard(manual = false)
         cursorSubscribed=false;cursorImages.clear();pointerIconCache=null
         if (::cursor.isInitialized) cursor.setImage(null)
         wheelX=0f;wheelY=0f;heldKeys.clear();touchDragging=false;updateWinButton()

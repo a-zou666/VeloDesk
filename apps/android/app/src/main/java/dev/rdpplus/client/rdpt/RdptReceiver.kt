@@ -173,7 +173,7 @@ internal class RdptReceiver(private val session: Long) {
                 // Dependent P frames can arrive while a large first key is still in flight.
                 // They cannot be decoded before this key, so their presence must not cancel
                 // the key-frame progress window. Only a complete replacement can bypass it.
-                val progressing = (pf.key && keyNeeded || pf.recovery && recoveryNeeded) &&
+                val progressing = (pf.key || pf.recovery) && (keyNeeded || recoveryNeeded) &&
                     nowUs - pf.firstUs < 1_000_000L && nowUs - pf.lastUs <= limitUs
                 if (!progressing && nowUs - pf.firstUs > limitUs) { requestRepair(nowUs); droppedFrames++; drop(next); continue }
                 return

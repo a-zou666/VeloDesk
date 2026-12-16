@@ -13,7 +13,7 @@ pub fn key(action:&str,target:&str)->String {
     match action {
         "login"|"register"|"logout"=>"account".into(),
         "share"|"stop"|"rotate-code"=>"share".into(),
-        "saved"|"owned"|"revoke"|"grant-revoke"|"forget"=>format!("{action}:{target}"),
+        "saved"|"owned"|"revoke"|"grant-revoke"|"forget"|"delete-device"|"rename-device"=>format!("{action}:{target}"),
         other=>other.to_owned(),
     }
 }

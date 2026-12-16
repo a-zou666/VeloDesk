@@ -67,6 +67,7 @@
 #include "nvenc_encoder.hpp"
 #include "fec_controller.hpp"
 #include "log_prefix.hpp"
+#include "ime_focus.hpp"
 
 using namespace std::chrono_literals;
 namespace rp = rdpplus;
@@ -507,14 +508,16 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
             image.id=rp::cursor_id(image);auto chunks=rp::cursor_image_payloads(image);for(auto& c:chunks)send(rp::Type::cursor_image,c);
             cursor_cache_.insert(image.id);cursor_selected_=image.id;std::cout<<"TEST_CURSOR_IMAGE id="<<image.id<<" chunks="<<chunks.size()<<'\n';
           }
-          std::vector<uint8_t> p;rp::put(p,input_sequence_.last(),8);rp::put(p,test_x_,4);rp::put(p,test_y_,4);rp::put(p,0,1);rp::put(p,1,1);rp::put(p,capabilities_,2);send_cursor(p);return;
+          auto caps=cursor_capabilities_with_focus(capabilities_,ime_focus_detector_.editable(0));
+          std::vector<uint8_t> p;rp::put(p,input_sequence_.last(),8);rp::put(p,test_x_,4);rp::put(p,test_y_,4);rp::put(p,0,1);rp::put(p,1,1);rp::put(p,caps,2);send_cursor(p);return;
         }
         CURSORINFO ci{sizeof(ci)};if(GetCursorInfo(&ci)){
           uint8_t shape=0;if(ci.hCursor==LoadCursor(nullptr,IDC_IBEAM))shape=1;else if(ci.hCursor==LoadCursor(nullptr,IDC_HAND))shape=2;else if(ci.hCursor==LoadCursor(nullptr,IDC_CROSS))shape=3;
           int x=geometry.remote_x(ci.ptScreenPos.x),y=geometry.remote_y(ci.ptScreenPos.y);
           bool visible=(ci.flags&CURSOR_SHOWING)&&!desktop_->cursor_embedded;
           if(cursor_subscribed_&&visible&&ci.hCursor)send_cursor_image(ci.hCursor,geometry);
-          std::vector<uint8_t> p;rp::put(p,input_sequence_.last(),8);rp::put(p,uint32_t(x),4);rp::put(p,uint32_t(y),4);rp::put(p,shape,1);rp::put(p,visible?1:0,1);rp::put(p,capabilities_,2);send_cursor(p);
+          auto caps=cursor_capabilities_with_focus(capabilities_,ime_focus_detector_.editable(shape));
+          std::vector<uint8_t> p;rp::put(p,input_sequence_.last(),8);rp::put(p,uint32_t(x),4);rp::put(p,uint32_t(y),4);rp::put(p,shape,1);rp::put(p,visible?1:0,1);rp::put(p,caps,2);send_cursor(p);
         }
       }
     }
@@ -534,6 +537,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     // Either channel proves the client is alive; the copy that arrives second is dropped.
     last_received_=now_ms();silence_released_=false;if(arrival==rp::InputSequence::Arrival::duplicate)return;
     auto p=msg->payload;
+    if(msg->type==rp::Type::key||msg->type==rp::Type::touch||(msg->type==rp::Type::button&&p.size()>9&&p[9]==0))ime_focus_detector_.recheck();
     // Record into a virtual desktop only. Return before every OS input path.
     if(media_test_host){
       switch(msg->type){
@@ -892,6 +896,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   uint16_t capabilities_=7|16|128;
 #endif
   TouchInjector touch_injector_;
+  AsyncTextFocusDetector ime_focus_detector_;
   rp::PointerSequence pointer_sequence_;
   webrtc::scoped_refptr<webrtc::DataChannelInterface> pointer_;
   std::vector<uint8_t> cursor_sent_;int64_t cursor_sent_at_=0;

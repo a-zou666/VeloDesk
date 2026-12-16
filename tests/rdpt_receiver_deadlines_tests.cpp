@@ -227,13 +227,20 @@ void rtt_deadline_allows_one_nack_round_trip() {
 
 void stable_large_path_latency_does_not_mark_frames_stale() {
   Receiver receiver(7);
+  QueueDelay delay;
   constexpr int64_t path_offset_us = 30'000'000;
   for (uint32_t frame = 0; frame < 20; ++frame) {
     const int64_t capture_us = int64_t(frame) * 40'000;
     const int64_t arrival_us = path_offset_us + capture_us + 50'000;
-    auto result = receive(receiver, arrival_us, shard(frame, 100, 0, frame == 0, uint32_t(capture_us / 1000)));
+    auto packet = shard(frame, 100, 0, frame == 0, uint32_t(capture_us / 1000));
+    const auto header = decode_shard(packet.data(), packet.size());
+    CHECK(header);
+    delay.arrival(arrival_us / 1000, header->capture_ms);
+    receiver.set_queue_delay_ms(delay.value());
+    auto result = receive(receiver, arrival_us, packet);
     CHECK(result.size() == 1 && result[0].id == frame);
   }
+  CHECK(delay.value() < 15);
   CHECK(receiver.dropped_frames() == 0);
 }
 }

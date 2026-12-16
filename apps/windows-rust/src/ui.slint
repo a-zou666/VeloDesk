@@ -149,6 +149,10 @@ component NavItem inherits Rectangle {
     border-width: root.active ? 1px : 0px;
     border-color: #c8ddd4;
     background: root.active ? #e4f0eb : touch.has-hover ? #efe8da : transparent;
+    forward-focus: keyboard;
+    accessible-role: tab;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
     HorizontalLayout {
         padding-left: 8px; padding-right: 10px; spacing: 8px;
         VerticalLayout {
@@ -167,7 +171,13 @@ component NavItem inherits Rectangle {
             horizontal-stretch: 1;
         }
     }
-    touch := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    keyboard := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return { root.clicked(); return accept; }
+            return reject;
+        }
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { keyboard.focus(); root.clicked(); } }
 }
 
 component FullText inherits Text {
@@ -213,6 +223,7 @@ component ComputerRow inherits Rectangle {
             horizontal-stretch: 1; alignment: center; spacing: 2px;
             FullText { text: root.item.name; font-weight: 700; font-size: 13.5px; }
             FullText { text: root.item.state + " · " + root.item.id; color: root.item.online ? #1d6b62 : #7a857e; font-size: 11px; }
+            if root.item.detail != "" : FullText { text: root.item.detail; color: #8d9891; font-size: 10.5px; }
         }
         VerticalLayout {
             alignment: center;
@@ -291,6 +302,7 @@ component QuickConnectCard inherits Card {
     callback resolve();
     callback save-prefs();
     callback choose-recent(string);
+    callback clear-recent();
 
     VerticalLayout {
         padding: root.compact ? 14px : 20px; spacing: root.compact ? 9px : 12px;
@@ -318,7 +330,11 @@ component QuickConnectCard inherits Card {
         if root.feedback != "" : Text { text: root.feedback; wrap: word-wrap; color: root.feedback-error ? #b84231 : #1d6b62; vertical-stretch: 0; }
         if root.recent.length > 0 : VerticalLayout {
             spacing: 6px; vertical-stretch: 0;
-            Text { text: "最近连接（需输入验证码）"; color: #7a857e; font-weight: 600; font-size: 11.5px; }
+            HorizontalLayout {
+                vertical-stretch: 0; spacing: 6px;
+                Text { text: "最近连接（需输入验证码）"; color: #7a857e; font-weight: 600; font-size: 11.5px; horizontal-stretch: 1; vertical-alignment: center; }
+                Action { text: "清空"; min-width: 48px; clicked => { root.clear-recent(); } }
+            }
             HorizontalLayout {
                 spacing: 6px; alignment: stretch;
                 for row in root.recent : Action { full-width: true; text: row.name + " · " + row.at; clicked => { root.choose-recent(row.id); } }
@@ -400,6 +416,8 @@ export component Workbench inherits Window {
     in-out property <bool> code-visible: true;
     in property <bool> viewer-ready: false;
     in-out property <string> modal;
+    in-out property <string> selected-device;
+    in-out property <string> rename-input;
     in-out property <string> username;
     in-out property <string> password;
     in-out property <bool> registering;
@@ -452,18 +470,17 @@ export component Workbench inherits Window {
                 }
                 Rectangle { height: 1px; background: #e7dec9; vertical-stretch: 0; }
                 for item in [
-                    { name: "工作台", short: "工作台", target: 0 },
-                    { name: "本机共享", short: "共享", target: 1 },
-                    { name: "偏好设置", short: "设置", target: 3 }
+                    { name: "设备", short: "设备", target: 0 },
+                    { name: "共享", short: "共享", target: 1 },
+                    { name: "我的", short: "我的", target: 3 }
                 ] : NavItem {
                     text: (root.compact ? item.short : item.name)
                         + (item.target == 0 && root.online-count > 0 ? " · " + root.online-count : "")
                         + (item.target == 1 && root.sharing ? (root.connected ? " · 被控" : " · 开启") : "");
-                    active: root.page == item.target || (item.target == 0 && root.page == 2);
+                    active: root.page == item.target;
                     clicked => { root.page = item.target; }
                 }
                 Rectangle { vertical-stretch: 1; }
-                if !root.compact : QingluMountains { height: 56px; border-radius: 10px; vertical-stretch: 0; }
                 Rectangle { height: 1px; background: #e7dec9; vertical-stretch: 0; }
                 // Fixed-height account card (never stretches vertically)
                 Rectangle {
@@ -503,45 +520,6 @@ export component Workbench inherits Window {
 
             if root.fixture-label != "" : Text { text: root.fixture-label; color: #806230; font-size: 11px; height: 16px; vertical-stretch: 0; }
 
-            // Slim Qinglü Landscape Banner when wide and not ultra-compact
-            if !root.compact && root.wide : Rectangle {
-                vertical-stretch: 0;
-                height: 62px; border-radius: 15px;
-                background: @linear-gradient(100deg, #fcf9f2 0%, #e9f2ed 65%, #ddebe4 100%);
-                border-width: 1px; border-color: #d3e1d9;
-                clip: true;
-                QingluMountains { x: parent.width * 0.44; width: parent.width * 0.56; height: parent.height; }
-                HorizontalLayout {
-                    padding-left: 18px; padding-right: 16px; spacing: 12px;
-                    VerticalLayout {
-                        alignment: center; spacing: 2px; horizontal-stretch: 1;
-                        Text {
-                            text: root.page == 1 ? "本机共享 · 跨屏互助" : root.page == 3 ? "偏好设置 · 画质与网络" : "远控工作台 · 千里江山，咫尺即达";
-                            font-size: 15.5px; font-weight: 700; color: #1e2623;
-                        }
-                        Text {
-                            text: root.page == 1 ? "开启远程协助后，平板或电脑输入设备码与验证码即可加密接入"
-                                : root.page == 3 ? "按需设置默认画质与网络类型"
-                                : "远程连接 · 清晰画质优先";
-                            font-size: 11.5px; color: #5f6c65; overflow: elide;
-                        }
-                    }
-                    VerticalLayout {
-                        alignment: center; horizontal-stretch: 0;
-                        Rectangle {
-                            height: 28px;
-                            width: badge-txt.preferred-width + 32px;
-                            border-radius: 14px; background: #fcf9f2eb; border-width: 1px; border-color: #c8ddd4;
-                            HorizontalLayout {
-                                padding-left: 10px; padding-right: 10px; spacing: 6px;
-                                VerticalLayout { alignment: center; Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: #1f8a65; } }
-                                badge-txt := Text { text: root.online-count > 0 ? root.online-count + " 台在线" : "远程连接"; color: #1d6b62; font-size: 11.5px; font-weight: 600; vertical-alignment: center; }
-                            }
-                        }
-                    }
-                }
-            }
-
             // Wide WorkBench: Left Hero "我的电脑" + Right "快速连接"
             if root.page == 0 && root.wide : HorizontalLayout {
                 vertical-stretch: 1; spacing: 14px;
@@ -567,6 +545,7 @@ export component Workbench inherits Window {
                     resolve => { root.command("resolve", ""); }
                     save-prefs => { root.save-prefs(); }
                     choose-recent(id) => { root.choose-recent(id); }
+                     clear-recent => { root.command("clear-recent", ""); }
                 }
             }
 
@@ -597,18 +576,7 @@ export component Workbench inherits Window {
                         resolve => { root.command("resolve", ""); }
                         save-prefs => { root.save-prefs(); }
                         choose-recent(id) => { root.choose-recent(id); }
-                    }
-                }
-            }
-
-            if root.page == 2 : Card {
-                vertical-stretch: 1;
-                VerticalLayout {
-                    padding: root.compact ? 14px : 20px;
-                    ComputerList {
-                        saved: root.saved; devices: root.devices; viewer-ready: root.viewer-ready; account: root.account; updated: root.updated;
-                        refresh-busy: root.refresh-busy; devices-error: root.devices-error; scroll <=> root.saved-scroll;
-                        act(kind, value) => { root.list-action(kind, value); }
+                         clear-recent => { root.command("clear-recent", ""); }
                     }
                 }
             }
@@ -791,10 +759,30 @@ export component Workbench inherits Window {
                     FullText { text: root.account; }
                     HorizontalLayout { alignment: start; Action { text: "退出登录"; danger: true; enabled: !root.account-busy; reason: "正在处理"; clicked => { root.command("confirm-logout", ""); } } }
                 }
-                if root.modal == "device" : Text { text: root.modal-text; wrap: word-wrap; color: #47544f; }
+                if root.modal == "device" : VerticalLayout {
+                    spacing: 8px;
+                    ScrollView {
+                        vertical-stretch: 1; min-height: 40px;
+                        VerticalLayout {
+                            spacing: 8px;
+                            Text { text: root.modal-text; wrap: word-wrap; color: #47544f; }
+                            Text { text: "设备名称"; color: #47544f; font-size: 12px; }
+                            PaperInput { text <=> root.rename-input; placeholder-text: "设备名称"; }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Action { text: "保存名称"; primary: true; enabled: root.rename-input != "" && !root.busy; clicked => { root.command("rename-device", root.selected-device); } }
+                        Action { text: "复制设备码"; clicked => { root.command("copy-device-id", root.selected-device); } }
+                        Action { text: "删除设备"; danger: true; enabled: !root.confirm-busy; clicked => { root.command("confirm-delete-device", root.selected-device); } }
+                    }
+                }
                 if root.modal == "saved" : VerticalLayout {
                     spacing: 8px;
-                    Text { text: root.modal-text; wrap: word-wrap; color: #47544f; }
+                    ScrollView {
+                        vertical-stretch: 1; min-height: 40px;
+                        VerticalLayout { Text { text: root.modal-text; wrap: word-wrap; color: #47544f; } }
+                    }
                     HorizontalLayout {
                         spacing: 8px;
                         Action { text: "从列表移除"; enabled: !root.confirm-busy; reason: "正在处理"; clicked => { root.command("confirm-forget", root.selected-grant); } }
@@ -816,7 +804,10 @@ export component Workbench inherits Window {
                 }
                 if root.modal == "confirm" : VerticalLayout {
                     spacing: 8px;
-                    Text { text: root.modal-text; wrap: word-wrap; color: #47544f; }
+                    ScrollView {
+                        vertical-stretch: 1; min-height: 40px;
+                        VerticalLayout { Text { text: root.modal-text; wrap: word-wrap; color: #47544f; } }
+                    }
                     HorizontalLayout { alignment: start; Action { text: root.confirm-busy ? "正在处理…" : "确认"; danger: true; enabled: !root.confirm-busy; reason: "正在处理"; clicked => { root.command("confirmed", ""); } } }
                 }
                 if root.modal == "qr" : Image { source: root.qr-image; image-fit: contain; vertical-stretch: 1; }

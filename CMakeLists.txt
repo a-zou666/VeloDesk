@@ -10,6 +10,8 @@ if(BUILD_TESTING)
   add_executable(core_tests tests/core_tests.cpp)
   target_link_libraries(core_tests PRIVATE rdpplus_core)
   add_test(NAME core_tests COMMAND core_tests)
+  add_executable(ime_focus_tests tests/ime_focus_tests.cpp)
+  add_test(NAME ime_focus_tests COMMAND ime_focus_tests)
   # RDPT: own video transport (erasure code, wire format, sender/receiver, weak-network comparison).
   foreach(suite rdpt_feedback_tests rdpt_rate_tests rdpt_receiver_deadlines_tests windows_rdpt_fallback_policy_tests)
     add_executable(${suite} tests/${suite}.cpp)

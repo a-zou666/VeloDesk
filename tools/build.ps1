@@ -115,9 +115,9 @@ if ($Windows) {
     $oldGoOs = $env:GOOS; $oldGoArch = $env:GOARCH; $oldCgo = $env:CGO_ENABLED
     Push-Location services/signal
     try {
-        if ($Arch -eq 'arm64') {
-            $env:GOOS = 'windows'; $env:GOARCH = 'arm64'; $env:CGO_ENABLED = '0'
-        }
+        $env:GOOS = 'windows'
+        $env:GOARCH = if ($Arch -eq 'arm64') { 'arm64' } else { 'amd64' }
+        if ($Arch -eq 'arm64') { $env:CGO_ENABLED = '0' }
         Invoke-Checked { go build -trimpath "-ldflags=-s -w -X main.version=$windowsVersion" -o "../../$windowsOutDir/rdpplus-signal.exe" . }
     } finally {
         $env:GOOS = $oldGoOs; $env:GOARCH = $oldGoArch; $env:CGO_ENABLED = $oldCgo

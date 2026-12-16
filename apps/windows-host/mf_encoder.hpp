@@ -22,6 +22,7 @@
 #include <cstring>
 #include <deque>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <utility>
@@ -107,7 +108,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     Release();
     if (!codec || codec->width < 2 || codec->height < 2) return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
     codec_ = *codec;
-    network_fps = 240;
+    if (publish_network_stats_) network_fps = 240;
 
     const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (hr_com == S_OK || hr_com == S_FALSE) com_ = true;
@@ -146,6 +147,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
 
   int32_t Release() override {
     reset_transform_state();
+    max_qp_update_disabled_ = false;
     if (mf_) { MFShutdown(); mf_ = false; }
     if (com_) { CoUninitialize(); com_ = false; }
     return 0;
@@ -175,19 +177,25 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
       if (rc != WEBRTC_VIDEO_CODEC_OK) return rc;
     }
 
-    if (pending_key_) set_u32(CODECAPI_AVEncVideoForceKeyFrame, 1);
+    if (pending_key_ && FAILED(set_u32(CODECAPI_AVEncVideoForceKeyFrame, 1))) {
+      return hardware_ ? WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE : WEBRTC_VIDEO_CODEC_ERROR;
+    }
 
     Microsoft::WRL::ComPtr<IMFSample> sample = build_input_sample(i420.get());
     if (!sample) return WEBRTC_VIDEO_CODEC_ERROR;
 
     const LONGLONG dur = 10000000LL / LONGLONG(std::max(1u, init_fps_));
+    if (sample_time_ > std::numeric_limits<LONGLONG>::max() - dur) {
+      if (!pending_meta_.empty()) return WEBRTC_VIDEO_CODEC_ERROR;
+      sample_time_ = 0;
+    }
     const LONGLONG ts = sample_time_;
     sample_time_ += dur;
     sample->SetSampleTime(ts);
     sample->SetSampleDuration(dur);
 
     pending_meta_.push_back({ts, {frame.rtp_timestamp(), frame.timestamp_us() / 1000, frame.ntp_time_ms(), frame.rotation()}});
-    while (pending_meta_.size() > 32) pending_meta_.pop_front();
+    while (pending_meta_.size() > 128) pending_meta_.pop_front();
 
     if (FAILED(transform_->ProcessInput(in_id_, sample.Get(), 0))) {
       if (!pending_meta_.empty() && pending_meta_.back().first == ts) pending_meta_.pop_back();
@@ -221,14 +229,14 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
         std::cerr << "MFT rejected runtime AVEncVideoMaxQP update; disabling further updates (HRESULT=" << std::hex << qp_hr << std::dec << ")\n";
       }
     }
-    const uint32_t eff_fps = std::clamp<uint32_t>(uint32_t(std::clamp(rates.framerate_fps, 1.0, double(init_fps_))), 8u, init_fps_);
+    const uint32_t min_fps = std::min(8u, init_fps_);
+    const uint32_t eff_fps = std::clamp<uint32_t>(uint32_t(std::clamp(rates.framerate_fps, 1.0, double(init_fps_))), min_fps, init_fps_);
     fps_ = eff_fps;
     // MFT paces per-frame bits by init_fps_; scale its mean bitrate so reduced fps gets full target/eff_fps bits.
     const uint32_t scaled_bps = uint32_t(std::clamp<uint64_t>(uint64_t(target) * init_fps_ / eff_fps, 100000ULL, 50000000ULL));
     bitrate_ = target;
     if (scaled_bps != applied_mft_bps_) {
-      applied_mft_bps_ = scaled_bps;
-      set_u32(CODECAPI_AVEncCommonMeanBitRate, applied_mft_bps_);
+      if (SUCCEEDED(set_u32(CODECAPI_AVEncCommonMeanBitRate, scaled_bps))) applied_mft_bps_ = scaled_bps;
     }
   }
 
@@ -370,7 +378,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     }
     set_bool(CODECAPI_AVLowLatencyMode, true);
     set_bool(CODECAPI_AVEncCommonLowLatency, true);
-    set_u32(CODECAPI_AVEncCommonMeanBitRate, applied_mft_bps_);
+    if (FAILED(set_u32(CODECAPI_AVEncCommonMeanBitRate, applied_mft_bps_))) return false;
     set_u32(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
     set_u32(CODECAPI_AVEncMPVGOPSize, 300);
     set_u32(CODECAPI_AVEncCommonQualityVsSpeed, 50);
@@ -672,7 +680,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
       Microsoft::WRL::ComPtr<IMFCollection> events;
       events.Attach(out.pEvents);
       if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-        transform_->GetOutputStreamInfo(out_id_, &out_info_);
+        if (FAILED(transform_->GetOutputStreamInfo(out_id_, &out_info_))) return WEBRTC_VIDEO_CODEC_ERROR;
         load_sequence_header();
         continue;
       }

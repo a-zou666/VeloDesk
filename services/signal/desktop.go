@@ -340,6 +340,22 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 	if in.Action == "prefs" {
 		return updateViewerPrefs(d.dir, in.Quality, in.Network, in.Recent)
 	}
+	if in.Action == "clear-recent" {
+		prefs := readViewerPrefs(d.dir)
+		if len(prefs.Recent) == 0 {
+			return prefs, nil
+		}
+		prefs.Recent = []viewerRecent{}
+		b, e := json.Marshal(prefs)
+		if e != nil {
+			return nil, e
+		}
+		path := filepath.Join(d.dir, "prefs.json")
+		if e := os.WriteFile(path+".new", b, 0600); e != nil {
+			return nil, e
+		}
+		return prefs, replacePrivateFile(path+".new", path)
+	}
 	if in.Action == "diagnostics" {
 		return d.diagnostics()
 	}
@@ -503,6 +519,50 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 			}
 		}
 		return out, e
+	case "delete-device":
+		device := strings.TrimSpace(in.Device)
+		if device == "" {
+			return nil, errors.New("设备标识不能为空")
+		}
+		if e = call(registryRequest{Action: "delete-device", Device: device}, &result); e != nil {
+			return nil, e
+		}
+		kept := make([]savedDevice, 0, len(p.Saved))
+		changed := false
+		for _, s := range p.Saved {
+			if s.ID == device {
+				changed = true
+				continue
+			}
+			kept = append(kept, s)
+		}
+		if changed {
+			p.Saved = kept
+			return result, saveProfile(d.profilePath, p)
+		}
+		return result, nil
+	case "rename-device":
+		device, name := strings.TrimSpace(in.Device), strings.TrimSpace(in.Name)
+		if device == "" || name == "" {
+			return nil, errors.New("设备标识和名称不能为空")
+		}
+		var renamed struct {
+			Name string `json:"name"`
+		}
+		if e = call(registryRequest{Action: "rename-device", Device: device, Name: name}, &renamed); e != nil {
+			return nil, e
+		}
+		changed := false
+		for i := range p.Saved {
+			if p.Saved[i].ID == device && p.Saved[i].Name != renamed.Name {
+				p.Saved[i].Name = renamed.Name
+				changed = true
+			}
+		}
+		if changed {
+			return map[string]any{"ok": true, "device": device, "name": renamed.Name}, saveProfile(d.profilePath, p)
+		}
+		return map[string]any{"ok": true, "device": device, "name": renamed.Name}, nil
 	case "resolve":
 		var out struct {
 			Box   string `json:"box"`

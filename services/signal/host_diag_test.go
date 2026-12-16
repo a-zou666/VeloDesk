@@ -78,6 +78,26 @@ func TestHostDiagnosticsExcludeContentAndBoundQueue(t *testing.T) {
 	}
 }
 
+func TestHostDiagnosticsRedactsBearerAuthorization(t *testing.T) {
+	line, _, ok := hostDiagnosticLine("RDPT Authorization: Bearer abc123", time.Now())
+	if !ok || strings.Contains(line, "abc123") || !strings.Contains(line, "[REDACTED]") {
+		t.Fatalf("bearer credential escaped: %q", line)
+	}
+}
+
+func TestHostDiagnosticsSkipsOversizedLineAndContinues(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rdpplus-host.exe.log")
+	data := strings.Repeat("x", 256<<10+1) + "\n00:00:01.000 RATE target_kbps=4000\n"
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var state hostDiagnosticState
+	changed, _, err := state.read(path, time.Now())
+	if err != nil || !changed || state.Offset != int64(len(data)) || len(state.Events) != 1 || !strings.HasPrefix(state.Events[0].Line, "RATE ") {
+		t.Fatalf("oversized line blocked later record: changed=%v offset=%d events=%+v err=%v", changed, state.Offset, state.Events, err)
+	}
+}
+
 func TestHostDiagnosticsRequireAcknowledgedUpload(t *testing.T) {
 	var requests [][]byte
 	status := http.StatusServiceUnavailable

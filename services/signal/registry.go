@@ -179,7 +179,7 @@ func (r *registry) handler(h *publicHub) http.Handler {
 		// Roll back durable mutations if the atomic file replacement fails.
 		var before registryDisk
 		switch in.Action {
-		case "register", "login", "logout", "bind", "resolve", "grant-connect", "revoke", "revoke-all", "grant-revoke":
+		case "register", "login", "logout", "bind", "resolve", "grant-connect", "revoke", "revoke-all", "grant-revoke", "delete-device", "rename-device":
 			b, _ := json.Marshal(r.disk)
 			json.Unmarshal(b, &before)
 		}
@@ -372,6 +372,55 @@ func (r *registry) handler(h *publicHub) http.Handler {
 				}
 			}
 			reply(map[string]any{"devices": devices})
+		case "delete-device":
+			if user == "" {
+				fail(401, "请重新登录")
+				return
+			}
+			d := r.disk.Devices[in.Device]
+			if d == nil {
+				fail(404, "设备不存在")
+				return
+			}
+			if d.Owner != user {
+				fail(403, "没有管理权限")
+				return
+			}
+			for id, g := range r.disk.Grants {
+				if g.Device == d.ID {
+					delete(r.disk.Grants, id)
+					delete(r.grantBoxes, id)
+				}
+			}
+			delete(r.disk.Devices, d.ID)
+			if !persist() {
+				return
+			}
+			r.invalidateDevice(h, d.ID)
+			reply(map[string]any{"ok": true, "deleted": d.ID})
+		case "rename-device":
+			if user == "" {
+				fail(401, "请重新登录")
+				return
+			}
+			name := strings.TrimSpace(in.Name)
+			if len(name) < 1 || len(name) > 80 {
+				fail(400, "设备名称不正确")
+				return
+			}
+			d := r.disk.Devices[in.Device]
+			if d == nil {
+				fail(404, "设备不存在")
+				return
+			}
+			if d.Owner != user {
+				fail(403, "没有管理权限")
+				return
+			}
+			d.Name = name
+			if persist() {
+				reply(map[string]any{"ok": true, "device": d.ID, "name": d.Name})
+			}
 		case "resolve":
 			if r.limited("resolve-ip:"+ip, 20) || r.limited("resolve-device:"+in.Device, 5) {
 				fail(429, "验证码尝试次数过多，请稍后重试")

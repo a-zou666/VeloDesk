@@ -26,6 +26,7 @@ class DashboardActivity : Activity() {
     private lateinit var devices: LinearLayout
     private lateinit var saved: LinearLayout
     private lateinit var account: Button
+    private lateinit var accountAction: Button
     private lateinit var status: TextView
     private lateinit var device: EditText
     private lateinit var code: EditText
@@ -36,14 +37,10 @@ class DashboardActivity : Activity() {
     private val pages = mutableListOf<LinearLayout>()
     private var currentPage = 0
     private var pending = 0
-    private lateinit var brandBannerTitle: TextView
-    private lateinit var brandBannerSub: TextView
     private var feedback: TextView? = null
     private lateinit var homeLayout: HomeLayout
-    private lateinit var deviceDetail: LinearLayout
     private lateinit var lastUpdated: TextView
     private lateinit var localInfo: TextView
-    private lateinit var savedHeading: View
     private lateinit var connectButton: Button
     private var selectedDevice: String? = null
     private var deviceItems = JSONArray()
@@ -76,12 +73,12 @@ class DashboardActivity : Activity() {
         for(key in delta.removed)views.remove(key)?.let { host.removeView(it) }
         for((row,build)in entries)if(row.key in delta.changed) {
             val previous=views[row.key]
-            val focusPath=mutableListOf<Int>();var focus=previous?.findFocus()
+            val focusPath=mutableListOf<Int>();var focus=previous?.findFocus();val hadFocus=focus!=null
             while(focus!=null && focus!==previous) { val parent=focus.parent as? ViewGroup ?: break;focusPath.add(0,parent.indexOfChild(focus));focus=parent }
             val at=previous?.let { host.indexOfChild(it) } ?: host.childCount
             if(previous!=null)host.removeView(previous)
             val view=build();host.addView(view,at.coerceAtMost(host.childCount));views[row.key]=view
-            if(focus!=null) { var target:View=view;for(index in focusPath)target=(target as ViewGroup).getChildAt(index);target.requestFocus() }
+            if(hadFocus) { var target:View=view;for(index in focusPath) { val group=target as? ViewGroup ?: break;if(index !in 0 until group.childCount)break;target=group.getChildAt(index) };target.requestFocus() }
         }
         if(delta.orderChanged)for((at,row)in fresh.withIndex()) {
             val view=views.getValue(row.key)
@@ -294,10 +291,9 @@ class DashboardActivity : Activity() {
     }
 
     // ---------- Pages ----------
-    // Two pages only. "工作台" carries everything used daily: my computers with one-tap
-    // connect, and quick-connect by code. "设置" holds what is set once.
+    // Two pages only: device management and the account/preferences page.
     private fun computersCard(): LinearLayout = card().apply {
-        addView(heading("我的电脑", "刷新") { refreshDevices(true) })
+        addView(heading("我的设备", "刷新") { refreshDevices(true) })
         lastUpdated = label("正在读取设备状态…", 11.5f, UiTheme.muted).apply {
             setPadding(dp(10), dp(4), dp(10), dp(4))
             background = UiTheme.shape(this@DashboardActivity, UiTheme.surfaceSoft, 10, UiTheme.line)
@@ -305,9 +301,6 @@ class DashboardActivity : Activity() {
         addView(lastUpdated, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(2); bottomMargin = dp(4) })
         devices = stack(); addView(devices)
         saved = stack(); addView(saved)
-        // Kept for the remembered-device flow; no separate devices page any more.
-        deviceDetail = stack()
-        savedHeading = View(this@DashboardActivity)
     }
 
     private fun codeCard(): LinearLayout = card().apply {
@@ -337,7 +330,7 @@ class DashboardActivity : Activity() {
         fields.addView(device, LinearLayout.LayoutParams(0, dp(50), 1.3f).apply { topMargin = dp(12); rightMargin = dp(6) })
         fields.addView(code, LinearLayout.LayoutParams(0, dp(50), 1f).apply { topMargin = dp(12); leftMargin = dp(6) })
         addView(fields)
-        connectButton = button("连接电脑", true) { resolve(device.text.toString().trim(), code.text.toString().trim()) }
+        connectButton = button("立即连接", true) { resolve(device.text.toString().trim(), code.text.toString().trim()) }
         connectButton.layoutParams = LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(10) }
         addView(connectButton)
         device.setOnFocusChangeListener { _, focused -> if (!focused && device.text.isNotEmpty() && DeviceCode.clean(device.text.toString()).length != 9) device.error = "请输入 9 位设备码" }
@@ -397,20 +390,27 @@ class DashboardActivity : Activity() {
     private fun managePage(): LinearLayout {
         val page = pageContainer()
         val local = card().apply {
-            addView(heading("账号与本机"))
+            addView(heading("账号"))
+            addView(FrameLayout(this@DashboardActivity).apply {
+                background = UiTheme.shape(this@DashboardActivity, UiTheme.brand, 22)
+                addView(label("V", 18f, Color.WHITE, true).apply { gravity = Gravity.CENTER },
+                    FrameLayout.LayoutParams(dp(44), dp(44)))
+            }, LinearLayout.LayoutParams(dp(44), dp(44)).apply { bottomMargin = dp(6) })
             localInfo = text("")
             addView(localInfo)
-            addView(button("登录 / 退出账号") { showAccount() })
+            accountAction = button(if (profile.optString("token").isNotEmpty()) "退出登录" else "登录 / 注册") { showAccount() }
+            addView(accountAction)
         }
         trusted=stack().apply { visibility=View.GONE };local.addView(trusted)
         val preferences = card().apply {
-            addView(heading("控制偏好"))
+            addView(heading("操控与显示"))
+            addView(tipCard("Surface 直触模式", "在会话工具栏切换直触，适合触屏设备直接点按窗口。"))
             addView(preferenceSpinner("Win 键替代", WinSubstitute.labels, "winSubstitute", WinSubstitute.explanation))
             addView(preferenceSpinner("触控滚动方式", TouchpadScroll.Mode.values().map { it.label }.toTypedArray(), "scrollMode"))
             addView(button("会话显示设置（全屏、旋转、画面铺满）") { SessionDisplaySettings.show(this@DashboardActivity) })
         }
         val about = card().apply {
-            addView(heading("服务器与帮助"))
+            addView(heading("服务与支持"))
             addView(button("服务器设置") { settings() })
             addView(button("上传日志") { uploadDiagnostics() })
             addView(button("使用帮助") {
@@ -426,9 +426,9 @@ class DashboardActivity : Activity() {
                     monospace = true
                 )
             })
-            addView(text("VeloDesk ${packageManager.getPackageInfo(packageName, 0).versionName}", 12f, UiTheme.muted))
+            addView(text("版本 ${packageManager.getPackageInfo(packageName, 0).versionName}", 12f, UiTheme.muted))
         }
-        page.addView(homeLayout.settings(listOf("账号与本机" to local, "控制偏好" to preferences, "服务器与帮助" to about)))
+        page.addView(homeLayout.settings(listOf("账号" to local, "操控与显示" to preferences, "服务与支持" to about)))
         return page
     }
 
@@ -454,11 +454,6 @@ class DashboardActivity : Activity() {
         currentPage = index
         pages.forEachIndexed { i, page -> page.visibility = if (i == index) View.VISIBLE else View.GONE }
         val isTablet = homeLayout is TabletHomeLayout
-        if (::brandBannerTitle.isInitialized) {
-            brandBannerTitle.text = if (index == 0) "远控工作台" else "偏好设置"
-            brandBannerSub.text = if (index == 0) "千里江山 · 咫尺即达（固定服务器中继与视频外设映射）"
-            else "清简调度 · 弱网优先降帧保清晰，识别限速与参考帧恢复"
-        }
         tabs.forEachIndexed { i, tab ->
             val active = i == index
             tab.background = UiTheme.navItemBackground(this, active)
@@ -512,7 +507,7 @@ class DashboardActivity : Activity() {
                 LinearLayout.LayoutParams(-2, -2))
             addView(stack().apply {
                 addView(label("VeloDesk", 17f, UiTheme.ink, true).apply { typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD) })
-                addView(label(if (isTablet) "青绿远控 · 平板" else "青绿远控", 11f, UiTheme.muted))
+                addView(label(if (isTablet) "设备管理" else "远程协助", 11f, UiTheme.muted))
             }, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(10) })
         }
 
@@ -530,8 +525,8 @@ class DashboardActivity : Activity() {
             compactButton("登录 / 注册") { showAccount() }
         }
 
-        // Tab bar: "工作台" is the action page; "设置" holds one-time preferences.
-        listOf("工作台", "设置").forEachIndexed { i, name ->
+        // UU-style two-tab navigation: devices first, account/preferences second.
+        listOf("设备", "我的").forEachIndexed { i, name ->
             val tab = Button(this).apply {
                 text = name
                 isAllCaps = false
@@ -560,29 +555,16 @@ class DashboardActivity : Activity() {
         pages.forEach { column.addView(it) }
 
         status = text("", 12.5f, UiTheme.danger).apply {
-            gravity = Gravity.CENTER
-            visibility = View.GONE
-            setPadding(dp(16), dp(8), dp(16), dp(8))
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.VISIBLE
+            text = "设备状态 · 正在读取"
+            setTextColor(UiTheme.muted)
+            background = UiTheme.shape(this@DashboardActivity, UiTheme.surface, 12, UiTheme.line)
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            setOnClickListener { refreshDevices(true) }
         }
-        val banner = FrameLayout(this).apply {
-            background = UiTheme.bannerGradient(this@DashboardActivity, 16)
-            addView(QingluLandscapeView(this@DashboardActivity, showMoon = true, cornerRadiusDp = 16),
-                FrameLayout.LayoutParams(dp(if (isTablet) 320 else 180), -1, Gravity.END))
-            addView(stack().apply {
-                setPadding(dp(18), dp(13), dp(18), dp(13))
-                brandBannerTitle = label("远控工作台", if (isTablet) 17f else 15.5f, UiTheme.ink, true).apply {
-                    typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
-                }
-                brandBannerSub = label("千里江山 · 咫尺即达", 11.5f, UiTheme.inkSoft).apply {
-                    setPadding(0, dp(3), 0, 0)
-                    maxLines = 1
-                    ellipsize = android.text.TextUtils.TruncateAt.END
-                }
-                addView(brandBannerTitle)
-                addView(brandBannerSub)
-            }, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER_VERTICAL))
-        }
-        val shell = homeLayout.shell(brand, account, tabs, status, banner, column)
+        // HomeLayout keeps the banner parameter for source compatibility; the new shell is banner-free.
+        val shell = homeLayout.shell(brand, account, tabs, status, View(this), column)
         shell.setOnApplyWindowInsetsListener { view, insets ->
             if (android.os.Build.VERSION.SDK_INT >= 30) { val bars = insets.getInsets(android.view.WindowInsets.Type.systemBars()); view.setPadding(bars.left, bars.top, bars.right, bars.bottom) }
             else { @Suppress("DEPRECATION") view.setPadding(insets.systemWindowInsetLeft, insets.systemWindowInsetTop, insets.systemWindowInsetRight, insets.systemWindowInsetBottom) }
@@ -598,6 +580,7 @@ class DashboardActivity : Activity() {
     private fun refreshProfile() {
         renderRecent()
         account.text = profile.optString("username").takeIf { profile.optString("token").isNotEmpty() } ?: "登录 / 注册"
+        if (::accountAction.isInitialized) accountAction.text = if (profile.optString("token").isNotEmpty()) "退出登录" else "登录 / 注册"
         remember.tooltipText=TrustedDevices.REMEMBER
         val rows=mutableListOf<Pair<DashboardUpdates.Row,()->View>>()
         val items = profile.optJSONArray("saved") ?: JSONArray()
@@ -655,15 +638,32 @@ class DashboardActivity : Activity() {
         val key=recentKey();if(key==null) { displayRows(recent,emptyList());return }
         val items=JSONArray(getSharedPreferences("connection",MODE_PRIVATE).getString(key,"[]"))
         if(items.length()==0) { displayRows(recent,emptyList());return }
-        rows.add(DashboardUpdates.Row("heading","recent") to { heading("最近连接") })
+        rows.add(DashboardUpdates.Row("heading","recent") to { heading("最近连接", "清空") { clearRecent() } })
         for(i in 0 until items.length()) {
             val item=items.getJSONObject(i)
-            rows.add(DashboardUpdates.Row(item.getString("id"),item.toString()) to { button("${item.getString("name")} · ${DeviceCode.format(item.getString("id"))}") {
-                device.setText(item.getString("id"));code.setText("");code.requestFocus()
-            }.apply { tooltipText="填写设备码；需要输入当前验证码" } })
+            rows.add(DashboardUpdates.Row("recent:${item.getString("id")}",item.toString()) to {
+                rowCard(item.getString("name"), DeviceCode.format(item.getString("id")), UiTheme.muted).apply {
+                    addView(rowButton("连接", false) {
+                        device.setText(item.getString("id")); code.setText(""); code.requestFocus()
+                    })
+                    addView(rowButton("✕", false) { removeRecent(item.getString("id")) }.apply { contentDescription = "删除最近连接" })
+                }
+            })
 
         }
         displayRows(recent,rows)
+    }
+    private fun clearRecent() {
+        recentKey()?.let { getSharedPreferences("connection", MODE_PRIVATE).edit().remove(it).apply() }
+        renderRecent()
+    }
+    private fun removeRecent(id: String) {
+        val key = recentKey() ?: return
+        val old = JSONArray(getSharedPreferences("connection", MODE_PRIVATE).getString(key, "[]"))
+        val kept = JSONArray()
+        for (i in 0 until old.length()) if (old.getJSONObject(i).optString("id") != id) kept.put(old.getJSONObject(i))
+        getSharedPreferences("connection", MODE_PRIVATE).edit().putString(key, kept.toString()).apply()
+        renderRecent()
     }
     private fun recordRecent(id:String,name:String) {
         val key=recentKey() ?: error("服务器尚未配置")
@@ -698,7 +698,7 @@ class DashboardActivity : Activity() {
                 val details=if(meta==null)"上次连接：未获取\n剩余有效期：未获取" else ExperienceMessages.grantDetails("",meta.getLong("lastConnected"),meta.getLong("expires"),System.currentTimeMillis()/1000)
                 val box=stack().apply {
                     addView(text(savedDevice.getString("name"),18f));addView(text(details))
-                    addView(button("从列表移除") { work { removeSaved(savedDevice.getString("grant")) } })
+                    addView(button("删除记录") { work { removeSaved(savedDevice.getString("grant")) } })
                     if(supported)addView(button("撤销授权") {
                         ThemedDialogs.showMessage(
                             this@DashboardActivity,
@@ -728,6 +728,89 @@ class DashboardActivity : Activity() {
         }
     }
 
+    private fun copyDeviceCode(id: String) {
+        val clipboard = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("设备码", DeviceCode.format(id)))
+        Toast.makeText(this, "设备码已复制", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun removeOwnedLocally(id: String) {
+        val kept = JSONArray()
+        for (i in 0 until deviceItems.length()) {
+            val item = deviceItems.getJSONObject(i)
+            if (item.optString("id") != id) kept.put(item)
+        }
+        deviceItems = kept
+        renderDevices()
+    }
+
+    /** UU-style management sheet for every account-owned device, including rows without a grant. */
+    private fun ownedActions(ownedDevice: JSONObject) {
+        val id = ownedDevice.getString("id")
+        val remembered = (0 until (profile.optJSONArray("saved")?.length() ?: 0))
+            .map { profile.getJSONArray("saved").getJSONObject(it) }
+            .firstOrNull { it.optString("id") == id }
+        val box = stack().apply {
+            addView(text(ownedDevice.optString("name", "未命名设备"), 18f, UiTheme.ink))
+            addView(text("设备码：${DeviceCode.format(id)}", 13f, UiTheme.muted))
+        }
+        val actions = mutableListOf<ThemedDialogs.DialogAction>()
+        actions += ThemedDialogs.DialogAction("取消")
+        actions += ThemedDialogs.DialogAction("重命名设备", dismissAfter = false) {
+            val name = input("新的设备名称").apply { setText(ownedDevice.optString("name")) }
+            ThemedDialogs.showCustom(this, ThemedDialogs.Style.XUAN_PAPER, "重命名设备", name,
+                listOf(
+                    ThemedDialogs.DialogAction("取消"),
+                    ThemedDialogs.DialogAction("保存", primary = true) {
+                        val value = name.text.toString().trim()
+                        if (value.isEmpty()) name.error = "请输入设备名称"
+                        else work {
+                            service().call("rename-device", JSONObject().put("device", id).put("name", value), profile.getString("token"))
+                            runOnUiThread { refreshDevices(true) }
+                        }
+                    }
+                ))
+        }
+        actions += ThemedDialogs.DialogAction("复制设备码") { copyDeviceCode(id) }
+        actions += ThemedDialogs.DialogAction("删除设备", danger = true) {
+            ThemedDialogs.showMessage(this, ThemedDialogs.Style.XUAN_PAPER, "删除设备？",
+                "将从账号中删除“${ownedDevice.optString("name")}”，此操作会清除历史登录设备记录。",
+                positiveText = "删除设备", dangerPositive = true,
+                onPositive = {
+                    // Remove from the visible list before the network round trip so the action feels immediate.
+                    val priorItems = deviceItems
+                    removeOwnedLocally(id)
+                    work {
+                        try {
+                            service().call("delete-device", JSONObject().put("device", id), profile.getString("token"))
+                        } catch (e: Exception) {
+                            runOnUiThread {
+                                deviceItems = priorItems
+                                renderDevices()
+                                refreshDevices(true)
+                            }
+                            throw e
+                        }
+                        runOnUiThread { refreshDevices(true) }
+                    }
+                }, negativeText = "取消")
+        }
+        if (remembered != null) {
+            actions += ThemedDialogs.DialogAction("删除本地记住记录") { work { removeSaved(remembered.getString("grant")) } }
+            actions += ThemedDialogs.DialogAction("撤销免密授权", danger = true) {
+                ThemedDialogs.showMessage(this, ThemedDialogs.Style.XUAN_PAPER, "撤销免密授权？",
+                    "撤销后这台电脑将再次要求验证码。", positiveText = "撤销授权", dangerPositive = true,
+                    onPositive = {
+                        work {
+                            service().call("grant-revoke", JSONObject().put("grant", remembered.getString("grant")).put("grantToken", remembered.getString("grantToken")))
+                            removeSaved(remembered.getString("grant"))
+                        }
+                    }, negativeText = "取消")
+            }
+        }
+        ThemedDialogs.showCustom(this, ThemedDialogs.Style.XUAN_PAPER, "管理设备", box, actions)
+    }
+
     private fun showAccount() {
         if (profile.optString("token").isNotEmpty()) {
             ThemedDialogs.showList(
@@ -736,9 +819,14 @@ class DashboardActivity : Activity() {
                 profile.optString("username"),
                 listOf(ThemedDialogs.ListItem("退出登录", "清除本机账号凭据，常用设备保留") {
                     work {
-                        service().call("logout", token = profile.optString("token"))
-                        profile.remove("token"); profile.remove("vault"); store.save(profile)
-                        runOnUiThread { refreshProfile(); refreshDevices() }
+                        try {
+                            service().call("logout", token = profile.optString("token"))
+                        } catch (e: Exception) {
+                            android.util.Log.w("RDPPlus", "logout request failed; clearing local credentials", e)
+                        } finally {
+                            profile.remove("token"); profile.remove("vault"); store.save(profile)
+                            runOnUiThread { refreshProfile(); refreshDevices() }
+                        }
                     }
                 }),
                 subtitle = "已登录账号"
@@ -843,11 +931,10 @@ class DashboardActivity : Activity() {
         for(d in ordered) {
             val online=d.getBoolean("online")
             if(online)count++
-            val remember=remembered.firstOrNull { it.getString("id")==d.getString("id") }
-            rows.add(DashboardUpdates.Row(d.getString("id"),d.getString("name")+online+(remember!=null)) to {
+            rows.add(DashboardUpdates.Row(d.getString("id"),d.getString("name")+online) to {
             val row=rowCard(d.getString("name"),(if(online)"● 在线" else "○ 离线")+" · "+DeviceCode.format(d.getString("id")),if(online)UiTheme.success else UiTheme.muted)
             row.addView(rowButton("连接",true) { connectOwned(d) }.apply { isEnabled=online;tooltipText=if(online)"连接" else "电脑离线：请确认它已开机并开启远程协助" })
-            if(remember!=null)row.addView(rowButton("⋯",false) { savedActions(remember) }.apply { contentDescription="管理 ${d.getString("name")}" })
+            row.addView(rowButton("⋯",false) { ownedActions(d) }.apply { contentDescription="管理 ${d.getString("name")}" })
             row })
         }
         lastUpdated.text=when {
@@ -856,6 +943,12 @@ class DashboardActivity : Activity() {
             count==0 -> "暂无在线电脑"
             else -> "$count 台在线"
         }
+        status.text = when {
+            deviceFailure != null -> "设备状态 · 刷新失败（点击重试）"
+            profile.optString("token").isEmpty() -> "设备状态 · 未登录"
+            else -> "设备状态 · $count 台在线"
+        }
+        status.setTextColor(if (deviceFailure != null) UiTheme.danger else if (count > 0) UiTheme.success else UiTheme.muted)
         when {
             deviceFailure!=null -> {
                 lastUpdated.background=UiTheme.shape(this,UiTheme.dangerSoft,10)
@@ -882,27 +975,11 @@ class DashboardActivity : Activity() {
             launch(link)
         }
     }
-    private fun renderDeviceDetail(d:JSONObject) {
-        deviceDetail.tag=d.getString("id")+d.getString("name")+d.getBoolean("online");deviceDetail.removeAllViews();deviceDetail.addView(text(d.getString("name"),20f));deviceDetail.addView(text(DeviceCode.format(d.getString("id"))))
-        val isLocal=profile.optString("device").isNotEmpty()&&profile.optString("device")==d.getString("id")
-        deviceDetail.addView(text(if(isLocal)"本机" else if(d.getBoolean("online"))"在线" else "离线"))
-        if(!isLocal)deviceDetail.addView(button("连接",true) {connectOwned(d)}.apply {isEnabled=d.getBoolean("online");tooltipText=if(isEnabled)"" else "设备离线，无法连接"})
-        if(homeLayout is PhoneHomeLayout) {
-            ThemedDialogs.showMessage(
-                this,
-                ThemedDialogs.Style.XUAN_PAPER,
-                "设备详情",
-                "${d.getString("name")}\n设备码：${DeviceCode.format(d.getString("id"))}\n状态：${if (isLocal) "本机" else if (d.getBoolean("online")) "在线" else "离线"}",
-                positiveText = if (!isLocal && d.getBoolean("online")) "立即连接" else "关闭",
-                onPositive = if (!isLocal && d.getBoolean("online")) { { connectOwned(d) } } else null,
-                negativeText = if (!isLocal && d.getBoolean("online")) "关闭" else null
-            )
-        }
-    }
     private fun renderLocal() {
         if(!::localInfo.isInitialized)return
         val server=if(profile.has("config"))profile.getJSONObject("config").getString("server")else "尚未配置"
-        val value="${android.os.Build.MODEL}\n账号：${profile.optString("username").ifEmpty { "未登录" }}\n服务器：$server"
+        val loggedIn = profile.optString("token").isNotEmpty()
+        val value="${profile.optString("username").ifEmpty { "点击登录 / 注册" }}\n服务器：$server\n状态：${if (loggedIn) "已连接" else "未登录"}"
         if(localInfo.text.toString()!=value)localInfo.text=value
     }
     override fun onStart() { super.onStart();foreground=true;refreshDevices();main.post(refreshTick) }

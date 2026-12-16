@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,7 +19,7 @@ import (
 
 const hostDiagnosticQueueLimit = 2048
 
-var hostDiagnosticSecret = regexp.MustCompile(`(?i)(\b(?:token|key|api[_-]?key|password|passwd|secret|authorization)\b\s*[=:]\s*|\bbearer\s+)[^\s,;]+`)
+var hostDiagnosticSecret = regexp.MustCompile(`(?i)(\bauthorization\b\s*[=:]\s*(?:bearer\s+)?|\b(?:token|key|api[_-]?key|password|passwd|secret)\b\s*[=:]\s*|\bbearer\s+)[^\s,;]+`)
 
 type hostDiagnosticEvent struct {
 	Seq  uint64 `json:"seq"`
@@ -162,29 +163,56 @@ func (s *hostDiagnosticState) read(path string, now time.Time) (bool, bool, erro
 	if _, err = f.Seek(s.Offset, io.SeekStart); err != nil {
 		return false, false, err
 	}
-	data, err := io.ReadAll(io.LimitReader(f, 256<<10))
-	if err != nil {
-		return false, false, err
-	}
-	end := strings.LastIndexByte(string(data), '\n')
-	if end < 0 {
-		if len(data) == 256<<10 {
-			return false, false, errors.New("host diagnostic line exceeds limit")
+	reader := bufio.NewReaderSize(f, 64<<10)
+	var line []byte
+	lineBytes := 0
+	skipping := false
+	consumed := int64(0)
+	readChanged := false
+	for {
+		part, readErr := reader.ReadSlice('\n')
+		consumed += int64(len(part))
+		lineBytes += len(part)
+		if !skipping && lineBytes <= 256<<10 {
+			line = append(line, part...)
+		} else {
+			skipping = true
+			line = nil
 		}
-		return changed, urgent, nil
-	}
-	s.Offset += int64(end + 1)
-	for _, raw := range strings.Split(string(data[:end]), "\n") {
-		line, at, keep := hostDiagnosticLine(raw, now)
-		if !keep {
+		if readErr == bufio.ErrBufferFull {
 			continue
 		}
-		s.add(line, at)
-		if !strings.HasPrefix(line, "RDPT ") && !strings.HasPrefix(line, "RATE ") {
-			urgent = true
+		if readErr != nil && readErr != io.EOF {
+			return changed, urgent, readErr
 		}
+		if readErr == io.EOF && len(part) == 0 {
+			break
+		}
+		if readErr == io.EOF { // retain an incomplete tail for the next poll
+			break
+		}
+		if !skipping {
+			raw := strings.TrimSuffix(string(line), "\n")
+			scrubbed, at, keep := hostDiagnosticLine(raw, now)
+			if !keep {
+				line = nil
+				lineBytes = 0
+				skipping = false
+				continue
+			}
+			s.add(scrubbed, at)
+			if !strings.HasPrefix(scrubbed, "RDPT ") && !strings.HasPrefix(scrubbed, "RATE ") {
+				urgent = true
+			}
+		}
+		line = nil
+		lineBytes = 0
+		skipping = false
+		s.Offset += consumed
+		consumed = 0
+		readChanged = true
 	}
-	return true, urgent, nil
+	return changed || readChanged, urgent, nil
 }
 
 func (a *publicAgent) uploadHostDiagnostics(state *hostDiagnosticState, device, name string) error {

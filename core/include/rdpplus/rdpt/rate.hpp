@@ -87,10 +87,41 @@ class RateController {
       last_queue_sample_ = now_us;
     }
     const double instant_loss = raw_loss >= 0.0 ? raw_loss : loss;
+    if (policer_cap_pending_) {
+      // A loss burst can end by itself during the probe. Keep the reduced rate
+      // provisional until the improvement remains clean after the step; only then
+      // latch the long policer cap. If loss returns, discard the false positive.
+      if (queue_ < 15 && instant_loss < 0.05) {
+        if (policer_confirm_since_ == 0) policer_confirm_since_ = now_us;
+        if (now_us - policer_confirm_since_ >= 500000) {
+          policer_cap_pending_ = false;
+          policer_cap_until_ = now_us + 45000000;
+          state_ = "policer_cap";
+        } else {
+          state_ = "policer_cap";
+          return;
+        }
+      } else if (instant_loss >= 0.105 || queue_ >= 15) {
+        rate_ = std::min(max_, probe_down_pre_rate_);
+        policer_cap_ = 0;
+        policer_cap_pending_ = false;
+        policer_confirm_since_ = 0;
+        policer_cooldown_until_ = now_us + 15000000;
+        state_ = "hold";
+        return;
+      } else {
+        state_ = "policer_cap";
+        return;
+      }
+    }
     if (now_us - last_update_ < 100000) return;
     const double control_dt_us = last_update_ == INT64_MIN / 2 ? 100000.0 : std::min(500000.0, double(now_us - last_update_));
     last_update_ = now_us;
-    if (policer_cap_ > 0 && now_us >= policer_cap_until_) policer_cap_ = 0;
+    if (policer_cap_ > 0 && now_us >= policer_cap_until_) {
+      policer_cap_ = 0;
+      policer_cap_pending_ = false;
+      policer_confirm_since_ = 0;
+    }
     const double effective_max = policer_cap_ > 0 ? std::min(max_, policer_cap_) : max_;
     const double high = std::clamp(0.5 * std::min(min_rtt_, 400.0) + 35.0, 45.0, 130.0);
     if (queue_ < 15 && instant_loss < 0.05) {
@@ -139,7 +170,11 @@ class RateController {
       if (after_loss <= probe_down_pre_loss_ * 0.55 && probe_down_pre_loss_ - after_loss >= 0.04) {
         // Loss collapsed cleanly when pacing dropped: confirm UDP policer ceiling.
         policer_cap_ = std::max(min_, rate_ * 1.05);
-        policer_cap_until_ = now_us + 45000000;
+        // Keep this cap provisional: a burst that naturally ends during the
+        // probe must not earn a 45-second policer lockout.
+        policer_cap_until_ = now_us + 2000000;
+        policer_cap_pending_ = true;
+        policer_confirm_since_ = 0;
         policer_probe_misses_ = 0;
         last_cut_ = now_us;
         hold_until_ = now_us + 1000000;
@@ -261,8 +296,10 @@ class RateController {
   int64_t last_update_ = INT64_MIN / 2, last_cut_ = INT64_MIN / 2, hold_until_ = 0;
   int64_t last_queue_sample_ = 0;
   int64_t policer_cap_until_ = 0, policer_high_loss_since_ = 0, policer_cooldown_until_ = 0, probe_down_until_ = 0;
+  int64_t policer_confirm_since_ = 0;
   int64_t congested_since_ = 0;
   bool probe_down_active_ = false;
+  bool policer_cap_pending_ = false;
   bool queue_sample_started_ = false;
   const char* state_ = "start";
   uint32_t cuts_ = 0;

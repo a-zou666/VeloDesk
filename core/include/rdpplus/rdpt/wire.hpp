@@ -105,7 +105,8 @@ inline std::optional<ShardHeader> decode_shard(const uint8_t* p, size_t n) {
   h.frame = uint32_t(detail::get(p + 12, 4)); h.size = uint32_t(detail::get(p + 16, 4)); h.capture_ms = uint32_t(detail::get(p + 20, 4));
   h.block = p[24]; h.blocks = p[25]; h.k = p[26]; h.index = p[27]; h.flags = p[28];
   h.len = uint16_t(detail::get(p + 30, 2));
-  if (n != shard_header_size + h.len || h.k == 0 || h.block >= h.blocks || h.index == 255) return std::nullopt;
+  if (n != shard_header_size + h.len || h.len == 0 || h.k == 0 || h.k > max_data_shards_per_block ||
+      h.blocks == 0 || h.block >= h.blocks || h.index == 255) return std::nullopt;
   return h;
 }
 

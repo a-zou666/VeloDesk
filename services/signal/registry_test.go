@@ -108,6 +108,88 @@ func TestRegistryLimitsAndFailedRegistration(t *testing.T) {
 		t.Fatal("rate limit missing")
 	}
 }
+
+func TestDeleteDeviceOwnershipAndCleanup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "accounts.json")
+	r, err := loadRegistry(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &publicHub{registry: r, rooms: map[string]*publicRoom{}}
+	call := func(token string, in registryRequest, want int) map[string]any {
+		t.Helper()
+		b, _ := json.Marshal(in)
+		req := httptest.NewRequest("POST", "/v2/action", strings.NewReader(string(b)))
+		req.Header.Set("Authorization", "Bearer "+token)
+		out := httptest.NewRecorder()
+		h.handler().ServeHTTP(out, req)
+		if out.Code != want {
+			t.Fatalf("%s: got %d want %d (%s)", in.Action, out.Code, want, out.Body.String())
+		}
+		result := map[string]any{}
+		_ = json.Unmarshal(out.Body.Bytes(), &result)
+		return result
+	}
+	register := func(username string) string {
+		return call("", registryRequest{Action: "register", Username: username, Password: strings.Repeat("a", 64), Salt: strings.Repeat("1", 64)}, 200)["token"].(string)
+	}
+	owner, other := register("owner"), register("other")
+	device := call(owner, registryRequest{Action: "bind", Name: "Device"}, 200)["device"].(string)
+	call(other, registryRequest{Action: "delete-device", Device: device}, 403)
+	call(owner, registryRequest{Action: "delete-device", Device: "987654321"}, 404)
+	call("", registryRequest{Action: "delete-device", Device: device}, 401)
+	room := secret()
+	h.rooms[room] = &publicRoom{expires: time.Now().Add(time.Hour)}
+	r.online[device] = &devicePresence{Room: room, Until: time.Now().Add(time.Minute).Unix()}
+	r.disk.Grants["grant-a"] = &grantRecord{ID: "grant-a", Device: device}
+	r.disk.Grants["grant-b"] = &grantRecord{ID: "grant-b", Device: "other-device"}
+	r.grantBoxes["grant-a"] = "box-a"
+	r.grantBoxes["grant-b"] = "box-b"
+	result := call(owner, registryRequest{Action: "delete-device", Device: device}, 200)
+	if result["ok"] != true || result["deleted"] != device {
+		t.Fatalf("unexpected delete response: %#v", result)
+	}
+	if r.disk.Devices[device] != nil || r.disk.Grants["grant-a"] != nil || r.grantBoxes["grant-a"] != "" || r.online[device] != nil || h.lookup(room) != nil {
+		t.Fatal("device deletion left device, grant, box, presence, or room state")
+	}
+	if r.disk.Grants["grant-b"] == nil || r.grantBoxes["grant-b"] != "box-b" {
+		t.Fatal("deletion removed another device's grant state")
+	}
+}
+
+func TestRenameDeviceValidationAndOwnership(t *testing.T) {
+	r, err := loadRegistry(filepath.Join(t.TempDir(), "accounts.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &publicHub{registry: r, rooms: map[string]*publicRoom{}}
+	call := func(token string, in registryRequest, want int) map[string]any {
+		t.Helper()
+		b, _ := json.Marshal(in)
+		req := httptest.NewRequest("POST", "/v2/action", strings.NewReader(string(b)))
+		req.Header.Set("Authorization", "Bearer "+token)
+		out := httptest.NewRecorder()
+		h.handler().ServeHTTP(out, req)
+		if out.Code != want {
+			t.Fatalf("%s: got %d want %d (%s)", in.Action, out.Code, want, out.Body.String())
+		}
+		result := map[string]any{}
+		_ = json.Unmarshal(out.Body.Bytes(), &result)
+		return result
+	}
+	owner := call("", registryRequest{Action: "register", Username: "owner", Password: strings.Repeat("a", 64), Salt: strings.Repeat("1", 64)}, 200)["token"].(string)
+	other := call("", registryRequest{Action: "register", Username: "other", Password: strings.Repeat("b", 64), Salt: strings.Repeat("2", 64)}, 200)["token"].(string)
+	device := call(owner, registryRequest{Action: "bind", Name: "Original"}, 200)["device"].(string)
+	call("", registryRequest{Action: "rename-device", Device: device, Name: "New"}, 401)
+	call(other, registryRequest{Action: "rename-device", Device: device, Name: "New"}, 403)
+	call(owner, registryRequest{Action: "rename-device", Device: device, Name: "  "}, 400)
+	call(owner, registryRequest{Action: "rename-device", Device: device, Name: strings.Repeat("x", 81)}, 400)
+	result := call(owner, registryRequest{Action: "rename-device", Device: device, Name: "  New Device  "}, 200)
+	if result["ok"] != true || result["device"] != device || result["name"] != "New Device" || r.disk.Devices[device].Name != "New Device" {
+		t.Fatalf("rename did not trim and persist name: %#v", result)
+	}
+}
+
 func TestPublishedCodeUsesServerClockAndHeartbeatCannotExtendIt(t *testing.T) {
 	r, _ := loadRegistry("")
 	device, token, room := "123456789", secret(), secret()

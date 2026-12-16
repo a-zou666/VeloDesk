@@ -6,32 +6,32 @@ import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 
-/** Shared RDPPlus Neo-Chinese Xuan-Paper & Qinglü design tokens + Ink-Jade Lacquer remote HUD. */
+/** Shared light dashboard tokens plus the dark remote-session HUD tokens. */
 object UiTheme {
-    // Xuan Paper & Mineral Qinglü Workspace Palette
-    val bg = Color.rgb(246, 241, 231)          // #F6F1E7 温润宣纸
-    val railBg = Color.rgb(250, 246, 237)      // #FAF6ED 素绢导航栏
-    val surface = Color.rgb(252, 249, 242)     // #FCF9F2 素笺卡片
-    val surfaceSoft = Color.rgb(243, 237, 224) // #F3EDE0 仿古羊皮卷行底
-    val ink = Color.rgb(30, 38, 35)            // #1E2623 松烟墨
-    val inkSoft = Color.rgb(71, 84, 79)        // #47544F 淡墨
-    val muted = Color.rgb(122, 133, 126)       // #7A857E 青灰墨
-    val line = Color.rgb(223, 213, 195)        // #DFD5C3 暖绢分隔线
-    val lineGold = Color.rgb(216, 199, 168)    // #D8C7A8 鎏金边线
-    val brand = Color.rgb(29, 107, 98)         // #1D6B62 石青青绿
-    val brandDeep = Color.rgb(20, 79, 73)      // #144F49 深黛青
-    val brandBright = Color.rgb(44, 139, 126)  // #2C8B7E 亮石青
-    val soft = Color.rgb(228, 240, 235)        // #E4F0EB 淡青绿洗底
-    val softBorder = Color.rgb(200, 221, 212)  // #C8DDD4 玉雾描边
-    val softer = Color.rgb(244, 240, 228)      // #F4F0E4 暖宣提示底
-    val success = Color.rgb(31, 138, 101)      // #1F8A65 翠玉在线绿
-    val successSoft = Color.rgb(228, 240, 235) // #E4F0EB
-    val danger = Color.rgb(184, 66, 49)        // #B84231 朱砂印红
-    val dangerSoft = Color.rgb(247, 230, 226)  // #F7E6E2 淡朱砂
-    val dangerBorder = Color.rgb(230, 184, 174)// #E6B8AE
-    val gold = Color.rgb(176, 139, 79)         // #B08B4F 古铜鎏金
-    val moonGold = Color.rgb(231, 206, 156)    // #E7CE9C 暖金月晕
-    val disabled = Color.rgb(236, 230, 218)    // #ECE6DA
+    // Clean light palette used by the UU-style dashboard.
+    val bg = Color.rgb(244, 248, 246)
+    val railBg = Color.rgb(250, 252, 251)
+    val surface = Color.rgb(255, 255, 255)
+    val surfaceSoft = Color.rgb(241, 247, 244)
+    val ink = Color.rgb(28, 39, 35)
+    val inkSoft = Color.rgb(67, 86, 78)
+    val muted = Color.rgb(92, 108, 101)
+    val line = Color.rgb(218, 231, 224)
+    val lineGold = Color.rgb(205, 220, 211)
+    val brand = Color.rgb(24, 125, 105)
+    val brandDeep = Color.rgb(15, 91, 77)
+    val brandBright = Color.rgb(47, 157, 132)
+    val soft = Color.rgb(226, 244, 237)
+    val softBorder = Color.rgb(188, 222, 208)
+    val softer = Color.rgb(239, 247, 243)
+    val success = Color.rgb(29, 145, 100)
+    val successSoft = Color.rgb(226, 244, 237)
+    val danger = Color.rgb(190, 65, 52)
+    val dangerSoft = Color.rgb(250, 232, 229)
+    val dangerBorder = Color.rgb(235, 190, 183)
+    val gold = Color.rgb(176, 139, 79)
+    val moonGold = Color.rgb(231, 206, 156)
+    val disabled = Color.rgb(232, 241, 236)
 
     // Light viewer aliases kept for compatibility
     val viewerBg = surfaceSoft

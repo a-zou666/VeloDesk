@@ -45,12 +45,8 @@ internal class PhoneHomeLayout(private val activity: Activity) : HomeLayout {
                 addView(account, LinearLayout.LayoutParams(-2, dp(38)))
             }, LinearLayout.LayoutParams(-1, -2))
             addView(View(activity).apply { setBackgroundColor(UiTheme.line) }, LinearLayout.LayoutParams(-1, maxOf(1, dp(1))))
-            addView(status, LinearLayout.LayoutParams(-1, -2))
-            val bodyStack = stack().apply {
-                addView(banner, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(16), dp(14), dp(16), dp(2)) })
-                addView(content)
-            }
-            addView(scrolling(bounded(bodyStack, 580)), LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(status, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(16), dp(8), dp(16), 0) })
+            addView(scrolling(bounded(content, 580)), LinearLayout.LayoutParams(-1, 0, 1f))
             addView(View(activity).apply { setBackgroundColor(UiTheme.line) }, LinearLayout.LayoutParams(-1, maxOf(1, dp(1))))
             addView(LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -101,9 +97,6 @@ internal class TabletHomeLayout(private val activity: Activity) : HomeLayout {
                         addView(tab, LinearLayout.LayoutParams(-1, dp(46)).apply { bottomMargin = dp(6) })
                     }
                 }, LinearLayout.LayoutParams(-1, 0, 1f))
-                // Subtle Qinglü silhouette accent at lower rail
-                addView(QingluLandscapeView(activity, showMoon = true, cornerRadiusDp = 12),
-                    LinearLayout.LayoutParams(-1, dp(58)).apply { setMargins(dp(12), 0, dp(12), dp(8)) })
                 addView(View(activity).apply { setBackgroundColor(UiTheme.line) },
                     LinearLayout.LayoutParams(-1, maxOf(1, dp(1))).apply { setMargins(dp(14), 0, dp(14), dp(8)) })
                 addView(FrameLayout(activity).apply {
@@ -115,11 +108,7 @@ internal class TabletHomeLayout(private val activity: Activity) : HomeLayout {
             // Right Xuan Paper Main Canvas
             addView(stack().apply {
                 addView(status, LinearLayout.LayoutParams(-1, -2))
-                val mainBody = stack().apply {
-                    addView(banner, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(20), dp(16), dp(20), dp(0)) })
-                    addView(content)
-                }
-                addView(scrolling(bounded(mainBody, 1240)), LinearLayout.LayoutParams(-1, 0, 1f))
+                addView(scrolling(bounded(content, 1240)), LinearLayout.LayoutParams(-1, 0, 1f))
             }, LinearLayout.LayoutParams(0, -1, 1f))
         }
     }

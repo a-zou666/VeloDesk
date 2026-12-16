@@ -111,7 +111,8 @@ class NvEncoder : public webrtc::VideoEncoder {
           const size_t start=refs_.size()>dpb_refs_?refs_.size()-dpb_refs_:0;
           for(size_t i=start;i<refs_.size();++i){
             if(refs_[i].first>ltr_fid&&refs_[i].second!=ltr_slots_[size_t(best_slot)].ts){
-              api_.nvEncInvalidateRefFrames(encoder_,refs_[i].second);
+              const NVENCSTATUS st=api_.nvEncInvalidateRefFrames(encoder_,refs_[i].second);
+              if(st!=NV_ENC_SUCCESS&&st!=NV_ENC_ERR_INVALID_PARAM)return false;
             }
           }
         }

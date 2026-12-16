@@ -33,7 +33,7 @@ class RemoteUi(private val activity: Activity) {
     val clipboard = remoteButton("剪贴板：开")
     val quality = remoteButton("画质")
     val metrics = label("RTT — · — FPS", 11.5f, UiTheme.hudMuted)
-    val touchMode = remoteButton("触控板")
+    val touchMode = remoteButton("直接触摸")
     val scrollMode = remoteButton("滚动：整格")
     val more = remoteButton("更多设置")
     val drag = remoteButton("拖动")
@@ -132,6 +132,9 @@ class RemoteUi(private val activity: Activity) {
     }
 
     init {
+        mousePanel.visibility = View.GONE
+        rightClick.visibility = View.GONE
+        drag.visibility = View.GONE
         root.setBackgroundColor(UiTheme.bg)
         home.isFillViewport = true
         root.addView(home, FrameLayout.LayoutParams(-1, -1))
@@ -686,17 +689,23 @@ class RemoteUi(private val activity: Activity) {
                     if (kotlin.math.abs(dx) > slop || kotlin.math.abs(dy) > slop) moved = true
                     if (moved) {
                         val lp = handle.layoutParams as FrameLayout.LayoutParams
+                        val minX = -lp.leftMargin.toFloat()
+                        val maxX = (availW - handle.width - lp.leftMargin).toFloat().coerceAtLeast(minX)
+                        val minY = (dp(12) - lp.topMargin).toFloat()
+                        val maxY = (availH - handle.height - dp(12) - lp.topMargin).toFloat().coerceAtLeast(minY)
                         handle.translationX = (baseX + dx).coerceIn(
-                            -lp.leftMargin.toFloat(),
-                            (availW - handle.width - lp.leftMargin).toFloat()
+                            minX, maxX
                         )
                         handle.translationY = (baseY + dy).coerceIn(
-                            (dp(12) - lp.topMargin).toFloat(),
-                            (availH - handle.height - dp(12) - lp.topMargin).toFloat()
+                            minY, maxY
                         )
                     }
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_CANCEL -> {
+                    positionEdgeHandle()
+                    applyEdgeHandleAppearance()
+                }
+                MotionEvent.ACTION_UP -> {
                     if (moved) {
                         val lp = handle.layoutParams as FrameLayout.LayoutParams
                         val centerX = lp.leftMargin + handle.translationX + handle.width / 2f
@@ -749,7 +758,12 @@ class RemoteUi(private val activity: Activity) {
 
     fun setTouchMode(touchpad: Boolean) {
         touchMode.text = if (touchpad) "触控板" else "直接触摸"
-        drag.visibility = if (touchpad) View.VISIBLE else View.GONE
+        val mouseControlsVisible = touchpad && !hardwareMouse
+        mousePanel.visibility = if (mouseControlsVisible) View.VISIBLE else View.GONE
+        rightClick.visibility = if (mouseControlsVisible) View.VISIBLE else View.GONE
+        drag.visibility = if (mouseControlsVisible) View.VISIBLE else View.GONE
+        if (!touchpad) showMouse(false)
+        configureToolbar()
     }
 
     fun selected(button: Button, selected: Boolean) {

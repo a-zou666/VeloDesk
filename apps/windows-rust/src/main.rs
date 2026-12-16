@@ -107,7 +107,7 @@ fn sync_busy(u:&Workbench,ops:&refresh::Operations) {
     use slint::Model;
     u.set_busy(ops.any());u.set_account_busy(ops.has("account"));u.set_server_busy(ops.has("configure"));u.set_share_busy(ops.has("share"));
     u.set_refresh_busy(ops.has("refresh"));u.set_prefs_busy(ops.has("prefs"));u.set_connect_busy(ops.has("resolve")||ops.has("pair"));u.set_qr_busy(ops.has("qr"));u.set_diagnostics_busy(ops.has("diagnostics"));u.set_upload_diagnostics_busy(ops.has("upload-diagnostics"));
-    u.set_confirm_busy(ops.group("revoke")||ops.group("grant-revoke")||ops.group("forget")||ops.has("revoke-all")||ops.has("account")||ops.has("share"));u.set_revoke_all_busy(ops.has("revoke-all"));
+    u.set_confirm_busy(ops.group("revoke")||ops.group("grant-revoke")||ops.group("forget")||ops.group("delete-device")||ops.has("revoke-all")||ops.has("account")||ops.has("share"));u.set_revoke_all_busy(ops.has("revoke-all"));
     for(model,kind)in [(u.get_saved(),"saved"),(u.get_devices(),"owned"),(u.get_grants(),"revoke")] {
         if let Some(v)=model.as_any().downcast_ref::<VecModel<DeviceRow>>() { for i in 0..v.row_count() {let mut row=v.row_data(i).expect("row");let target=if kind=="owned"{row.id.chars().filter(|c|c.is_ascii_digit()).collect::<String>()}else{row.grant.to_string()};let busy=ops.has(&refresh::key(kind,&target));if row.busy!=busy{row.busy=busy;v.set_row_data(i,row);}} }
     }
@@ -721,8 +721,12 @@ fn run() -> Result<()> {
     let c = ctx.clone();
     ui.on_select_device(move |id| {
         let context=c.borrow();let u=weak.unwrap();let clean=id.chars().filter(|c|c.is_ascii_digit()).collect::<String>();
-        if let Some(d)=context.snapshot.as_ref().and_then(|s|s.devices.as_ref()).and_then(|v|v.iter().find(|d|d.id==clean)) {
-            u.set_modal_text(format!("{}\n{}\n{}",d.name,state::group(&d.id),if d.online{"在线"}else{"离线"}).into());u.set_modal("device".into());
+        if let Some(d)=context.snapshot.as_ref().and_then(|s|s.devices.as_ref()).and_then(|v|v.iter().find(|d|d.id==clean)).cloned() {
+            drop(context);
+            c.borrow_mut().selected_device=clean.clone();
+            u.set_selected_device(clean.clone().into());
+            u.set_rename_input(d.name.clone().into());
+            u.set_modal_text(format!("{}\n{}\n{}\n最后在线：{}",d.name,state::group(&d.id),if d.online{"在线"}else{"离线"},state::date(d.last_seen)).into());u.set_modal_error("".into());u.set_modal("device".into());
         }
     });
     let weak = ui.as_weak();
@@ -740,8 +744,9 @@ fn run() -> Result<()> {
     let command_sessions = sessions.clone();
     ui.on_command(move|action,param|{
         let u=weak.unwrap();let a=action.as_str();u.set_feedback("".into());u.set_feedback_error(false);u.set_modal_error("".into());
-        if a.starts_with("confirm-"){let action=&a[8..];let selected=c.borrow().selected_device.clone();c.borrow_mut().confirm=Some(json!({"action":action,"grant":param.as_str(),"device":selected,"admin":u.get_admin()}));u.set_modal_text(if action=="rotate-code"{"更换验证码会停止当前连接，并重新开启远程协助。确认继续？"}else if action=="logout"{"退出登录会停止本机远程协助。确认退出？"}else if action=="forget"{"仅从常用列表移除，不撤销远端授权。"}else{"确认撤销授权？此设备下次连接需要重新验证。"}.into());u.set_modal("confirm".into());return;}
+        if a.starts_with("confirm-"){let action=&a[8..];let selected=c.borrow().selected_device.clone();c.borrow_mut().confirm=Some(json!({"action":action,"grant":param.as_str(),"device":selected,"admin":u.get_admin()}));u.set_modal_text(if action=="rotate-code"{"更换验证码会停止当前连接，并重新开启远程协助。确认继续？"}else if action=="logout"{"退出登录会停止本机远程协助。确认退出？"}else if action=="forget"{"仅从常用列表移除，不撤销远端授权。"}else if action=="delete-device"{"删除后，这台设备将从账号设备列表移除。确认删除？"}else if action=="grant-revoke"{"确认撤销授权？此设备下次连接需要重新验证。"}else{"确认撤销授权？"}.into());u.set_modal("confirm".into());return;}
         if a=="copy-share" {let result=clipboard_win::set_clipboard_string(&format!("VeloDesk 设备码：{}\n验证码：{}",u.get_my_device(),u.get_my_code()));u.set_feedback_error(result.is_err());u.set_feedback(match result{Ok(())=>"已复制".into(),Err(e)=>format!("复制失败：{e}").into()});return;}
+        if a=="copy-device-id" {let value=state::group(&u.get_selected_device());let result=clipboard_win::set_clipboard_string(&value);u.set_feedback_error(result.is_err());u.set_feedback(match result{Ok(())=>"设备码已复制".into(),Err(e)=>format!("复制失败：{e}").into()});return;}
         if a=="share"{command_prefs.borrow_mut().admin=u.get_admin();if let Err(e)=native::save(&command_path,&command_prefs.borrow()){u.set_feedback_error(true);u.set_feedback(e.into());return;}}
         if a=="restart-backend"{if !command_ops.borrow_mut().start("refresh"){return;}sync_busy(&u,&command_ops.borrow());command_inflight.set(true);send.send(Request::StartBackend).expect("start backend");return;}
         if a=="refresh" {if live && !command_inflight.get() {command_ops.borrow_mut().start("refresh");sync_busy(&u,&command_ops.borrow());command_inflight.set(true);send.send(Request::Refresh(true,Some("refresh".into()))).expect("refresh worker");}return;}
@@ -782,7 +787,10 @@ fn run() -> Result<()> {
             },
             "share"=>json!({"action":"share","admin":u.get_admin()}),
             "prefs"=>json!({"action":"prefs","quality":quality_catalog()["tiers"][u.get_quality_index() as usize]["value"],"network":(["auto","fixed","cellular"][u.get_network_index() as usize])}),
+            "clear-recent"=>json!({"action":"clear-recent"}),
             "grants"=>{if param.is_empty(){c.borrow_mut().selected_device=String::new();}u.set_grants(rows(vec![]));u.set_modal_text("正在读取授权…".into());u.set_modal("grants".into());json!({"action":a,"device":c.borrow().selected_device})},
+            "rename-device"=>{let device=u.get_selected_device().chars().filter(|ch|ch.is_ascii_digit()).collect::<String>();let name=u.get_rename_input().trim().to_string();if name.is_empty(){u.set_modal_error("设备名称不能为空".into());return;}json!({"action":"rename-device","device":device,"name":name})},
+            "delete-device"=>{let device=u.get_selected_device().chars().filter(|ch|ch.is_ascii_digit()).collect::<String>();json!({"action":"delete-device","device":device})},
             "qr"=>{u.set_qr_image(slint::Image::default());u.set_modal("qr".into());u.set_modal_error("正在生成…".into());json!({"action":"qr"})},
             "resolve"=>json!({"action":"resolve","device":u.get_device_input().chars().filter(|c|c.is_ascii_digit()).collect::<String>(),"code":u.get_code_input().chars().filter(|c|c.is_ascii_digit()).collect::<String>(),"remember":u.get_remember()}),
             "saved"=>json!({"action":"saved","grant":param.as_str()}),
@@ -800,7 +808,7 @@ fn run() -> Result<()> {
             u.set_session_target(target.into());
         }
         if !live {u.set_feedback("布局夹具：未发送到真实服务".into());return;}
-        let actual=payload["action"].as_str().expect("action");let target=if actual=="owned"{payload["device"].as_str().expect("device")}else{payload["grant"].as_str().unwrap_or("")};
+        let actual=payload["action"].as_str().expect("action");let target=payload["device"].as_str().or_else(||payload["grant"].as_str()).unwrap_or("");
         let operation=refresh::key(actual,target);if !command_ops.borrow_mut().start(&operation){return;}
         u.set_action_label(match payload["action"].as_str(){Some("login")=>"登录中…",Some("register")=>"注册中…",Some("logout")=>"正在退出登录…",Some("configure")=>"正在保存服务器配置…",_=>"正在处理…"}.into());sync_busy(&u,&command_ops.borrow());send.send(Request::Action(payload,operation)).expect("action worker");
     });

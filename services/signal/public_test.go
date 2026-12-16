@@ -40,7 +40,7 @@ func TestDiagLogEndpoint(t *testing.T) {
 	if strings.Contains(out.Body.String(), "203.0.113.7") || strings.Contains(out.Body.String(), "2001:db8::1") || !strings.Contains(out.Body.String(), "x.x.x.x") || !strings.Contains(out.Body.String(), "x:x") {
 		t.Fatalf("unexpected scrubbed log: %s", out.Body.String())
 	}
-	if _, err := os.Stat(filepath.Join(dir, "diag-logs", "diag-"+time.Now().Format("20060102")+".log")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "diag-logs", "diag-"+time.Now().UTC().Format("20060102")+".log")); err != nil {
 		t.Fatal(err)
 	}
 }

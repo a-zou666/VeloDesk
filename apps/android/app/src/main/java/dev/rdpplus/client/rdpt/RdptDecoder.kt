@@ -97,21 +97,32 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
     private fun configure(w: Int, h: Int) {
         release()
         helper.setTextureSize(w, h)
-        val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
-        format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(w * h, 1 shl 20))
-        format.setInteger(MediaFormat.KEY_PRIORITY, 0)
-        val codecName = c.name.lowercase()
-        if (Build.VERSION.SDK_INT >= 30) {
-            val caps = c.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            if (caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        var setupCodec: MediaCodec? = null
+        try {
+            val c = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).also { setupCodec = it }
+            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h)
+            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(w * h, 1 shl 20))
+            format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+            val codecName = c.name.lowercase()
+            if (Build.VERSION.SDK_INT >= 30) {
+                val caps = c.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                if (caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
+            // Vendor switches that stop the decoder holding frames back for reordering we never use.
+            if ("qcom" in codecName || "qti" in codecName) { format.setInteger("vendor.qti-ext-dec-low-latency.enable", 1); format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt()) }
+            if ("mtk" in codecName) format.setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
+            c.configure(format, surface, null, 0)
+            c.start()
+            codec = c; width = w; height = h; name = c.name
+        } catch (error: Exception) {
+            if (codec == null) {
+                setupCodec?.let { failedCodec ->
+                    try { failedCodec.stop() } catch (_: Exception) {}
+                    try { failedCodec.release() } catch (_: Exception) {}
+                }
+            }
+            throw error
         }
-        // Vendor switches that stop the decoder holding frames back for reordering we never use.
-        if ("qcom" in codecName || "qti" in codecName) { format.setInteger("vendor.qti-ext-dec-low-latency.enable", 1); format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt()) }
-        if ("mtk" in codecName) format.setInteger("vendor.rtc-ext-dec-low-latency.enable", 1)
-        c.configure(format, surface, null, 0)
-        c.start()
-        codec = c; width = w; height = h; name = c.name
     }
     private fun release() {
         val c = codec ?: return
