@@ -138,7 +138,8 @@ struct rpv_session {
    if(!rdpt)return;
    auto reason=rdpt->reason();rdpt_committed=rdpt_committed||rdpt->committed();rdpt.reset();
    if(closed||reason=="close"||reason=="reconnect"||rdpt_fallback_active.load())return;
-   if(reason=="channel_closed"||rdpt_committed){give_up_rdpt(reason);return;}
+   // Keep startup fallback eligibility identical to Android RdptPolicy.
+   if(reason=="channel_closed"||reason=="channel_create"||reason=="channel"||reason=="bad_answer"||rdpt_committed){give_up_rdpt(reason);return;}
    request_rdpt_fallback(reason);
  }
  void request_rdpt_fallback(const std::string& reason){
@@ -294,7 +295,7 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
  text<<"DROP core_latest_frame_replaced="<<dropped<<" source=explicit_counters renderer_drop=unknown\n";text<<"jitter_buffer_target_ms="<<buffer_target_ms<<" jitter_buffer_minimum_ms="<<buffer_minimum_ms<<" nack_count="<<nack_count<<" pli_count="<<pli_count<<" fir_count="<<fir_count<<" playout_min_ms=0 playout_max_ms=20\n";for(auto& e:events)text<<e<<'\n';diagnostics=text.str();s.path=bytes(path);s.diagnostics=bytes(diagnostics);if(cb.on_stats)cb.on_stats(cb.user,&s);
  }
  void tick(){if(!started||state==RPV_FAILED)return;const auto t=now();
- if(!rdpt&&rdpt_channel_created&&!rdpt_committed&&rdpt_channel_at&&!open(rdpt_channel)&&t-rdpt_channel_at>10000){give_up_rdpt("channel");return;}
+ if(!rdpt&&rdpt_channel_created&&!rdpt_committed&&rdpt_channel_at&&!open(rdpt_channel)&&t-rdpt_channel_at>10000){give_up_rdpt("channel_create");return;}
  if(rdpt){rdpt->tick();if(rdpt->stopped())finish_rdpt();}else if(!rdpt_attempted&&rdpt_channel_created)start_rdpt();/* also covers a channel that opened before its observer */if(state==RPV_FAILED)return;
  if(rdpt_fallback_active.load()&&rdpt_fallback_deadline&&t>=rdpt_fallback_deadline&&!rdpt_fallback_frame_seen.load()){give_up_rdpt("fallback_timeout");return;}
  {const bool fallback_waiting=rdpt_fallback_active.load()&&!rdpt_fallback_frame_seen.load();const bool want=fallback_waiting||(rdpt?(rdpt->suspect()||(rdpt_committed&&!rdpt->active())):(rdpt_committed&&!rdpt_fallback_active.load()));/* Keep the last picture during a brief interruption. */if(want!=rdpt_recovering){rdpt_recovering=want;if(want)notify(RPV_RECOVERING,"抗丢包线路恢复中…");else if(welcomed&&!lost_at)notify(RPV_CONNECTED);}}

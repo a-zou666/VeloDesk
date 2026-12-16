@@ -24,16 +24,17 @@ std::vector<uint8_t> shard(uint32_t seq, uint32_t frame, size_t size, uint8_t in
 
 int main() {
   {
-    // A burst while scrolling or watching video left 48 KB queued on a ~2 Mbps
-    // path. Don't spend CPU, quota or counters on packets that won't be enqueued.
+    // A burst leaves 48 KB queued on a ~2 Mbps path. Preserve key-frame repair
+    // while suppressing ordinary P-frame repairs.
     Sender sender(7);
     sender.on_frame(0, 0, std::vector<uint8_t>(60'000, 0xA5), true);
-    Feedback fb; fb.session = 7; fb.nacks.push_back({0, whole_frame, 0});
+    sender.on_frame(1, 1, std::vector<uint8_t>(60'000, 0xA5), false);
+    Feedback fb; fb.session = 7; fb.nacks = {{1, whole_frame, 0}, {0, whole_frame, 0}};
     fb.received = 40; fb.lost = 60; fb.runs = 4; fb.delay_ms = 236;
     sender.set_send_budget(2'000'000, 48'000);
-    check(sender.on_feedback(60'000, fb).empty() && sender.repair_shards() == 0,
-          "queued repair consumed the retransmission budget before admission");
-    check(sender.fec_rate(60'000, false) <= 0.04 && sender.fec_rate(60'000, true) <= 0.08,
+    check(!sender.on_feedback(60'000, fb).empty() && sender.repair_shards() > 0,
+          "queued sender suppressed key-frame repair");
+    check(sender.fec_rate(60'000, false) <= 0.04 && sender.fec_rate(60'000, true) >= 0.15,
           "congestion inflated parity and prevented the queue from draining");
     sender.set_send_budget(2'000'000, 0);
     size_t wire = 0;
@@ -44,6 +45,18 @@ int main() {
     sender.discard_pending_frames();
     check(sender.on_feedback(330'000, fb).empty(), "repaired an abandoned frame after a queue flush");
     check(sender.estimator().loss(330'000) > 0.5, "discarding frames erased path statistics");
+  }
+  {
+    Sender sender(7);
+    sender.set_rtt_ms(60);
+    Feedback fb; fb.has_ack = true; fb.received = 89; fb.lost = 11; fb.runs = 1;
+    sender.on_feedback(0, fb);
+    check(sender.effective_repair_horizon_us() == 172'000, "RFI repair horizon diverged from receiver formula");
+    check(sender.fec_rate(0, false) < 0.30, "moderate loss drove FEC excessively high");
+    Sender severe(7);
+    fb.received = 65; fb.lost = 35; fb.has_ack = false;
+    severe.on_feedback(0, fb);
+    check(severe.fec_rate(0, false) <= 0.20, "extreme loss exceeded policer-safe FEC cap");
   }
   {
     Sender sender(7);
@@ -59,6 +72,8 @@ int main() {
     fb.nacks.push_back({0, 0, 4});
     check(!sender.on_feedback(70'000, fb).empty(), "available path failed to repair");
     check(sender.encoder_budget_bps(70'000, 4'000'000) < budget, "reactive repairs not charged to encoder");
+    check(sender.encoder_budget_bps(70'000, 4'000'000) >= 2'000'000,
+          "repair burst collapsed encoder budget below pacing floor");
     check(sender.fec_rate(7'000'000, false) == 0, "idle loss estimate never expired");
     Feedback clean; clean.received = 20;
     sender.on_feedback(7'000'000, clean);

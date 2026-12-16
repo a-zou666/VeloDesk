@@ -1,10 +1,12 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -114,6 +116,24 @@ func validateDesktopDiagnosticEvents(events []desktopDiagnosticEvent) error {
 	return nil
 }
 
+func filterDesktopDiagnosticEvents(events []desktopDiagnosticEvent) []desktopDiagnosticEvent {
+	valid := make([]desktopDiagnosticEvent, 0, len(events))
+	var previous uint64
+	for _, event := range events {
+		if event.Seq == 0 || event.Seq <= previous || len(event.Line) == 0 || len(event.Line) > 400 || strings.ContainsAny(event.Line, "\r\n") || !safeDesktopDiagnosticLine(event.Line) {
+			log.Printf("VIEWER_DIAG invalid_event_skipped seq=%d", event.Seq)
+			continue
+		}
+		if at, err := time.Parse(time.RFC3339Nano, event.At); err != nil || at.Location() != time.UTC {
+			log.Printf("VIEWER_DIAG invalid_event_skipped seq=%d", event.Seq)
+			continue
+		}
+		valid = append(valid, event)
+		previous = event.Seq
+	}
+	return valid
+}
+
 var diagnosticNumber = regexp.MustCompile(`^-?[0-9]+(?:\.[0-9]+)?$`)
 var diagnosticLabel = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,40}$`)
 
@@ -153,8 +173,9 @@ func safeDesktopDiagnosticLine(line string) bool {
 }
 
 func (d *desktopBridge) uploadViewerDiagnostics(in desktopRequest) (any, error) {
-	if err := validateDesktopDiagnosticEvents(in.Events); err != nil {
-		return nil, err
+	in.Events = filterDesktopDiagnosticEvents(in.Events)
+	if len(in.Events) == 0 {
+		return nil, errors.New("diagnostic batch contains no valid events")
 	}
 	d.mu.Lock()
 	pair := d.viewers[in.Handle]
@@ -180,4 +201,196 @@ func (d *desktopBridge) uploadViewerDiagnostics(in desktopRequest) (any, error) 
 	}
 	// queuedThrough confirms durable local storage. Only the uploader consumes the remote ACK.
 	return map[string]any{"queuedThrough": through}, nil
+}
+
+func (d *desktopBridge) uploadDiagnosticsNow() (int, error) {
+	d.mu.Lock()
+	if d.diagnosticUploads == nil {
+		u, err := newDesktopDiagnosticUploads(filepath.Dir(d.profilePath))
+		if err != nil {
+			d.mu.Unlock()
+			return 0, err
+		}
+		d.diagnosticUploads = u
+	}
+	u := d.diagnosticUploads
+	remote := d.remote
+	pairs := make([]*viewerPair, 0, len(d.viewers))
+	for _, pair := range d.viewers {
+		pairs = append(pairs, pair)
+	}
+	profilePath := d.profilePath
+	d.mu.Unlock()
+	profile, err := readProfile(profilePath)
+	if err != nil {
+		return 0, err
+	}
+	contexts := map[string]desktopDiagnosticRequest{}
+	if remote != nil && profile.Token != "" {
+		token := profile.Token
+		contexts[diagnosticServerScope(remote)] = func(method, path, body string) (int, string, error) { return remote.request(method, path, token, body) }
+	}
+	for _, pair := range pairs {
+		contexts[diagnosticServerScope(pair.remote)] = pair.request
+	}
+	if len(contexts) == 0 {
+		return 0, errors.New("no active account or room token for diagnostics")
+	}
+	before := 0
+	u.mu.Lock()
+	for _, s := range u.sessions {
+		before += len(s.Events)
+	}
+	u.nextAttempt = time.Time{}
+	u.mu.Unlock()
+	var uploadErr error
+	for {
+		u.mu.Lock()
+		u.nextAttempt = time.Time{}
+		pending := 0
+		for _, s := range u.sessions {
+			pending += len(s.Events)
+		}
+		u.mu.Unlock()
+		if pending == 0 {
+			break
+		}
+		if err = u.flush(contexts, time.Now()); err != nil {
+			uploadErr = err
+			break
+		}
+		u.mu.Lock()
+		after := 0
+		for _, s := range u.sessions {
+			after += len(s.Events)
+		}
+		u.mu.Unlock()
+		if after >= pending {
+			uploadErr = errors.New("diagnostic queue has pending events without matching credentials")
+			break
+		}
+	}
+	uploaded := before
+	u.mu.Lock()
+	remaining := 0
+	for _, s := range u.sessions {
+		remaining += len(s.Events)
+	}
+	u.mu.Unlock()
+	uploaded -= remaining
+	if uploadErr != nil {
+		return uploaded, uploadErr
+	}
+	hostUploaded, err := d.uploadHostLogTail(contexts)
+	if err != nil {
+		return uploaded, err
+	}
+	return uploaded + hostUploaded, nil
+}
+
+// uploadDiagnosticsBounded keeps UI and shutdown callers from waiting on a
+// slow diagnostics endpoint indefinitely. The upload worker may finish its
+// current request after the caller's deadline; queued events remain durable.
+func (d *desktopBridge) uploadDiagnosticsBounded(timeout time.Duration) (int, error) {
+	type result struct {
+		n   int
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		n, err := d.uploadDiagnosticsNow()
+		done <- result{n: n, err: err}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	select {
+	case r := <-done:
+		return r.n, r.err
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+func (d *desktopBridge) uploadHostLogTail(contexts map[string]desktopDiagnosticRequest) (int, error) {
+	path := filepath.Join(d.sessionDir, "rdpplus-host.exe.log")
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	lines := strings.Split(strings.TrimRight(string(data), "\r\n"), "\n")
+	if len(lines) > 200 {
+		lines = lines[len(lines)-200:]
+	}
+	events := make([]hostDiagnosticEvent, 0, 60)
+	session, err := newDiagnosticUUID()
+	if err != nil {
+		return 0, err
+	}
+	device, err := diagnosticDeviceID(filepath.Dir(d.profilePath))
+	if err != nil {
+		return 0, err
+	}
+	seq := uint64(0)
+	uploaded := 0
+	flush := func() error {
+		if len(events) == 0 {
+			return nil
+		}
+		var request desktopDiagnosticRequest
+		if d.remote != nil {
+			request = contexts[diagnosticServerScope(d.remote)]
+		}
+		if request == nil {
+			for _, pairRequest := range contexts {
+				request = pairRequest
+				break
+			}
+		}
+		if request == nil {
+			return errors.New("no active token for host diagnostics")
+		}
+		body, e := json.Marshal(map[string]any{"source": "windows-host", "device": device, "device_name": diagnosticDeviceName(), "session": session, "events": events})
+		if e != nil {
+			return e
+		}
+		code, response, e := request("POST", "/v1/diag-log", string(body))
+		if e != nil {
+			return e
+		}
+		if code != 200 {
+			return fmt.Errorf("host diagnostic upload HTTP %d", code)
+		}
+		var ack struct {
+			AcceptedThrough uint64 `json:"acceptedThrough"`
+		}
+		if e = json.Unmarshal([]byte(response), &ack); e != nil {
+			return e
+		}
+		if ack.AcceptedThrough < events[len(events)-1].Seq {
+			return errors.New("host diagnostic upload incomplete acknowledgement")
+		}
+		uploaded += len(events)
+		events = events[:0]
+		return nil
+	}
+	for _, line := range lines {
+		clean, at, keep := hostDiagnosticLine(line, time.Now())
+		if !keep {
+			continue
+		}
+		seq++
+		events = append(events, hostDiagnosticEvent{Seq: seq, At: at.UTC().Format(time.RFC3339Nano), Line: clean})
+		if len(events) == 60 {
+			if err = flush(); err != nil {
+				return uploaded, err
+			}
+		}
+	}
+	if err = flush(); err != nil {
+		return uploaded, err
+	}
+	return uploaded, nil
 }

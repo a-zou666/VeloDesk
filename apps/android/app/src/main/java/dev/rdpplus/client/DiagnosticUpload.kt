@@ -6,6 +6,8 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
@@ -14,6 +16,12 @@ import java.io.FileOutputStream
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import android.content.Context
+import java.net.URL
+import java.net.URLEncoder
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import javax.net.ssl.*
 
 /** Only connection metadata may cross the diagnostic upload boundary. */
 internal object DiagnosticPrivacy {
@@ -54,39 +62,44 @@ internal class DiagnosticUploadQueue(
     private var sequence = 0L
     private var dropped = 0L
     private var droppedAtMs = 0L
+    private var droppedSeq = 0L
+    private var lastBatchIncludedDropped = false
     private var generation = 0L
     private var persistenceScheduled = false
     @Volatile var retired: Boolean = false
         private set
     fun retire() { retired = true }
+    internal fun storagePath(): String? = storage?.absolutePath
     init { require(capacity >= 2) }
     @Synchronized fun offer(raw: String, atMs: Long): Boolean {
         val line = DiagnosticPrivacy.line(raw) ?: return false
-        if (pending.size >= capacity) { dropped++; droppedAtMs = atMs; changed(); return false }
-        val at = Instant.ofEpochMilli(atMs).toString()
-        if (dropped > 0) {
-            pending.addLast(DiagnosticEvent(++sequence, at, "DIAGNOSTICS_DROPPED count=$dropped reason=queue_full"))
-            dropped = 0
-            if (pending.size >= capacity) { dropped++; droppedAtMs = atMs; changed(); return false }
+        if (pending.size >= capacity) {
+            pending.removeFirst(); dropped++; droppedAtMs = atMs
+            if (droppedSeq == 0L) droppedSeq = ++sequence
         }
+        val at = Instant.ofEpochMilli(atMs).toString()
         pending.addLast(DiagnosticEvent(++sequence, at, line))
         changed()
         return true
     }
-    @Synchronized fun batch(): DiagnosticBatch? {
-        if (dropped > 0 && pending.size < capacity) {
-            pending.addLast(DiagnosticEvent(++sequence, Instant.ofEpochMilli(droppedAtMs).toString(), "DIAGNOSTICS_DROPPED count=$dropped reason=queue_full"))
-            dropped = 0
-            changed()
-        }
-        if (pending.isEmpty()) return null
+    @Synchronized fun batch(maxEvents: Int = 80): DiagnosticBatch? {
+        if (pending.isEmpty() && dropped == 0L) return null
         val selected = ArrayList<DiagnosticEvent>()
         var json = ""
-        for (event in pending) {
+        val summary = if (dropped > 0) DiagnosticEvent(droppedSeq, Instant.ofEpochMilli(droppedAtMs).toString(), "DIAGNOSTICS_DROPPED count=$dropped reason=queue_full") else null
+        val eventLimit = maxEvents.coerceAtLeast(1)
+        // Real queued records take precedence; append the summary only when the
+        // batch has a slot. This preserves the ring buffer's latest real records.
+        val realEvents = pending.toList().take(eventLimit)
+        val candidates = (realEvents + if (pending.size < capacity && realEvents.size < eventLimit) listOfNotNull(summary) else emptyList()).sortedBy { it.seq }
+        lastBatchIncludedDropped = false
+        for (event in candidates) {
+            if (selected.size >= eventLimit) break
             val candidate = selected + event
             val encoded = encode(candidate)
-            if (candidate.size > 80 || encoded.toByteArray(Charsets.UTF_8).size > 48 * 1024) break
+            if (encoded.toByteArray(Charsets.UTF_8).size > 48 * 1024) break
             selected.add(event); json = encoded
+            if (event === summary) lastBatchIncludedDropped = true
         }
         check(selected.isNotEmpty()) { "A diagnostic event exceeds the request size budget" }
         return DiagnosticBatch(selected, json)
@@ -94,12 +107,14 @@ internal class DiagnosticUploadQueue(
     @Synchronized fun acknowledge(lastSeq: Long) {
         val before = pending.size
         while (pending.isNotEmpty() && pending.first().seq <= lastSeq) pending.removeFirst()
-        if (before != pending.size) changed()
+        if (dropped > 0 && lastBatchIncludedDropped && droppedSeq <= lastSeq) { dropped = 0; droppedSeq = 0L }
+        lastBatchIncludedDropped = false
+        if (before != pending.size || dropped == 0L) changed()
     }
     @Synchronized fun size(): Int = pending.size + if (dropped > 0) 1 else 0
     @Synchronized fun discard(): Int {
         val count = pending.size.toLong() + dropped
-        pending.clear(); dropped = 0; changed()
+        pending.clear(); dropped = 0; droppedSeq = 0L; changed()
         return count.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
     }
     private fun changed() {
@@ -135,8 +150,8 @@ internal class DiagnosticUploadQueue(
         if (pending.isEmpty() && dropped == 0L) return null
         val bytes = ByteArrayOutputStream()
         DataOutputStream(bytes).use { output ->
-            output.writeInt(1); output.writeUTF(device); output.writeUTF(DiagnosticPrivacy.label(deviceName)); output.writeUTF(session)
-            output.writeLong(sequence); output.writeLong(dropped); output.writeLong(droppedAtMs); output.writeInt(pending.size)
+            output.writeInt(2); output.writeUTF(device); output.writeUTF(DiagnosticPrivacy.label(deviceName)); output.writeUTF(session)
+            output.writeLong(sequence); output.writeLong(dropped); output.writeLong(droppedAtMs); output.writeLong(droppedSeq); output.writeInt(pending.size)
             pending.forEach { event -> output.writeLong(event.seq); output.writeUTF(event.at); output.writeUTF(event.line) }
         }
         return bytes.toByteArray()
@@ -165,15 +180,18 @@ internal class DiagnosticUploadQueue(
         internal fun restore(file: File, failure: (String) -> Unit): DiagnosticUploadQueue {
             require(file.length() in 1..2_097_152) { "Invalid diagnostic queue size" }
             DataInputStream(file.inputStream().buffered()).use { input ->
-                require(input.readInt() == 1) { "Unsupported diagnostic queue format" }
+                val formatVersion = input.readInt()
+                require(formatVersion == 1 || formatVersion == 2) { "Unsupported diagnostic queue format" }
                 val device = input.readUTF(); val name = input.readUTF(); val session = input.readUTF()
                 require(UUID.fromString(device).toString() == device && UUID.fromString(session).toString() == session)
                 require(file.name == session + ".queue")
                 val queue = DiagnosticUploadQueue(device, name, session, storage = file, storageFailure = failure)
                 queue.retire()
                 queue.sequence = input.readLong(); queue.dropped = input.readLong(); queue.droppedAtMs = input.readLong()
+                queue.droppedSeq = if (formatVersion == 2) input.readLong() else if (queue.dropped > 0) ++queue.sequence else 0L
                 val count = input.readInt()
                 require(queue.sequence >= 0 && queue.dropped >= 0 && count in 0..1024)
+                require((queue.dropped == 0L && queue.droppedSeq == 0L) || (queue.dropped > 0 && queue.droppedSeq in 1..queue.sequence))
                 repeat(count) {
                     val event = DiagnosticEvent(input.readLong(), input.readUTF(), input.readUTF())
                     require(event.seq > (queue.pending.lastOrNull()?.seq ?: 0L) && event.seq <= queue.sequence)
@@ -238,7 +256,10 @@ internal class DiagnosticUploader(
     private val completion = CompletableFuture<Boolean>()
     private var queues: List<DiagnosticUploadQueue>? = null
     private var retryBatch: Pair<DiagnosticUploadQueue, DiagnosticBatch>? = null
-    private fun pendingQueues(): List<DiagnosticUploadQueue> = queues ?: (historyDirectory?.let { DiagnosticSpool.restore(it, queue, failure) } ?: listOf(queue)).also { queues = it }
+    private fun pendingQueues(): List<DiagnosticUploadQueue> = queues ?: (historyDirectory?.let { DiagnosticSpool.restore(it, queue, failure) } ?: listOf(queue)).also {
+        queues = it
+        ACTIVE_OUTBOX_FILES.addAll(it.mapNotNull { q -> q.storagePath() })
+    }
     private fun pendingCount(): Int = pendingQueues().sumOf { it.size() }
     private fun now() = System.nanoTime() / 1_000_000L
     fun offer(line: String, atMs: Long = System.currentTimeMillis()) {
@@ -269,6 +290,7 @@ internal class DiagnosticUploader(
         try { DiagnosticUploadQueue.awaitPersistence() }
         catch (error: Exception) { failure("DIAGNOSTICS_STORAGE_WAIT_ERROR type=" + error.javaClass.simpleName) }
         synchronized(lock) { completion.complete(success); scheduled?.cancel(false); scheduled = null; executor.shutdown() }
+        ACTIVE_OUTBOX_FILES.removeAll(queues.orEmpty().mapNotNull { it.storagePath() }.toSet())
     }
     private fun upload() {
         try { uploadNext() }
@@ -314,7 +336,95 @@ internal class DiagnosticUploader(
         if (drained) finish(true)
     }
     companion object {
+        internal val ACTIVE_OUTBOX_FILES = ConcurrentHashMap.newKeySet<String>()
         internal fun acknowledgedThrough(json: String): Long? =
             Regex("""^\s*\{\s*"acceptedThrough"\s*:\s*(\d+)\s*\}\s*$""").matchEntire(json)?.groupValues?.get(1)?.toLongOrNull()
+    }
+}
+
+data class ManualUploadResult(val ok: Boolean, val uploadedCount: Int, val message: String)
+
+/** Synchronous by design; callers should invoke this from a worker thread. */
+object ManualDiagnosticUpload {
+    private val uploading = AtomicBoolean(false)
+    fun uploadNow(context: Context, serverUrl: String, pin: String, roomToken: String? = null,
+                  room: String? = null, loginToken: String? = null, deviceId: String? = null,
+                  deviceName: String? = null, currentSnapshot: String? = null): ManualUploadResult =
+        upload(context, serverUrl, pin, roomToken, room, loginToken, deviceId, deviceName, currentSnapshot) { json, auth, targetRoom, base -> sendHttps(json, auth, targetRoom, base, pin) }
+
+    internal fun upload(context: Context, serverUrl: String, pin: String, roomToken: String?, room: String?,
+                        loginToken: String?, deviceId: String?, deviceName: String?, currentSnapshot: String?,
+                        send: (String, String?, String?, String) -> Pair<Int, String>): ManualUploadResult =
+        upload(context.filesDir, serverUrl, pin, roomToken, room, loginToken?.takeIf { it.isNotBlank() } ?: runCatching { DeviceAccount(context).read().optString("token").takeIf { it.isNotBlank() } }.getOrNull(), deviceId, deviceName, currentSnapshot, send)
+
+    internal fun upload(filesDir: File, serverUrl: String, pin: String, roomToken: String?, room: String?,
+                        loginToken: String?, deviceId: String?, deviceName: String?, currentSnapshot: String?,
+                        send: (String, String?, String?, String) -> Pair<Int, String>): ManualUploadResult {
+        if (!uploading.compareAndSet(false, true)) return ManualUploadResult(false, 0, "正在上传日志，请稍候")
+        return try { uploadUnlocked(filesDir, serverUrl, pin, roomToken, room, loginToken, deviceId, deviceName, currentSnapshot, send) }
+        finally { uploading.set(false) }
+    }
+
+    private fun uploadUnlocked(filesDir: File, serverUrl: String, pin: String, roomToken: String?, room: String?,
+                        loginToken: String?, deviceId: String?, deviceName: String?, currentSnapshot: String?,
+                        send: (String, String?, String?, String) -> Pair<Int, String>): ManualUploadResult {
+        return try {
+            require(pin.matches(Regex("[a-fA-F0-9]{64}")))
+            val token = loginToken?.takeIf { it.isNotBlank() }
+            if (roomToken.isNullOrBlank() && token.isNullOrBlank()) return ManualUploadResult(false, 0, "请先登录账号或连接服务器")
+            val root = File(filesDir, "diagnostic-outbox")
+            val queues = mutableListOf<DiagnosticUploadQueue>()
+            if (root.exists()) root.walkTopDown().filter { it.isFile && it.extension == "queue" && it.absolutePath !in DiagnosticUploader.ACTIVE_OUTBOX_FILES }.forEach { file ->
+                queues.add(DiagnosticUploadQueue.restore(file) {})
+            }
+            val snapshotQueue = DiagnosticUploadQueue(deviceId ?: UUID.randomUUID().toString(), deviceName ?: "Android")
+            currentSnapshot.orEmpty().lineSequence().take(10000).forEach { snapshotQueue.offer(it, System.currentTimeMillis()) }
+            if (snapshotQueue.size() > 0) queues.add(snapshotQueue)
+            var count = 0
+            for (queue in queues) while (queue.size() > 0) {
+                val batch = queue.batch(60) ?: break
+                var (status, body) = if (!roomToken.isNullOrBlank() && !room.isNullOrBlank()) send(batch.json, roomToken, room, serverUrl)
+                    else 401 to ""
+                if (status == 401 || status == 403) {
+                    if (token.isNullOrBlank()) return ManualUploadResult(false, count, "请先登录账号或连接服务器")
+                    val fallback = send(batch.json, token, null, serverUrl)
+                    status = fallback.first; body = fallback.second
+                }
+                if (status !in 200..299) return ManualUploadResult(false, count, "上传失败（HTTP $status）")
+                val ack = DiagnosticUploader.acknowledgedThrough(body)
+                if (ack == null || ack < batch.events.last().seq) return ManualUploadResult(false, count, "上传失败（服务器确认无效）")
+                count += batch.events.size
+                queue.acknowledge(batch.events.last().seq)
+            }
+            ManualUploadResult(true, count, "已上传 $count 条日志")
+        } catch (error: Exception) { ManualUploadResult(false, 0, "上传失败（${error.message ?: error.javaClass.simpleName}）") }
+    }
+
+    private fun sendHttps(json: String, auth: String?, room: String?, serverUrl: String, pin: String): Pair<Int, String> {
+        val expected = pin.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val trust = object : X509TrustManager {
+            override fun getAcceptedIssuers() = emptyArray<X509Certificate>()
+            override fun checkClientTrusted(chain: Array<X509Certificate>?, type: String?) = error("Not a TLS client")
+            override fun checkServerTrusted(chain: Array<X509Certificate>?, type: String?) {
+                val cert = chain?.firstOrNull() ?: error("缺少服务器证书")
+                cert.checkValidity()
+                require(java.security.MessageDigest.isEqual(expected, java.security.MessageDigest.getInstance("SHA-256").digest(cert.encoded))) { "服务器证书不匹配" }
+            }
+        }
+        val ssl = SSLContext.getInstance("TLS").apply { init(null, arrayOf<TrustManager>(trust), SecureRandom()) }
+        val query = room?.let { "?room=" + URLEncoder.encode(it, "UTF-8") }.orEmpty()
+        val connection = URL(serverUrl.trimEnd('/') + "/v1/diag-log$query").openConnection() as HttpsURLConnection
+        connection.sslSocketFactory = ssl.socketFactory
+        connection.hostnameVerifier = HostnameVerifier { _, _ -> true }
+        connection.connectTimeout = 8000; connection.readTimeout = 12000; connection.instanceFollowRedirects = false
+        connection.requestMethod = "POST"; connection.setRequestProperty("Authorization", "Bearer $auth")
+        connection.setRequestProperty("Content-Type", "application/json"); connection.doOutput = true
+        try {
+            connection.outputStream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+            val status = connection.responseCode
+            val input = if (status in 200..299) connection.inputStream else connection.errorStream
+            val body = input?.bufferedReader(Charsets.UTF_8)?.use { it.readText().take(262144) }.orEmpty()
+            return status to body
+        } finally { connection.disconnect() }
     }
 }

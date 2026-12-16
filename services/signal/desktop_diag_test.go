@@ -57,6 +57,27 @@ func TestDesktopDiagnosticValidationRejectsSensitiveFields(t *testing.T) {
 	}
 }
 
+func TestDesktopDiagnosticPoisonEventIsSkipped(t *testing.T) {
+	events := diagnosticTestEvents()
+	events[0].Line = "VIEWER_FAILED error=secret"
+	filtered := filterDesktopDiagnosticEvents(events)
+	if len(filtered) != 1 || filtered[0].Seq != 8 {
+		t.Fatalf("poison row was not isolated: %+v", filtered)
+	}
+}
+
+func TestUploadDiagnosticsReturnsExplicitResultWithoutCredentials(t *testing.T) {
+	d := &desktopBridge{profilePath: filepath.Join(t.TempDir(), "profile.dat")}
+	out, err := d.action(desktopRequest{Action: "upload-diagnostics"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, ok := out.(map[string]any)
+	if !ok || result["ok"] != false || result["uploaded"] != 0 || result["error"] == "" {
+		t.Fatalf("unclear upload result: %#v", out)
+	}
+}
+
 func TestDesktopDiagnosticSpoolRetriesAndRecoversAfterExit(t *testing.T) {
 	directory := t.TempDir()
 	u, err := newDesktopDiagnosticUploads(directory)

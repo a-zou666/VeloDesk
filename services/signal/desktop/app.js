@@ -710,6 +710,11 @@ $("openLog").onclick = () => withBusy($("openLog"), "打开中…", async () => 
   await api("open-log");
   notice("已在文件管理器中打开日志目录", 2500);
 }, "settingsError");
+$("uploadDiag").onclick = () => withBusy($("uploadDiag"), "上传中…", async () => {
+  const out = await api("upload-diagnostics");
+  if (out.ok !== true) throw Error(`已上传部分/失败: ${out.error || "服务未确认上传成功"}`);
+  flash($("uploadDiag"), `已上传 ${out.uploaded || 0} 条`);
+}, "settingsError");
 
 /* ---------- Quality summary ---------- */
 function updateOptionSummary() {

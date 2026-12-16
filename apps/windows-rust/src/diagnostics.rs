@@ -34,6 +34,18 @@ pub struct Upload {
     owner: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 impl Upload {
+    pub fn flush(&self) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut pending = self.inbox.queue.lock().expect("diagnostic queue mutex");
+        pending.urgent = true;
+        self.inbox.wake.notify_one();
+        while !pending.events.is_empty() || pending.dirty {
+            let now = Instant::now();
+            if now >= deadline { return Err("等待诊断日志写入本地服务超时".into()); }
+            pending = self.inbox.wake.wait_timeout(pending, deadline - now).expect("diagnostic flush wait").0;
+        }
+        Ok(())
+    }
     pub fn start(bridge: Bridge, handle: String, session: String, scope: String) -> Result<Self, String> {
         let directory = bridge.source_directory.as_ref().ok_or("诊断日志缺少本地目录")?.join("diagnostic-pending");
         let mut pending=Pending::default();
@@ -159,6 +171,7 @@ fn run(inbox: Arc<Inbox>, mut store: impl FnMut(&[Event]) -> Result<u64, String>
                     Ok(()) => {},
                     Err(error) => eprintln!("VIEWER_DIAG spool_failed error={error}"),
                 }
+                inbox.wake.notify_all();
             }
             let now = Instant::now();
             if pending.stopping && pending.events.is_empty() { return; }
@@ -198,6 +211,7 @@ fn run(inbox: Arc<Inbox>, mut store: impl FnMut(&[Event]) -> Result<u64, String>
                 backoff = (backoff * 2).min(Duration::from_secs(30));
             }
         }
+        inbox.wake.notify_all();
     }
 }
 

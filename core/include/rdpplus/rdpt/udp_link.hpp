@@ -218,7 +218,12 @@ class UdpLink {
       } else if (c->type == Type::pong && plain->size() == common_size + 4) {
         const uint32_t sent = uint32_t(detail::get(plain->data() + common_size, 4));
         const double rtt = double(uint32_t(uint32_t(now) - sent)) / 1000.0;
-        if (rtt > 750) continue;
+        bool has_selection = false;
+        {
+          std::lock_guard lock(peer_mutex_);
+          has_selection = selected_.has_value();
+        }
+        if (rtt > (has_selection ? 3000 : 750)) continue;
         {
           std::lock_guard lock(peer_mutex_);
           if (!selected_) { selected_ = *i; locked_ = true; }
@@ -253,8 +258,8 @@ class UdpLink {
       const int64_t now = link_now_us();
       const double dt = double(now - last) / 1e6; last = now;
       const uint32_t rate = pacing_bps_.load();
-      const double capacity = rate ? std::clamp(rate / 8.0 * 0.006, 4500.0, 12000.0) : 24000.0;
-      tokens = std::min(capacity, tokens + (rate ? rate / 8.0 * 1.08 : 1e12) * dt);
+      const double capacity = rate ? std::clamp(rate / 8.0 * 0.025, 4500.0, 50000.0) : 24000.0;
+      tokens = std::min(capacity, tokens + (rate ? rate / 8.0 * 1.015 : 1e12) * dt);
       send_binds(now);
       if (now >= next_ping) {
         std::vector<sockaddr_in6> targets;
@@ -280,6 +285,7 @@ class UdpLink {
         }
         for (auto& d : ready) {
           const bool shard = set_shard_sequence(d, shard_seq);
+          set_shard_capture_ms(d, uint32_t(now / 1000));
           if (seal_send(d.data(), d.size(), *to) && shard) ++shard_seq;
         }
       }

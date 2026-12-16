@@ -32,7 +32,9 @@ const (
 	refuseAuth        = 1
 	refuseCapacity    = 2
 	refuseMismatch    = 3
-	relayEndIdle      = 30 * time.Second
+	// RDPT sends authenticated link heartbeats while a session is idle. Keep a
+	// full heartbeat interval of slack so scheduling pauses do not evict a pair.
+	relayEndIdle      = 45 * time.Second
 	relayMaxPairs     = 256
 	relayPairsPerRoom = 4
 	// Per pair and direction.
@@ -69,6 +71,7 @@ type rdptRelay struct {
 	byAddr          map[netip.AddrPort]*relayPair
 	pairCount       atomic.Int64
 	lastSweep       time.Time
+	sweepCheck      atomic.Int64
 	forwarded       atomic.Uint64
 	dropped         atomic.Uint64
 	forwardedBytes  atomic.Uint64
@@ -146,9 +149,32 @@ func (r *rdptRelay) bind(conn net.PacketConn, addr netip.AddrPort, p []byte) []b
 	if !hmac.Equal(mac.Sum(nil), p[29+ulen:]) {
 		return relayReply(relayRefused, role, token, refuseAuth)
 	}
+	// Replays are common under UDP reordering. Resolve them under a read lock so
+	// they never queue behind the writer needed for another endpoint's rebind.
+	r.mu.RLock()
+	existing := r.pairs[token]
+	if existing != nil && existing.room == room {
+		end := existing.ends[role-1]
+		if end != nil {
+			end.mu.Lock()
+			replay := nonce <= end.nonce
+			end.mu.Unlock()
+			if replay {
+				r.mu.RUnlock()
+				return nil
+			}
+		}
+	}
+	r.mu.RUnlock()
+	// Most binds update an existing pair. Avoid a global exclusive lock merely
+	// to discover that no sweep is due; recheck after taking it before sweeping.
+	sweepDue := now.Sub(time.Unix(0, r.sweepCheck.Load())) >= time.Second
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.sweep(now)
+	if sweepDue && now.Sub(r.lastSweep) >= time.Second {
+		r.sweep(now)
+		r.sweepCheck.Store(now.UnixNano())
+	}
 	pair := r.pairs[token]
 	if pair == nil {
 		if expired {

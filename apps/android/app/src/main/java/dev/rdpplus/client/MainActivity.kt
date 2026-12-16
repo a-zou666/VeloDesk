@@ -16,9 +16,11 @@ import android.os.Handler
 import android.os.Looper
 import android.view.*
 import android.widget.*
+import java.util.concurrent.atomic.AtomicBoolean
 import org.webrtc.SurfaceViewRenderer
 
 class MainActivity : Activity(), InputManager.InputDeviceListener {
+    private val diagnosticUploadInProgress = AtomicBoolean(false)
     private val main = Handler(Looper.getMainLooper())
     private val autoReconnect = AutoReconnect()
     private val retryConnect = Runnable { if (!isDestroyed && session == null) connect() }
@@ -386,6 +388,8 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 connectionDiagnostics?.let { fullReport(it) } ?: "暂无诊断数据",
                 positiveText = "复制诊断",
                 onPositive = { ui.diagnostics.performClick() },
+                neutralText = "上传日志",
+                onNeutral = { uploadDiagnostics() },
                 negativeText = "关闭",
                 monospace = true
             )
@@ -450,6 +454,26 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         quality=QualityTiers.current(intent.getStringExtra("quality"))
         intent.getStringExtra("pairing")?.let { pairingLink=it;main.post { if(!isDestroyed)connect() } }
         Thread { ExitRecords.unreported(applicationContext)?.let { report -> main.post { if (!isDestroyed) showExitReport(report) } } }.start()
+    }
+    private fun uploadDiagnostics(snapshotOverride: String? = null) {
+        if (!diagnosticUploadInProgress.compareAndSet(false, true)) return
+        val values = android.net.Uri.parse(pairingLink).let { uri ->
+            val host = uri.getQueryParameter("host") ?: ""
+            val port = uri.getQueryParameter("port") ?: "8443"
+            val server = if (host.isNotEmpty()) "https://$host:$port" else ""
+            Triple(server, uri.getQueryParameter("pin") ?: "", uri.getQueryParameter("room"))
+        }
+        val roomToken = android.net.Uri.parse(pairingLink).getQueryParameter("key")
+        val snapshot = snapshotOverride ?: connectionDiagnostics?.snapshot()
+        Thread {
+            val result = try {
+                ManualDiagnosticUpload.uploadNow(applicationContext, values.first, values.second,
+                    roomToken = roomToken, room = values.third, currentSnapshot = snapshot)
+            } catch (e: Exception) {
+                ManualUploadResult(false, 0, e.message ?: "日志上传失败")
+            }
+            main.post { diagnosticUploadInProgress.set(false); if (!isDestroyed) Toast.makeText(this, result.message, Toast.LENGTH_LONG).show() }
+        }.start()
     }
     /** The previous process froze or crashed; offer what it left behind, since its live report is gone. */
     private fun showExitReport(report: String) {

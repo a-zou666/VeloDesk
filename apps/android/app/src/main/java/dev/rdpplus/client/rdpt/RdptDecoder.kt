@@ -46,23 +46,30 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
         while (running) {
             val frame = try { decodeGate.poll() } catch (_: InterruptedException) { null }
             try {
-                if (frame != null) feed(frame)
                 drain(info)
+                if (frame != null) feed(frame, info)
             } catch (e: Exception) {
-                decodeGate.discontinuity(); release(); wantKey()
+                decodeGate.discontinuity(requireIdr = true); release(); wantKey()
                 if (++errors >= 3) { running = false; failed("decoder_${e.javaClass.simpleName}") }
             }
         }
     }
-    private fun feed(frame: RdptReceiver.Frame) {
+    private fun feed(frame: RdptReceiver.Frame, info: MediaCodec.BufferInfo) {
         val header = RdptWire.decodeVideoHeader(frame.data) ?: return inputLost()
-        if (!decodeGate.canSubmit(frame.key, header.key)) {
+        if (!decodeGate.canSubmit(frame.key, header.key, recovery = frame.recovery)) {
             if (frame.key != header.key) wantKey()
             return
         }
         if (header.key && (codec == null || header.width != width || header.height != height)) configure(header.width, header.height)
         val c = codec ?: return inputLost()
-        val index = c.dequeueInputBuffer(20_000)
+        var index = c.dequeueInputBuffer(20_000)
+        if (index < 0 && (frame.key || frame.recovery)) {
+            val until = android.os.SystemClock.elapsedRealtime() + 100L
+            while (index < 0 && running && android.os.SystemClock.elapsedRealtime() < until) {
+                drain(info)
+                index = c.dequeueInputBuffer(10_000)
+            }
+        }
         if (index < 0) return inputLost()
         val buffer = c.getInputBuffer(index)
         val n = frame.data.size - RdptWire.VIDEO_HEADER_SIZE
@@ -71,11 +78,12 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
             return inputLost()
         }
         buffer.clear(); buffer.put(frame.data, RdptWire.VIDEO_HEADER_SIZE, n)
-        c.queueInputBuffer(index, 0, n, System.nanoTime() / 1000, 0)
-        decodeGate.submitted(frame.key)
+        c.queueInputBuffer(index, 0, n, System.nanoTime() / 1000,
+            if (frame.key && Build.VERSION.SDK_INT >= 21) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+        decodeGate.submitted(frame.key, recovery = frame.recovery)
     }
     private fun inputLost() {
-        decodeGate.discontinuity()
+        decodeGate.discontinuity(requireIdr = true)
         wantKey()
     }
     private fun drain(info: MediaCodec.BufferInfo) {

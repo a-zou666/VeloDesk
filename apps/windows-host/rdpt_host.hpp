@@ -229,6 +229,11 @@ class FrameAdmission {
     return int64_t(bytes) * 8000000 / std::max(1u, bps);
   }
   Decision check(int64_t now, int64_t delay, int fps) {
+    observe_queue(now, observed_queue_bytes_);
+    const int64_t previous_delay = last_delay_;
+    const bool delay_decreased = previous_delay >= 0 && delay < previous_delay;
+    if (delay_decreased) last_delay_progress_us_ = now;
+    last_delay_ = delay;
     const auto limit = std::clamp(1000000 / std::max(1, fps), 40000, 90000);
     if (delay <= limit) {
       blocked_since_ = -1;
@@ -237,16 +242,39 @@ class FrameAdmission {
     if (blocked_since_ < 0) blocked_since_ = now;
     // Leave a progressing IDR alone. A rate collapse can strand more than a
     // second of stale video, beyond even the extended first-frame deadline.
-    if (now - blocked_since_ >= 250000 && now - last_reset_ >= 1500000 &&
-        now - blocked_since_ + delay > 1000000) {
+    const bool key_in_flight = keyframe_since_ >= 0 && now - keyframe_since_ < 1500000;
+    const bool progressing = key_in_flight && last_progress_us_ >= keyframe_since_ && now - last_progress_us_ < 250000;
+    const bool delay_progressing = delay_decreased && last_delay_progress_us_ == now &&
+                                   (previous_delay < 1500000 || delay <= previous_delay - 20000);
+    if (now - blocked_since_ > 250000 && !delay_progressing && !progressing &&
+        (!key_in_flight || now - keyframe_since_ >= 1500000) &&
+        now - last_reset_ >= 1500000 && now - blocked_since_ + delay > 1000000) {
       last_reset_ = now;
       blocked_since_ = -1;
       return Decision::resync;
     }
     return Decision::wait;
   }
+  void keyframe_queued(int64_t now, size_t queued_bytes) {
+    keyframe_since_ = now;
+    last_progress_us_ = now;
+    last_queue_bytes_ = queued_bytes;
+    observed_queue_bytes_ = queued_bytes;
+  }
+  void queue_progress(int64_t now, size_t queued_bytes) {
+    observed_queue_bytes_ = queued_bytes;
+    observe_queue(now, queued_bytes);
+    if (queued_bytes == 0) keyframe_since_ = -1;
+  }
  private:
+  void observe_queue(int64_t now, size_t bytes) {
+    if (keyframe_since_ >= 0 && bytes < last_queue_bytes_) last_progress_us_ = now;
+    last_queue_bytes_ = bytes;
+  }
   int64_t blocked_since_ = -1, last_reset_ = -1500000;
+  int64_t last_delay_ = -1, last_delay_progress_us_ = -1;
+  int64_t keyframe_since_ = -1, last_progress_us_ = -1;
+  size_t last_queue_bytes_ = 0, observed_queue_bytes_ = 0;
 };
 
 // The GPU capturer retains an immutable texture for repeated frames. CPU
@@ -384,6 +412,8 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       }
       link_.queue(std::move(packets), false);
       if (key) {
+        std::lock_guard admission_lock(admission_mutex_);
+        admission_.keyframe_queued(now, link_.queued_bytes());
         // Don't restart an IDR while its tail is queued or its acknowledgement is in flight.
         const auto wait = rdpt_host_detail::FrameAdmission::delay_us(link_.queued_bytes(), rate_.rate());
         key_guard_until_us_ = now + std::clamp<int64_t>(wait + int64_t(link_.rtt_ms() * 1000) + 50000, 400000, 1500000);
@@ -540,7 +570,12 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       if (eff_fps == applied_fps_ && now + 1500 < next_encode_us_ && !force_key_) continue;
       const auto debt = rdpt_host_detail::FrameAdmission::delay_us(link_.queued_bytes(), current_rate());
       using Admission = rdpt_host_detail::FrameAdmission;
-      const auto decision = admission_.check(now, debt, eff_fps);
+      Admission::Decision decision;
+      {
+        std::lock_guard admission_lock(admission_mutex_);
+        admission_.queue_progress(now, link_.queued_bytes());
+        decision = admission_.check(now, debt, eff_fps);
+      }
       if (decision == Admission::Decision::wait) {
         ++backpressure_skips_;
         continue;
@@ -566,6 +601,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         const webrtc::VideoEncoder::Settings settings(webrtc::VideoEncoder::Capabilities(false), 1, 1200);
         if (use_nvenc_) {
           auto nv = std::make_unique<NvEncoder>(nullptr, true);
+          nv->set_publish_network_stats(false);
           if (nv->InitEncode(&codec, settings) == 0) {
             nvenc_ = nv.get();
             encoder_ = std::move(nv);
@@ -580,6 +616,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         }
         if (!encoder_) {
           auto mf = std::make_unique<MfH264Encoder>(false, mf_hw_fallback_.load());
+          mf->set_publish_network_stats(false);
           if (mf->InitEncode(&codec, settings) != 0) {
             std::cout << "RDPT_ENCODER init_failed " << enc_w << "x" << enc_h << '\n';
             failed_ = true;
@@ -613,7 +650,8 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       }
       const uint32_t recovery_rate = std::max<uint32_t>(1800000u, uint32_t(double(dip_min_rate_bps_) * 1.4));
       if (dip_min_rate_bps_ > 0 && target >= recovery_rate &&
-          debt <= 40000 && queue_ms_ < 40 &&
+          debt <= 20000 && queue_ms_ < 20 &&
+          now - last_idr_us_ >= 2000000 &&
           now - last_clarity_refresh_us_ >= 3000000) {
         dip_min_rate_bps_ = 0;
         last_clarity_refresh_us_ = now;
@@ -635,11 +673,14 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         if (sender_.take_rfi_request(ack) && receiver_needs_rfi_) { pending_rfi_ = true; pending_rfi_ack_ = ack; }
       }
       if (!forced && !requested_key && pending_rfi_) {
-        const int64_t rfi_gap = std::clamp<int64_t>(int64_t(link_.rtt_ms() * 1000.0), 80000, 300000);
+        const int64_t rfi_gap = std::clamp<int64_t>(int64_t(link_.rtt_ms() * 2200.0), 180000, 650000);
         if (has_ack_.load() && int32_t(last_ack_frame_.load() - pending_rfi_ack_) > 0) pending_rfi_ = false;
-        if (pending_rfi_ && now - last_rfi_us_ >= rfi_gap) {
+        const int64_t same_ack_gap = int64_t(link_.rtt_ms() * 2000.0);
+        if (pending_rfi_ && now - last_rfi_us_ >= rfi_gap &&
+            (pending_rfi_ack_ != last_rfi_ack_ || now - last_rfi_us_ >= same_ack_gap)) {
           pending_rfi_ = false;
           last_rfi_us_ = now;
+          last_rfi_ack_ = pending_rfi_ack_;
           if (nvenc_ && nvenc_->invalidate_refs_after(pending_rfi_ack_)) {
             next_frame_recovery_ = true;
             std::cout << "RDPT_RFI ack_frame=" << pending_rfi_ack_ << '\n';
@@ -708,9 +749,9 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
     const bool relayed = link_.relayed();
     if (relayed == relayed_) return;
     relayed_ = relayed;
-    const uint32_t cap = relayed ? std::min(max_bps_, rdpplus::relay_bps_cap) : max_bps_;
+    const uint32_t cap = relayed ? std::min({max_bps_, rdpplus::relay_bps_cap, 4500000u}) : max_bps_;
     force_key_ = true;
-    admission_ = {};
+    { std::lock_guard admission_lock(admission_mutex_); admission_ = {}; }
     pending_rfi_ = deferred_key_ = false;
     next_frame_recovery_ = false;
     resolution_pressure_since_us_ = resolution_recovery_since_us_ = 0;
@@ -722,7 +763,6 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       receiver_needs_key_ = receiver_needs_rfi_ = false;
       queue_ms_ = 0;
       rate_.set_max(cap);
-      if (relayed) rate_.cap_rate(4500000);
       link_.set_pacing_bps(rate_.rate());
     }
     std::cout << "RDPT_RELAY_SELECTED path=" << peer() << " relay_bound=" << link_.relay_bound()
@@ -773,6 +813,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
   bool relayed_ = false;
   int64_t next_encode_us_ = 0, key_guard_until_us_ = 0;
   rdpt_host_detail::FrameAdmission admission_;
+  std::mutex admission_mutex_;
   rdpt_host_detail::IdleDesktop idle_;
   std::optional<uint32_t> feedback_seq_;
   bool receiver_needs_key_ = false, receiver_needs_rfi_ = false;
@@ -799,6 +840,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
   int floor_width_ = 0, floor_height_ = 0;
   bool resolution_floor_hit_ = false, resolution_floor_pressure_ = false;
   uint32_t applied_ = 0, frame_id_ = 0, pending_rfi_ack_ = 0;
+  uint32_t last_rfi_ack_ = UINT32_MAX;
   int64_t last_idr_us_ = 0, last_rfi_us_ = 0;
   std::atomic<int64_t> min_idr_gap_us_{400000};
   bool deferred_key_ = false, pending_rfi_ = false;

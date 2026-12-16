@@ -125,10 +125,10 @@ internal class RdptReceiver(private val session: Long) {
         pf.blocks.forEach { it.data = null }
     }
     private fun isUseless(pf: Pending) = (keyNeeded && !pf.key) || (recoveryNeeded && !pf.key && !pf.recovery)
-    private fun isStale(pf: Pending) = deliveredAny && pf.done && queueDelayMs > STALE_QUEUE_MS
+    private fun isStale(pf: Pending) = deliveredAny && pf.done && !pf.key && !pf.recovery && queueDelayMs > STALE_QUEUE_MS
     private fun drop(id: Long) { frames.remove(id); next = id + 1 }
     private fun effectiveGiveUpUs(): Long =
-        if (rfiEnabled && deliveredAny) (rttMs * 1800.0).toLong().coerceIn(80_000L, 180_000L) else GIVE_UP_US
+        if (rfiEnabled && deliveredAny) ((rttMs * 2200.0).toLong() + 40_000L).coerceIn(120_000L, 450_000L) else GIVE_UP_US
     private fun requestRepair(nowUs: Long) {
         if (rfiEnabled && deliveredAny && !keyNeeded) {
             recoveryNeeded = true
@@ -173,7 +173,7 @@ internal class RdptReceiver(private val session: Long) {
                 // Dependent P frames can arrive while a large first key is still in flight.
                 // They cannot be decoded before this key, so their presence must not cancel
                 // the key-frame progress window. Only a complete replacement can bypass it.
-                val progressing = pf.key && keyNeeded &&
+                val progressing = (pf.key && keyNeeded || pf.recovery && recoveryNeeded) &&
                     nowUs - pf.firstUs < 1_000_000L && nowUs - pf.lastUs <= limitUs
                 if (!progressing && nowUs - pf.firstUs > limitUs) { requestRepair(nowUs); droppedFrames++; drop(next); continue }
                 return

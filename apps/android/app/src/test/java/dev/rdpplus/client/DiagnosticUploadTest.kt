@@ -5,6 +5,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.DataOutputStream
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -49,15 +50,29 @@ class DiagnosticUploadTest {
         queue.acknowledge(3); assertNull(queue.batch())
     }
 
-    @Test fun fullQueueReportsDropsEvenIfNoNewEventsArrive() {
+    @Test fun fullQueueEvictsOldestAndKeepsLatestTail() {
         val queue = queue(2)
         assertTrue(queue.offer("NET one=1", 0)); assertTrue(queue.offer("NET two=2", 1))
-        repeat(3) { assertFalse(queue.offer("NET excess=1", 2)) }
-        queue.acknowledge(2)
-        val notice = queue.batch()!!.events.single()
-        assertEquals(3L, notice.seq)
-        assertEquals("DIAGNOSTICS_DROPPED count=3 reason=queue_full", notice.line)
-        queue.acknowledge(notice.seq); assertEquals(0, queue.size())
+        assertTrue(queue.offer("NET three=3", 2))
+        assertTrue(queue.offer("NET four=4", 3))
+        val events = queue.batch()!!.events
+        assertEquals(2, events.size)
+        assertTrue(events.any { it.line.contains("three=3") })
+        assertTrue(events.any { it.line.contains("four=4") })
+        assertFalse(events.any { it.line.contains("one=1") || it.line.contains("two=2") })
+    }
+
+    @Test fun manualUploadFallsBackFromRoomAuthAndUploadsSanitizedSnapshot() {
+        val filesDir = temporary.newFolder()
+        val attempts = mutableListOf<Pair<String?, String?>>()
+        val result = ManualDiagnosticUpload.upload(filesDir, "https://example.test", "a".repeat(64), "room-token", "room-id", "login-token", device, "Android", "NET rtt_ms=12\nINPUT text=secret", { json, auth, room, _ ->
+            attempts.add(auth to room)
+            if (attempts.size == 1) 401 to "" else accepted(json)
+        })
+        assertTrue(result.ok)
+        assertEquals(1, result.uploadedCount)
+        assertEquals("已上传 1 条日志", result.message)
+        assertEquals(listOf("room-token" to "room-id", "login-token" to null), attempts)
     }
 
     @Test fun unicodeBatchesRespectActualUtf8BudgetAndEscapeJson() {
@@ -150,6 +165,24 @@ class DiagnosticUploadTest {
         assertEquals(listOf(2L, 3L), restored.batch()!!.events.map { it.seq })
         restored.acknowledge(3); DiagnosticUploadQueue.awaitPersistence()
         assertFalse(file.exists())
+    }
+
+    @Test fun versionOneQueueRestoresWithoutDroppedSequenceField() {
+        val directory = temporary.newFolder()
+        val session = UUID.randomUUID().toString()
+        val file = File(directory, "$session.queue")
+        DataOutputStream(file.outputStream().buffered()).use { output ->
+            output.writeInt(1)
+            output.writeUTF(device); output.writeUTF("Legacy Android"); output.writeUTF(session)
+            output.writeLong(3); output.writeLong(1); output.writeLong(1234)
+            output.writeInt(1)
+            output.writeLong(2); output.writeUTF("1970-01-01T00:00:00.002Z"); output.writeUTF("NET legacy=1")
+        }
+        val restored = DiagnosticUploadQueue.restore(file) { fail(it) }
+        assertEquals(listOf(2L, 4L), restored.batch()!!.events.map { it.seq })
+        assertTrue(restored.batch()!!.events.last().line.startsWith("DIAGNOSTICS_DROPPED count=1"))
+        restored.offer("NET after_restore=1", 2000)
+        assertEquals(listOf(2L, 4L, 5L), restored.batch()!!.events.map { it.seq })
     }
 
     @Test fun newPairingUploadsHistoricalSessionsAndRetainsFailedOnes() {

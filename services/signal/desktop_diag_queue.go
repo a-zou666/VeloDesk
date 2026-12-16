@@ -256,7 +256,18 @@ func (u *desktopDiagnosticUploads) flush(contexts map[string]desktopDiagnosticRe
 		break
 	}
 	u.backoff = time.Second
-	u.nextAttempt = now.Add(5 * time.Second)
+	remaining := false
+	for _, s := range u.sessions {
+		if len(s.Events) > 0 {
+			remaining = true
+			break
+		}
+	}
+	if remaining {
+		u.nextAttempt = time.Time{}
+	} else {
+		u.nextAttempt = now.Add(5 * time.Second)
+	}
 	return u.saveLocked()
 }
 

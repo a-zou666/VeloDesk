@@ -169,13 +169,16 @@ class Receiver {
     return (need_key_ && !pf.key) || (need_recovery_ && !pf.key && !pf.recovery);
   }
   bool is_stale(const Pending& pf) const {
+    // Independent recovery points must remain deliverable even when the queue is deep.
+    if (pf.key || pf.recovery) return false;
     // Keep startup capable of displaying its first complete key frame. There is no prior image
     // to preserve and its first shards may be spread over several pacing intervals.
     return delivered_any_ && pf.done && queue_delay_ms_ > stale_queue_ms;
   }
   void drop(uint32_t id) { frames_.erase(id); next_ = id + 1; }
   int64_t effective_give_up_us() const {
-    if (rfi_enabled_ && delivered_any_) return std::clamp<int64_t>(int64_t(rtt_ms_ * 1800.0), 80000, 180000);
+    if (rfi_enabled_ && delivered_any_)
+      return std::clamp<int64_t>(int64_t(rtt_ms_ * 2200.0) + 40000, 120000, 450000);
     return give_up_us;
   }
   void request_repair(int64_t now_us) {
@@ -230,7 +233,7 @@ class Receiver {
         }
         // A progressing startup key can outlast one playback deadline while dependent P frames
         // arrive. Unique shards extend its wait. A complete replacement key can bypass it above.
-        const bool progressing = pf.key && need_key_ &&
+        const bool progressing = (pf.key || pf.recovery) && (need_key_ || need_recovery_) &&
             now_us - pf.first_us < 1000000 && now_us - pf.last_us <= limit_us;
         if (!progressing && now_us - pf.first_us > limit_us) { request_repair(now_us); ++dropped_; drop(next_); continue; }
         return;

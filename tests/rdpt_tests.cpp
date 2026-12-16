@@ -556,6 +556,18 @@ void rfi_recovery_and_dual_loss() {
     auto rep = storm.on_feedback(200000, heavy);
     CHECK(!rep.empty() && rep.size() <= 20);  // key repaired with cap, P frame skipped at >50% loss
   }
+  // A backed-up pacer suppresses ordinary P-frame NACKs but keeps decoder
+  // recovery traffic eligible for the remaining repair tokens.
+  {
+    Sender queued(7);
+    queued.set_send_budget(2'000'000, 48'000);
+    queued.on_frame(0, 0, std::vector<uint8_t>(5000, 1), false, false);
+    queued.on_frame(1, 1, std::vector<uint8_t>(5000, 2), false, true);
+    Feedback fb; fb.received = 90; fb.lost = 10; fb.runs = 2;
+    fb.nacks = {{0, whole_frame, 0}, {1, whole_frame, 0}};
+    const auto repairs = queued.on_feedback(10'000, fb);
+    CHECK(!repairs.empty() && queued.repair_shards() == repairs.size());
+  }
 
   Sender sender(7);
   Receiver receiver(7, true);

@@ -52,6 +52,15 @@ inline bool set_shard_sequence(std::vector<uint8_t>& packet, uint32_t sequence) 
   return true;
 }
 
+// Stamp each shard when it leaves the local pacer, so receiver queue delay excludes
+// time spent waiting behind other shards in the sender's queue.
+inline bool set_shard_capture_ms(std::vector<uint8_t>& packet, uint32_t tx_ms) {
+  const auto header = decode_common(packet.data(), packet.size());
+  if (!header || header->type != Type::shard || packet.size() < shard_header_size) return false;
+  for (int i = 0; i < 4; ++i) packet[20 + i] = uint8_t(tx_ms >> (8 * i));
+  return true;
+}
+
 // How a frame is cut into shards and FEC blocks. Both ends derive it from the frame size alone.
 struct Layout {
   uint16_t shard_len = 0;

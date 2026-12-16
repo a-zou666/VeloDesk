@@ -194,6 +194,37 @@ void incomplete_frame_is_not_discarded_while_queue_is_high() {
   CHECK(complete.size() == 1 && complete[0].id == 1 && !complete[0].key);
 }
 
+void high_queue_preserves_complete_recovery_points() {
+  {
+    Receiver receiver(7);
+    CHECK(receive(receiver, 1000, shard(0, 100, 0, true)).size() == 1);
+    receiver.set_queue_delay_ms(500);
+    auto key = receive(receiver, 2000, shard(1, 100, 0, true));
+    CHECK(key.size() == 1 && key[0].id == 1 && key[0].key);
+  }
+  {
+    Receiver receiver(7, true);
+    CHECK(receive(receiver, 1000, shard(0, 100, 0, true)).size() == 1);
+    CHECK(receive(receiver, 2000, shard(1, 3300, 0, false)).empty());
+    CHECK(receiver.poll(252001).empty() && receiver.recovery_needed());
+    receiver.set_queue_delay_ms(500);
+    auto recovery = receive(receiver, 253000, shard(2, 100, 0, false, 253u, true));
+    CHECK(recovery.size() == 1 && recovery[0].id == 2 && recovery[0].recovery);
+    CHECK(!receiver.recovery_needed());
+  }
+}
+
+void rtt_deadline_allows_one_nack_round_trip() {
+  Receiver receiver(7, true);
+  receiver.set_rtt_ms(250.0);
+  CHECK(receive(receiver, 1000, shard(0, 100, 0, true)).size() == 1);
+  CHECK(receive(receiver, 2000, shard(1, 3300, 0, false)).empty());
+  CHECK(receive(receiver, 251000, shard(1, 3300, 1, false)).empty());
+  auto completed = receive(receiver, 252000, shard(1, 3300, 2, false));
+  CHECK(completed.size() == 1 && completed[0].id == 1);
+  CHECK(receiver.dropped_frames() == 0);
+}
+
 void stable_large_path_latency_does_not_mark_frames_stale() {
   Receiver receiver(7);
   constexpr int64_t path_offset_us = 30'000'000;
@@ -214,6 +245,8 @@ int main() {
   late_startup_key_recovers_after_early_delta();
   time_varying_queue_burst_loss_reorder_and_replay();
   incomplete_frame_is_not_discarded_while_queue_is_high();
+  high_queue_preserves_complete_recovery_points();
+  rtt_deadline_allows_one_nack_round_trip();
   stable_large_path_latency_does_not_mark_frames_stale();
   std::puts("rdpt_receiver_deadlines_tests passed");
 }

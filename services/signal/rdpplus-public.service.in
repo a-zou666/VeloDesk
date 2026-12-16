@@ -7,7 +7,8 @@ Wants=network-online.target
 Type=simple
 DynamicUser=yes
 LoadCredential=server.json:/opt/rdpplus/private/server.json
-ExecStart=@RELEASE@/rdpplus-public --serve-public --public-config ${CREDENTIALS_DIRECTORY}/server.json
+StateDirectory=rdpplus
+ExecStart=@RELEASE@/rdpplus-public --serve-public --public-config ${CREDENTIALS_DIRECTORY}/server.json --state-dir %S/rdpplus
 Restart=on-failure
 RestartSec=5
 Environment=GOMEMLIMIT=160MiB

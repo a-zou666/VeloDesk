@@ -5,6 +5,7 @@
 #include <deque>
 #include <map>
 #include <vector>
+#include <unordered_map>
 #include "rdpplus/rdpt/envelope.hpp"
 #include "rdpplus/rdpt/rs.hpp"
 #include "rdpplus/rdpt/wire.hpp"
@@ -78,7 +79,7 @@ class Sender {
   void set_rfi_enabled(bool enabled) { rfi_enabled_ = enabled; }
   double rtt_ms() const { return rtt_ms_; }
   int64_t effective_repair_horizon_us() const {
-    if (rfi_enabled_) return std::clamp<int64_t>(int64_t(rtt_ms_ * 1800.0), 80000, 180000);
+    if (rfi_enabled_) return std::clamp<int64_t>(int64_t(rtt_ms_ * 2200.0) + 40000, 120000, 450000);
     return cfg_.repair_horizon_us;
   }
   // True once after the receiver lost its reference chain and asked for a key frame.
@@ -112,7 +113,8 @@ class Sender {
     // A few tiny desktop updates can be smaller than one header. Don't let such an
     // idle window throttle the first real scene change or resumed video.
     const double measured = media >= max_shard_payload ? double(wire) / media : 0;
-    return uint32_t(pacing_bps / std::max(nominal, measured));
+    const double bounded_measured = std::min(measured, nominal * 1.35);
+    return std::max(uint32_t(pacing_bps * 0.50), uint32_t(pacing_bps / std::max(nominal, bounded_measured)));
   }
 
   // Parity share of each block (parity shards / data shards).
@@ -125,10 +127,11 @@ class Sender {
     // When a repair cannot make the deadline, the proactive parity has to cover the loss alone.
     const double df = rtt_ms_ <= dl * 0.4 ? 1.0 : rtt_ms_ >= dl * 0.9 ? 1.8 : 1.0 + 0.8 * (rtt_ms_ - dl * 0.4) / (dl * 0.5);
     const double b = est_.burst();
-    const double bf = b >= 1.8 ? 1.0 + 0.30 * std::min(b - 1.0, 2.2) : 1.0;
-    const double r = std::min(cfg_.alpha * l * df * bf + cfg_.base, 0.50);
-    if (now_us < drain_until_) return std::min(r, key ? 0.08 : 0.04);
-    return key ? std::min(r * 1.4, 0.60) : r;
+    const double bf = b >= 1.8 ? 1.0 + 0.25 * std::min(b - 1.0, 1.6) : 1.0;
+    const double r = std::min(cfg_.alpha * 0.85 * l * df * bf + cfg_.base, 0.45);
+    if (now_us < drain_until_) return key ? std::min(std::max(r, 0.15), 0.20) : std::min(r, 0.04);
+    if (l >= 0.35) return std::min(r, 0.20);
+    return key ? std::min(r * 1.4, 0.50) : r;
   }
 
   std::vector<std::vector<uint8_t>> on_frame(int64_t now_us, uint32_t frame_id, std::vector<uint8_t> data, bool key, bool recovery = false) {
@@ -195,7 +198,8 @@ class Sender {
       rfi_ack_frame_ = fb.ack_frame;
     }
     if (fb.has_ack) rfi_enabled_ = true;
-    if (!cfg_.repair || (pacing_bps_ && queued_bytes_ > double(pacing_bps_) / 80)) return out;
+    if (!cfg_.repair) return out;
+    const bool skip_pframe_repairs = pacing_bps_ && queued_bytes_ > double(pacing_bps_) / 80;
     const int64_t rtt_us = int64_t(rtt_ms_ * 1000);
     const int64_t horizon_us = effective_repair_horizon_us();
     // The receiver reports queueing delay in the existing FEEDBACK field. Extend this frame's
@@ -217,11 +221,13 @@ class Sender {
     std::stable_sort(ordered_nacks.begin(), ordered_nacks.end(), [&](const Nack* a, const Nack* b) {
       return recovery_priority(a) && !recovery_priority(b);
     });
+    std::unordered_map<uint32_t, int> recovery_repair_count;
     for (const Nack* nack_ptr : ordered_nacks) {
       const auto& nack = *nack_ptr;
       auto it = frames_.find(nack.frame);
       if (it == frames_.end()) continue;
       auto& st = it->second;
+      if (skip_pframe_repairs && !st.key && !st.recovery) continue;
       if (now_us > st.capture_us + horizon_us + (st.key || st.recovery ? queue_delay_us : 0)) continue;  // would arrive after the receiver gave up
       if (l > 0.50 && !st.key && !st.recovery) continue;  // extreme loss: save bandwidth for key/recovery frames
       const size_t first = nack.block == whole_frame ? 0 : nack.block, last = nack.block == whole_frame ? st.layout.ks.size() : size_t(nack.block) + 1;
@@ -240,12 +246,14 @@ class Sender {
         const int room = std::min(max_shards - k - st.next_parity[b], int(st.repair_limit[b]) - sent);
         if (now_us < drain_until_) extra = 0;
         int n = std::min({missing + extra, room, std::max(4, k / 2)});
+        if (st.key || st.recovery) n = std::min(n, std::max(0, 20 - recovery_repair_count[nack.frame]));
         const size_t cost = st.layout.shard_len + wire_header;
         if (pacing_bps_) n = std::min(n, int(repair_tokens_ / cost));
         if (!n) continue;
         if (pacing_bps_) repair_tokens_ -= cost * n;
         record_cost(now_us, 0, cost * n);
         for (int i = 0; i < n; ++i) { out.push_back(shard(nack.frame, st, b, k + st.next_parity[b]++)); ++repair_shards_; }
+        if (st.key || st.recovery) recovery_repair_count[nack.frame] += n;
         st.last_repair[b] = now_us;
       }
     }

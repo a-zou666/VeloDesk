@@ -130,6 +130,7 @@ pub struct Panel {
     timer: Timer,
     closed: Rc<Cell<bool>>,
     manager: Option<Manager>,
+    diagnostics: crate::diagnostics::Upload,
 }
 struct Input {
     size: (u32, u32),
@@ -309,6 +310,8 @@ impl Panel {
         }
         let diagnostics = crate::diagnostics::Upload::start(bridge.clone(), info["handle"].as_str().expect("validated handle").to_owned(), info["diagnosticSession"].as_str().unwrap_or_default().to_owned(), info["diagnosticScope"].as_str().unwrap_or_default().to_owned())?;
         let logger = start_viewer_logger(diagnostics.clone());
+        let command_diagnostics = diagnostics.clone();
+        let command_bridge = bridge.clone();
         queue_viewer_log(&logger, "VIEWER_SESSION_OPEN", "connecting", "unknown", 0, None, None, false, 0, "session_open");
         let ui = SessionWindow::new().map_err(|e| e.to_string())?;
         ui.set_brand_image(crate::icon());
@@ -339,7 +342,7 @@ impl Panel {
         ui.set_quality_index(quality_index as i32);
         let audio_enabled = !fixture || info["fixtureAudio"] == true;
         ui.set_audio(audio_enabled);
-        let manager = Manager::start(bridge.clone(), info, quality, view_only, audio_enabled, diagnostics);
+        let manager = Manager::start(bridge.clone(), info, quality, view_only, audio_enabled, diagnostics.clone());
         let shared = manager.shared.clone();
         let tx = manager.tx.clone();
         let input = Rc::new(RefCell::new(Input {
@@ -450,6 +453,20 @@ impl Panel {
                         u.set_status("诊断已复制并同步到远端剪贴板".into());
                     } else {
                         u.set_status("诊断已复制到剪贴板".into());
+                    }
+                }
+                "upload-diagnostics" => {
+                    let result = command_diagnostics.flush().and_then(|_| command_bridge.call(&serde_json::json!({"action":"upload-diagnostics"})));
+                    match result {
+                        Ok(reply) => if reply["ok"].as_bool() == Some(true) {
+                            match reply["uploaded"].as_u64() {
+                                Some(count) => u.set_status(format!("已上传 {count} 条日志").into()),
+                                None => u.set_status("已上传部分/失败: 服务响应缺少 uploaded 数量".into()),
+                            }
+                        } else {
+                            u.set_status(format!("已上传部分/失败: {}", reply["error"].as_str().unwrap_or("服务未确认上传成功")).into())
+                        },
+                        Err(error) => u.set_status(format!("上传诊断日志失败：{error}").into()),
                     }
                 }
                 "disconnect" => {
@@ -845,7 +862,11 @@ impl Panel {
             timer,
             closed,
             manager: Some(manager),
+            diagnostics,
         })
+    }
+    pub fn flush_diagnostics(&self) -> Result<(), String> {
+        self.diagnostics.flush()
     }
     pub fn tick(&mut self) -> bool {
         !self.closed.get()

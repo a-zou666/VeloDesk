@@ -4,6 +4,10 @@ static_assert(can_request_startup_fallback(false,false));
 static_assert(!can_request_startup_fallback(true,false));
 static_assert(!can_request_startup_fallback(false,true));
 static_assert(!can_request_startup_fallback(true,true));
+// Android RdptPolicy permits compatibility selection only for startup failures
+// that do not indicate a broken control channel or malformed negotiation.
+static_assert(!can_request_startup_fallback(true,false));
+static_assert(can_request_startup_fallback(false,false));
 // Original WebRTC frames remain hidden until the host acknowledges startup selection.
 static_assert(!accepts_video_frame(2,99,2,false,false));
 static_assert(!accepts_video_frame(2,99,2,true,false));

@@ -106,7 +106,7 @@ fn sync_rows<T:Clone+PartialEq+'static>(model:ModelRc<T>,desired:Vec<T>)->ModelR
 fn sync_busy(u:&Workbench,ops:&refresh::Operations) {
     use slint::Model;
     u.set_busy(ops.any());u.set_account_busy(ops.has("account"));u.set_server_busy(ops.has("configure"));u.set_share_busy(ops.has("share"));
-    u.set_refresh_busy(ops.has("refresh"));u.set_prefs_busy(ops.has("prefs"));u.set_connect_busy(ops.has("resolve")||ops.has("pair"));u.set_qr_busy(ops.has("qr"));u.set_diagnostics_busy(ops.has("diagnostics"));
+    u.set_refresh_busy(ops.has("refresh"));u.set_prefs_busy(ops.has("prefs"));u.set_connect_busy(ops.has("resolve")||ops.has("pair"));u.set_qr_busy(ops.has("qr"));u.set_diagnostics_busy(ops.has("diagnostics"));u.set_upload_diagnostics_busy(ops.has("upload-diagnostics"));
     u.set_confirm_busy(ops.group("revoke")||ops.group("grant-revoke")||ops.group("forget")||ops.has("revoke-all")||ops.has("account")||ops.has("share"));u.set_revoke_all_busy(ops.has("revoke-all"));
     for(model,kind)in [(u.get_saved(),"saved"),(u.get_devices(),"owned"),(u.get_grants(),"revoke")] {
         if let Some(v)=model.as_any().downcast_ref::<VecModel<DeviceRow>>() { for i in 0..v.row_count() {let mut row=v.row_data(i).expect("row");let target=if kind=="owned"{row.id.chars().filter(|c|c.is_ascii_digit()).collect::<String>()}else{row.grant.to_string()};let busy=ops.has(&refresh::key(kind,&target));if row.busy!=busy{row.busy=busy;v.set_row_data(i,row);}} }
@@ -736,6 +736,8 @@ fn run() -> Result<()> {
     let command_path = local_path.clone();
 
     let command_ops=operations.clone();let command_inflight=inflight.clone();
+    let sessions = Rc::new(RefCell::new(Vec::<session::Panel>::new()));
+    let command_sessions = sessions.clone();
     ui.on_command(move|action,param|{
         let u=weak.unwrap();let a=action.as_str();u.set_feedback("".into());u.set_feedback_error(false);u.set_modal_error("".into());
         if a.starts_with("confirm-"){let action=&a[8..];let selected=c.borrow().selected_device.clone();c.borrow_mut().confirm=Some(json!({"action":action,"grant":param.as_str(),"device":selected,"admin":u.get_admin()}));u.set_modal_text(if action=="rotate-code"{"更换验证码会停止当前连接，并重新开启远程协助。确认继续？"}else if action=="logout"{"退出登录会停止本机远程协助。确认退出？"}else if action=="forget"{"仅从常用列表移除，不撤销远端授权。"}else{"确认撤销授权？此设备下次连接需要重新验证。"}.into());u.set_modal("confirm".into());return;}
@@ -743,6 +745,10 @@ fn run() -> Result<()> {
         if a=="share"{command_prefs.borrow_mut().admin=u.get_admin();if let Err(e)=native::save(&command_path,&command_prefs.borrow()){u.set_feedback_error(true);u.set_feedback(e.into());return;}}
         if a=="restart-backend"{if !command_ops.borrow_mut().start("refresh"){return;}sync_busy(&u,&command_ops.borrow());command_inflight.set(true);send.send(Request::StartBackend).expect("start backend");return;}
         if a=="refresh" {if live && !command_inflight.get() {command_ops.borrow_mut().start("refresh");sync_busy(&u,&command_ops.borrow());command_inflight.set(true);send.send(Request::Refresh(true,Some("refresh".into()))).expect("refresh worker");}return;}
+        if a=="upload-diagnostics" {
+            let flush_result = command_sessions.borrow().iter().try_for_each(session::Panel::flush_diagnostics);
+            if let Err(error) = flush_result { u.set_feedback_error(true); u.set_feedback(format!("已上传部分/失败: {error}").into()); return; }
+        }
         let payload=match a {
             "confirmed"=>match c.borrow_mut().confirm.take(){Some(v)=>v,None=>return},
             "login"|"register"=>{let password=u.get_password().to_string();if !(10..=256).contains(&password.chars().count()){u.set_modal_error("密码需要 10–256 个字符".into());return;}u.set_password("".into());json!({"action":a,"username":u.get_username().as_str(),"password":password})},
@@ -781,7 +787,7 @@ fn run() -> Result<()> {
             "resolve"=>json!({"action":"resolve","device":u.get_device_input().chars().filter(|c|c.is_ascii_digit()).collect::<String>(),"code":u.get_code_input().chars().filter(|c|c.is_ascii_digit()).collect::<String>(),"remember":u.get_remember()}),
             "saved"=>json!({"action":"saved","grant":param.as_str()}),
             "owned"=>json!({"action":"owned","device":param.chars().filter(|c|c.is_ascii_digit()).collect::<String>()}),
-            "stop"|"diagnostics"|"open-log"=>json!({"action":a}),
+            "stop"|"diagnostics"|"open-log"|"upload-diagnostics"=>json!({"action":a}),
             _=>{u.set_feedback("未识别的工作台操作".into());return;}
         };
         if ["resolve","owned","saved","pair"].contains(&a) {
@@ -832,7 +838,6 @@ fn run() -> Result<()> {
         slint::CloseRequestResponse::KeepWindowShown
     });
     ui.show().map_err(|e| e.to_string())?;
-    let sessions = Rc::new(RefCell::new(Vec::<session::Panel>::new()));
     let tick_sessions = sessions.clone();
     let session_bridge_file = window_file.clone();
     let viewer_fixture = args.iter().any(|s| s == "--viewer-fixture");
@@ -901,12 +906,12 @@ let size=u.window().size();let scale=u.window().scale_factor();u.set_compact(siz
             Reply::Refreshed(key,Ok(s))=>{tick_inflight.set(false);if let Some(k)=key{tick_ops.borrow_mut().finish(&k);}if let Err(e)=apply(&u,&s,&mut c.borrow_mut()){u.set_ready(false);u.set_status_text(e.into());}sync_busy(&u,&tick_ops.borrow());},
             Reply::Refreshed(key,Err(e))=>{tick_inflight.set(false);if let Some(k)=key{tick_ops.borrow_mut().finish(&k);}sync_busy(&u,&tick_ops.borrow());u.set_has_device(false);u.set_backend_missing(e.contains("未运行")||e.contains("读取本地接口"));u.set_my_device(e.clone().into());u.set_ready(false);u.set_status_text(format!("无法连接服务：{e}").into());u.set_devices_error(format!("刷新失败：{e}。列表保留上次同步结果，请重试。",).into());},
             Reply::Action(a,key,result)=>match result {
-                Err(e)=>{tick_ops.borrow_mut().finish(&key);sync_busy(&u,&tick_ops.borrow());u.set_feedback_error(true);u.set_feedback(e.clone().into());u.set_modal_error(e.into());if a=="prefs"{let old=c.borrow().snapshot.clone();if let Some(s)=old{c.borrow_mut().snapshot=None;apply(&u,&s,&mut c.borrow_mut()).expect("restore known prefs");}}},
+                Err(e)=>{tick_ops.borrow_mut().finish(&key);sync_busy(&u,&tick_ops.borrow());u.set_feedback_error(true);let message=if a=="upload-diagnostics"{format!("已上传部分/失败: {e}")}else{e.clone()};u.set_feedback(message.into());u.set_modal_error(e.into());if a=="prefs"{let old=c.borrow().snapshot.clone();if let Some(s)=old{c.borrow_mut().snapshot=None;apply(&u,&s,&mut c.borrow_mut()).expect("restore known prefs");}}},
                 Ok(v)=>{
                     if ["resolve","owned","saved","pair"].contains(&a.as_str()){tick_ops.borrow_mut().finish(&key);sync_busy(&u,&tick_ops.borrow());let mut info=v.clone();if info.is_object(){info["network"]=json!(["auto","fixed","cellular"][u.get_network_index().clamp(0,2) as usize]);}let result=bridge::Bridge::from_file(&session_bridge_file).and_then(|b|session::Panel::new(b,info,u.get_session_target().to_string(),quality_catalog()["tiers"][u.get_quality_index()as usize]["value"].as_str().expect("tier").to_owned(),false));match result{Ok(panel)=>{tick_sessions.borrow_mut().push(panel);u.set_feedback("正在连接…".into());},Err(e)=>{u.set_feedback_error(true);u.set_feedback(e.into());}}continue;}
-                    let feedback=match a.as_str(){"diagnostics"=>v["text"].as_str().ok_or("诊断缺少 text").and_then(|s|clipboard_win::set_clipboard_string(s).map_err(|_|"复制诊断失败")).map(|_|"已复制诊断"),"qr"=>qr(&v).map(|image|{u.set_qr_image(image);"二维码已生成"}).map_err(|_|"二维码解析失败"),"grants"=>{match serde_json::from_value::<Vec<state::Grant>>(v["grants"].clone()){Ok(items)=>{u.set_modal_text(if items.is_empty(){"尚无授权"}else{"已授权的设备"}.into());u.set_grants(rows(items.iter().map(|g|DeviceRow{id:"".into(),name:g.name.clone().into(),state:"".into(),online:false,local:false,grant:g.id.clone().into(),detail:format!("上次连接：{} · 到期：{}",state::date(g.last_connected),state::date(g.expires)).into(),busy:false,hidden:false}).collect()));Ok("授权已更新")},Err(_)=>Err("grants 字段无效")}},_=>{u.set_modal("".into());Ok("已完成")}};
-                    match feedback{Ok(m)=>{u.set_feedback_error(false);u.set_feedback(m.into());u.set_modal_error("".into());},Err(e)=>u.set_modal_error(e.into())}
-                    if !["grants","qr","diagnostics","open-log"].contains(&a.as_str()){tick_inflight.set(true);send.send(Request::Refresh(true,Some(key))).expect("refresh after action");}else{tick_ops.borrow_mut().finish(&key);sync_busy(&u,&tick_ops.borrow());}
+                    let feedback=match a.as_str(){"upload-diagnostics"=>if v["ok"].as_bool()==Some(true){v["uploaded"].as_u64().map(|n|format!("已上传 {n} 条日志")).ok_or_else(||"上传响应缺少 uploaded 数量".to_owned())}else{Err(format!("已上传部分/失败: {}",v["error"].as_str().unwrap_or("服务未确认上传成功")))},"diagnostics"=>v["text"].as_str().ok_or_else(||"诊断缺少 text".to_owned()).and_then(|s|clipboard_win::set_clipboard_string(s).map_err(|_|"复制诊断失败".to_owned())).map(|_|"已复制诊断".to_owned()),"qr"=>qr(&v).map(|image|{u.set_qr_image(image);"二维码已生成".to_owned()}).map_err(|_|"二维码解析失败".to_owned()),"grants"=>{match serde_json::from_value::<Vec<state::Grant>>(v["grants"].clone()){Ok(items)=>{u.set_modal_text(if items.is_empty(){"尚无授权"}else{"已授权的设备"}.into());u.set_grants(rows(items.iter().map(|g|DeviceRow{id:"".into(),name:g.name.clone().into(),state:"".into(),online:false,local:false,grant:g.id.clone().into(),detail:format!("上次连接：{} · 到期：{}",state::date(g.last_connected),state::date(g.expires)).into(),busy:false,hidden:false}).collect()));Ok("授权已更新".to_owned())},Err(_)=>Err("grants 字段无效".to_owned())}},_=>{u.set_modal("".into());Ok("已完成".to_owned())}};
+                    match feedback{Ok(m)=>{u.set_feedback_error(false);u.set_feedback(m.into());u.set_modal_error("".into());},Err(e)=>{if a=="upload-diagnostics"{u.set_feedback_error(true);u.set_feedback(e.clone().into());}u.set_modal_error(e.into())}}
+                    if !["grants","qr","diagnostics","open-log","upload-diagnostics"].contains(&a.as_str()){tick_inflight.set(true);send.send(Request::Refresh(true,Some(key))).expect("refresh after action");}else{tick_ops.borrow_mut().finish(&key);sync_busy(&u,&tick_ops.borrow());}
                 }
             }
         }}

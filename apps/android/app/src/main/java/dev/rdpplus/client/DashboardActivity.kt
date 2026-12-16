@@ -13,10 +13,12 @@ import android.widget.*
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Home screen: the connect form and one-tap saved devices are the default page,
  *  so a session never starts with a tab click. Tabs only hold lower-frequency views. */
 class DashboardActivity : Activity() {
+    private val diagnosticUploadInProgress = AtomicBoolean(false)
     private val io = Executors.newSingleThreadExecutor()
     private lateinit var store: DeviceAccount
     private var profile = JSONObject()
@@ -410,6 +412,7 @@ class DashboardActivity : Activity() {
         val about = card().apply {
             addView(heading("服务器与帮助"))
             addView(button("服务器设置") { settings() })
+            addView(button("上传日志") { uploadDiagnostics() })
             addView(button("使用帮助") {
                 ThemedDialogs.showMessage(this@DashboardActivity, ThemedDialogs.Style.XUAN_PAPER, "使用帮助", ExperienceMessages.HELP, "知道了")
             })
@@ -427,6 +430,24 @@ class DashboardActivity : Activity() {
         }
         page.addView(homeLayout.settings(listOf("账号与本机" to local, "控制偏好" to preferences, "服务器与帮助" to about)))
         return page
+    }
+
+    private fun uploadDiagnostics() {
+        if (!diagnosticUploadInProgress.compareAndSet(false, true)) return
+        val config = profile.optJSONObject("config")
+        val server = config?.optString("server").orEmpty()
+        val pin = config?.optString("pin").orEmpty()
+        val loginToken = profile.optString("token").takeIf { it.isNotEmpty() }
+        val deviceId = profile.optString("device").takeIf { it.isNotEmpty() }
+        Thread {
+            val result = try {
+                ManualDiagnosticUpload.uploadNow(applicationContext, server, pin,
+                    loginToken = loginToken, deviceId = deviceId, deviceName = android.os.Build.MODEL)
+            } catch (e: Exception) {
+                ManualUploadResult(false, 0, e.message ?: "日志上传失败")
+            }
+            main.post { diagnosticUploadInProgress.set(false); if (!isDestroyed) Toast.makeText(this, result.message, Toast.LENGTH_LONG).show() }
+        }.start()
     }
 
     private fun showPage(index: Int) {

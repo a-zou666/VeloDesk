@@ -33,11 +33,15 @@ int main() {
   Sender sender(99);
   LossWindow all, one_missing;
   std::atomic<int> arrived{0};
+  std::atomic<int64_t> max_queue_ms{0};
   UdpLink host(key, to_client, to_host), client(key, to_host, to_client);
   CHECK(host.open([](const uint8_t*, size_t) {}));
   CHECK(client.open([&](const uint8_t* p, size_t n) {
     auto shard = decode_shard(p, n);
     CHECK(shard && shard->session == 99);
+    const int64_t q = int64_t(link_now_us() / 1000) - shard->capture_ms;
+    int64_t prior = max_queue_ms.load();
+    while (q > prior && !max_queue_ms.compare_exchange_weak(prior, q)) {}
     all.add(shard->seq);
     if (arrived != 5) one_missing.add(shard->seq);
     ++arrived;
@@ -66,6 +70,7 @@ int main() {
   const auto intact = all.take(), missing = one_missing.take();
   std::printf("RDPT_PACER datagrams=%d intact_loss=%u single_drop_loss=%u\n", arrived.load(), intact.lost, missing.lost);
   CHECK(arrived == 42);
+  CHECK(max_queue_ms < 150);
   CHECK(intact.lost == 0 && intact.received == 42 - LossWindow::reorder);
   CHECK(missing.lost == 1 && missing.runs == 1 && missing.received + 1 == intact.received);
 }

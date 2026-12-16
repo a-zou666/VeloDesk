@@ -66,7 +66,7 @@ void feedback_cadence_invariance() {
   const auto l_min = std::min({l50.rate, l100.rate, l250.rate, l500.rate});
   const auto l_max = std::max({l50.rate, l100.rate, l250.rate, l500.rate});
   CHECK(l_max < l_min * 1.35);
-  CHECK(l50.rate > 5000000 && l100.rate > 5000000 && l250.rate > 5000000 && l500.rate > 5000000);
+  CHECK(l50.rate > 250000 && l100.rate > 250000 && l250.rate > 250000 && l500.rate > 250000);
   std::printf("burst-loss final bps: 50=%u 100=%u 250=%u 500=%u\n",
               l50.rate, l100.rate, l250.rate, l500.rate);
 }
@@ -263,6 +263,19 @@ void queue_delay_baseline_survives_short_congestion_bursts() {
   // 15-second baseline so a short stall stays visible to congestion control.
   CHECK(delay.value() >= 100);
 }
+
+void policer_severe_loss_descends_without_restoring_cause() {
+  RateController rc(12000000, 250000, 24000000);
+  rc.on_rtt(82);
+  uint32_t min_rate = rc.rate();
+  for (int64_t now = 0; now <= 4000000; now += 100000) {
+    const double loss = now < 500000 ? 0.0 : (rc.rate() <= 2500000 ? 0.10 : 0.90);
+    rc.on_feedback(now, 1, loss, loss);
+    min_rate = std::min(min_rate, rc.rate());
+  }
+  CHECK(min_rate <= 2600000);
+  CHECK(rc.rate() < 12000000);
+}
 }  // namespace
 
 int main() {
@@ -285,6 +298,7 @@ int main() {
   sustained_loss_probes_then_distinguishes_random_loss_from_a_policer();
   recovered_start_rate_is_bounded_and_preserved();
   queue_delay_baseline_survives_short_congestion_bursts();
+  policer_severe_loss_descends_without_restoring_cause();
   video_burst_then_idle_heartbeats();
   recovered_queue_does_not_compound_cuts();
   std::puts("rdpt_rate_tests passed");

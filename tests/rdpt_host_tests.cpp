@@ -116,10 +116,26 @@ static void admission_tests() {
   for (int i = 0; i < 9; ++i) CHECK(gate.check(200000 + i * 100000, 900000 - i * 100000, 15) == Decision::wait);
   CHECK(gate.check(1100000, 0, 15) == Decision::encode);
   CHECK(gate.check(1200000, 1500000, 15) == Decision::wait);
-  CHECK(gate.check(1450000, 1200000, 15) == Decision::resync);
-  CHECK(gate.check(1500000, 1500000, 15) == Decision::wait);
-  CHECK(gate.check(1850000, 1150000, 15) == Decision::wait);
-  CHECK(gate.check(1900000, 15000, 15) == Decision::encode);
+  CHECK(gate.check(1450000, 1200000, 15) == Decision::wait);
+  CHECK(gate.check(2700000, 1500000, 15) == Decision::resync);
+  CHECK(gate.check(2750000, 1500000, 15) == Decision::wait);
+  CHECK(gate.check(3100000, 15000, 15) == Decision::encode);
+
+  // At 300 kbps, a 12 KB IDR takes about 320 ms to drain. Its progressing
+  // queue must not be flushed every 250 ms and restarted as another IDR.
+  Gate idr_gate;
+  constexpr uint32_t low_rate = 300000;
+  constexpr size_t idr_bytes = 12000;
+  idr_gate.keyframe_queued(0, idr_bytes);
+  for (int64_t now = 50000; now <= 250000; now += 50000) {
+    const size_t remaining = idr_bytes - size_t(now) * low_rate / 8000000;
+    idr_gate.queue_progress(now, remaining);
+    CHECK(idr_gate.check(now, Gate::delay_us(remaining, low_rate), 15) == Decision::wait);
+  }
+  idr_gate.queue_progress(300000, idr_bytes - size_t(300000) * low_rate / 8000000);
+  CHECK(idr_gate.check(300000, Gate::delay_us(750, low_rate), 15) == Decision::encode);
+  idr_gate.queue_progress(350000, 0);
+  CHECK(idr_gate.check(350000, 0, 15) == Decision::encode);
 
   rdpt_host_detail::IdleDesktop idle;
   auto a = webrtc::I420Buffer::Create(128, 72);

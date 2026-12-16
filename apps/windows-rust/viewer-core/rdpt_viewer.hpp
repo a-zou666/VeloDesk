@@ -83,7 +83,14 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
           if (!hooks_.send("rdpt-start")) { stop("channel", false); return; }
         } else if (now - started_ms_ > 5000) { stop("no_path", true); return; }
         break;
-      case State::starting: if (now - started_ms_ > 9000) { stop("no_video", true); return; } break;
+      // Match Android's playback guard: allow 4.5 s without media, extending
+      // to 6 s only when media has arrived but the first frame is still pending.
+      case State::starting: {
+        const int64_t heard = link_.last_heard_us();
+        const bool media_progress = heard && rdpplus::rdpt::link_now_us() - heard < 500000;
+        if (now - started_ms_ > (media_progress ? 6000 : 4500)) { stop("no_video", true); return; }
+        break;
+      }
       case State::active: break;  // stalls are judged below: suspect after 2.5 s, stopped after 15 s
       case State::stopped: return;
     }

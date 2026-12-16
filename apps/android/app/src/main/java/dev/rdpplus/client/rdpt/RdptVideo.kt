@@ -154,8 +154,20 @@ internal class RdptVideo(private val egl: EglBase.Context,
         // key-frame progress, so 4 Hz heartbeats cannot extend the first-frame deadline.
         val media = previous != null && stats[1] - previous[1] > 1024L
         val reason = playback.sample(now, frames, lastFrameMs, l.heardAgoMs(), media, severe) ?: return
-        // An established stream keeps its carrier. Congestion is handled by feedback.
-        if (!firstShown) stop(reason, true)
+        if (!firstShown) {
+            stop(reason, true)
+        } else {
+            val idle = now - lastFrameMs
+            // A live relay heartbeat does not prove that the decoder is presenting video.
+            // Keep recovery bounded, then reconnect if output has not resumed.
+            if (idle >= RdptPolicy.HARD_MS && keyAskedAt > 0L) {
+                stop("client_stall", true)
+            } else if (now - keyAskedAt >= RdptPolicy.KEY_INTERVAL_MS) {
+                keyAskedAt = now
+                l.wantKey()
+                diagnostics.event("RDPT_PLAYBACK_RECOVERY reason=$reason idle_ms=$idle")
+            }
+        }
     }
     fun sample(): String {
         val l = link ?: return "RDPT_SAMPLE none"

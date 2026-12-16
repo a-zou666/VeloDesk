@@ -136,7 +136,7 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
                 lostPackets += fb.lost
                 send(RdptWire.encodeFeedback(fb), target)
                 recovered = receiver.recoveredShards; dropped = receiver.droppedFrames
-                nextFeedback = now + if (fb.nacks.isNotEmpty() || fb.keyRequest || fb.refInvalid) 10 else 30
+                nextFeedback = now + if (fb.nacks.isNotEmpty()) 10 else 40
             }
             if (streaming && lastHeardMs > 0) {
                 val quiet = now - lastHeardMs
@@ -168,7 +168,8 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
             RdptWire.PING -> if (plain.size == RdptWire.COMMON_SIZE + 4) { plain[3] = RdptWire.PONG.toByte(); send(plain, from) }
             RdptWire.PONG -> if (plain.size == RdptWire.COMMON_SIZE + 4) {
                 val rtt = ((nowUs() - RdptWire.get(plain, 12, 4)) and 0xFFFFFFFFL) / 1000.0
-                if (rtt > 750) return
+                val maxRtt = if (peer == null) 750.0 else 3000.0
+                if (rtt > maxRtt) return
                 if (peer == null) {
                     peer = from
                     relayBound = endpoint.bound

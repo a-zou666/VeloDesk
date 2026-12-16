@@ -11,11 +11,14 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
 
 const hostDiagnosticQueueLimit = 2048
+
+var hostDiagnosticSecret = regexp.MustCompile(`(?i)(\b(?:token|key|api[_-]?key|password|passwd|secret|authorization)\b\s*[=:]\s*|\bbearer\s+)[^\s,;]+`)
 
 type hostDiagnosticEvent struct {
 	Seq  uint64 `json:"seq"`
@@ -131,7 +134,8 @@ func hostDiagnosticLine(line string, now time.Time) (string, time.Time, bool) {
 		"RDPT_ACTIVE", "RDPT_STARTUP_COMPATIBILITY",
 		"ANOMALY_HIGH_LOSS", "ANOMALY_QUEUE_SPIKE", "ANOMALY_INVALID_MIN_RESOLUTION",
 		"ANOMALY_ENCODER_FALLBACK", "ANOMALY_LOW_RATE", "ANOMALY_CONGESTION_FLUSH", "ANOMALY_CLARITY_REFRESH":
-		return scrubViewerLine(strings.Join(fields, " ")), at, true
+		line := hostDiagnosticSecret.ReplaceAllString(strings.Join(fields, " "), "${1}[REDACTED]")
+		return scrubViewerLine(line), at, true
 	}
 	return "", at, false
 }

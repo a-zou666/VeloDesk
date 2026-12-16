@@ -4,7 +4,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RdptDecodeGateTest {
-    private fun frame(id: Long, key: Boolean) = RdptReceiver.Frame(id, key, byteArrayOf(), 0)
+    private fun frame(id: Long, key: Boolean, recovery: Boolean = false) = RdptReceiver.Frame(id, key, byteArrayOf(), 0, recovery)
 
     @Test fun startsAtKeyAndAcceptsDependentFramesAfterKeySubmission() {
         val gate = RdptDecodeGate()
@@ -25,6 +25,15 @@ class RdptDecodeGateTest {
         assertTrue(gate.canSubmit(true, true))
         gate.submitted(true)
         assertTrue(gate.canSubmit(false, false))
+    }
+
+    @Test fun receiverRecoveryFrameCanReopenDecoderAfterReceiverRequestedRfi() {
+        val gate = RdptDecodeGate()
+        assertTrue(gate.canSubmit(false, false, recovery = true))
+        gate.submitted(false)
+        assertTrue(gate.canSubmit(false, false))
+        gate.discontinuity()
+        assertTrue(gate.canSubmit(false, false, recovery = true))
     }
 
     @Test fun inconsistentFrameAndPayloadKeyMetadataDoesNotPoisonReferences() {

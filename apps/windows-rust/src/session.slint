@@ -107,6 +107,7 @@ export component SessionWindow inherits Window {
      }
     }
     HudAction { text: "复制诊断"; clicked => { root.command("diagnostics"); } }
+    HudAction { text: "上传日志"; clicked => { root.command("upload-diagnostics"); } }
     HudAction { text: "断开"; danger: true; clicked => { root.command("disconnect"); } }
    }
   }

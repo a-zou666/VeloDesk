@@ -8,6 +8,7 @@ using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Threading;
+using System.Net;
 using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("RDPPlus")]
@@ -216,6 +217,35 @@ internal sealed partial class HostWindow : Form
     }
     void FinishStop()
     {
+        // Give the local signal service one bounded chance to persist its final diagnostics.
+        if (signal != null && !signal.HasExited) {
+            try {
+                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string windowPath = Path.Combine(localAppData, "VeloDesk", "window.json");
+                if (!File.Exists(windowPath)) goto SkipDiagnosticUpload;
+                var json = new System.Web.Script.Serialization.JavaScriptSerializer();
+                var window = json.Deserialize<Dictionary<string, string>>(File.ReadAllText(windowPath));
+                string address;
+                if (window == null || !window.TryGetValue("url", out address) || String.IsNullOrEmpty(address)) goto SkipDiagnosticUpload;
+                Uri uri;
+                if (!Uri.TryCreate(address, UriKind.Absolute, out uri) || uri.Scheme != "http" || uri.Host != "127.0.0.1" || uri.AbsolutePath != "/" || uri.Query != "") goto SkipDiagnosticUpload;
+                string token = window.ContainsKey("token") ? window["token"] : uri.Fragment.TrimStart('#');
+                string origin = window.ContainsKey("origin") ? window["origin"] : uri.GetLeftPart(UriPartial.Authority);
+                int port = uri.Port;
+                if (window.ContainsKey("port") && (!Int32.TryParse(window["port"], out port) || port != uri.Port)) goto SkipDiagnosticUpload;
+                if (String.IsNullOrEmpty(token) || token.Length != 43 || String.IsNullOrEmpty(origin) || origin != uri.GetLeftPart(UriPartial.Authority)) goto SkipDiagnosticUpload;
+                var request = (HttpWebRequest)WebRequest.Create(origin + "/api");
+                request.Proxy = null; request.Method = "POST"; request.Timeout = request.ReadWriteTimeout = 1500;
+                request.Headers["Origin"] = origin;
+                request.Headers["Authorization"] = "Bearer " + token;
+                request.ContentType = "application/json";
+                byte[] body = System.Text.Encoding.UTF8.GetBytes("{\"action\":\"upload-diagnostics\"}");
+                request.ContentLength = body.Length;
+                using (var stream = request.GetRequestStream()) stream.Write(body, 0, body.Length);
+                using (request.GetResponse()) {}
+            } catch (WebException) {} catch (IOException) {} catch (InvalidOperationException) {}
+            SkipDiagnosticUpload:;
+        }
         // Wait for native graceful shutdown before ending the signal service.
         if (host != null) { host.WaitForExit(); host.Dispose(); host = null; }
         if (job != null) { job.Dispose(); job = null; }

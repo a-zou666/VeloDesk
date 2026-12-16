@@ -362,6 +362,7 @@ export component Workbench inherits Window {
     in property <bool> connect-busy;
     in property <bool> qr-busy;
     in property <bool> diagnostics-busy;
+    in property <bool> upload-diagnostics-busy;
     in-out property <length> saved-scroll;
     in property <bool> confirm-busy;
     in property <bool> revoke-all-busy;
@@ -708,7 +709,7 @@ export component Workbench inherits Window {
                     VerticalLayout { spacing: root.compact ? 8px : 12px; horizontal-stretch: 0.75;
                         Text { text: "应用与诊断"; font-size: 16.5px; font-weight: 700; color: #1e2623; vertical-stretch: 0; }
                         FullText { text: "版本：" + root.version; color: #47544f; vertical-stretch: 0; }
-                        HorizontalLayout { alignment: start; vertical-stretch: 0; Action { text: root.diagnostics-busy ? "收集中…" : "复制诊断信息"; enabled: root.ready && !root.diagnostics-busy; reason: "本地服务不可用或正在收集"; clicked => { root.command("diagnostics", ""); } } }
+                        HorizontalLayout { alignment: start; vertical-stretch: 0; Action { text: root.diagnostics-busy ? "收集中…" : "复制诊断信息"; enabled: root.ready && !root.diagnostics-busy; reason: "本地服务不可用或正在收集"; clicked => { root.command("diagnostics", ""); } } Action { text: root.upload-diagnostics-busy ? "上传中…" : "上传日志"; enabled: root.ready && !root.upload-diagnostics-busy; reason: "本地服务不可用或正在上传"; clicked => { root.command("upload-diagnostics", ""); } } }
                         if root.has-logs : HorizontalLayout { alignment: start; vertical-stretch: 0; Action { text: "打开日志目录"; clicked => { root.command("open-log", ""); } } }
                         HorizontalLayout { alignment: start; vertical-stretch: 0; Action { text: "关于 VeloDesk"; clicked => { root.modal = "about"; } } }
                         Rectangle { vertical-stretch: 1; }
@@ -735,6 +736,7 @@ export component Workbench inherits Window {
                     HorizontalLayout {
                         spacing: 8px; alignment: start;
                         Action { text: root.diagnostics-busy ? "收集中…" : "复制诊断信息"; enabled: root.ready && !root.diagnostics-busy; clicked => { root.command("diagnostics", ""); } }
+                        Action { text: root.upload-diagnostics-busy ? "上传中…" : "上传日志"; enabled: root.ready && !root.upload-diagnostics-busy; clicked => { root.command("upload-diagnostics", ""); } }
                         if root.has-logs : Action { text: "打开日志目录"; clicked => { root.command("open-log", ""); } }
                         Action { text: "关于 VeloDesk"; clicked => { root.modal = "about"; } }
                     }

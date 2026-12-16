@@ -54,6 +54,7 @@ class NvEncoder : public webrtc::VideoEncoder {
     last_acked_frame_.store(ack_frame);
     has_acked_.store(true);
   }
+  void set_publish_network_stats(bool enabled) { publish_network_stats_ = enabled; }
   void tag_encoded_frame(uint32_t frame_id,bool key){
     if(!enable_rfi_)return;
     if(key){refs_.clear();ltr_slots_={};pending_use_ltr_slot_=-1;frames_since_ltr_=0;}
@@ -147,7 +148,7 @@ class NvEncoder : public webrtc::VideoEncoder {
         pic.codecPicParams.h264PicParams.ltrUseFrameBitmap=1u<<pending_use_ltr_slot_;
         pic.codecPicParams.h264PicParams.ltrUsageMode=0;
         pending_use_ltr_slot_=-1;
-      }else if(!ltr_slots_[0].valid||frames_since_ltr_>=15){
+      }else if(!ltr_slots_[0].valid||frames_since_ltr_>=8){
         int slot=!ltr_slots_[0].valid?0:(!ltr_slots_[1].valid?1:-1);
         if(slot<0){
           const bool ack_ok=has_acked_.load();const uint32_t acked=last_acked_frame_.load();
@@ -198,14 +199,17 @@ class NvEncoder : public webrtc::VideoEncoder {
   void SetRates(const RateControlParameters& rates)override{
     const uint32_t cap_bps=path_bps.load();
     const uint32_t allowed=cap_bps?std::min(rates.bitrate.get_sum_bps(),cap_bps):rates.bitrate.get_sum_bps();
-    if(allowed>0){network_fps=std::min(readable_fps(allowed,codec_.width,codec_.height),path_fps.load());network_bps=allowed;}
+    if(publish_network_stats_&&allowed>0){network_fps=std::min(readable_fps(allowed,codec_.width,codec_.height),path_fps.load());network_bps=allowed;}
     if(software_){fallback_->SetRates(rates);return;}paused_=rates.bitrate.get_sum_bps()==0;if(!encoder_||paused_)return;
     auto bitrate=std::max(uint32_t(100000),allowed);
     // Use the negotiated frame rate so reducing FPS gives each encoded frame
     // its proportional share of the target bitrate.
     auto fps=uint32_t(std::clamp<double>(rates.framerate_fps>0?rates.framerate_fps:double(codec_.maxFramerate),8.0,double(std::max<uint32_t>(8u,codec_.maxFramerate))));
-    if(config_.rcParams.averageBitRate==bitrate&&init_.frameRateNum==fps)return;
-    auto old=config_;auto oldInit=init_;config_.rcParams.averageBitRate=bitrate;config_.rcParams.maxBitRate=bitrate;config_.rcParams.vbvBufferSize=std::max(24000u,uint32_t(uint64_t(bitrate)*2/std::max(1u,fps)));config_.rcParams.vbvInitialDelay=config_.rcParams.vbvBufferSize;
+    const auto max_qp=max_qp_for_bitrate(bitrate);
+    const uint32_t vbv_frames=bitrate<1500000?1u:(bitrate<3000000?3u:2u);
+    const uint32_t vbv_size=std::max(12000u,uint32_t(uint64_t(bitrate)*vbv_frames/std::max(1u,fps)));
+    if(config_.rcParams.averageBitRate==bitrate&&init_.frameRateNum==fps&&config_.rcParams.maxQP.qpInterP==max_qp.qpInterP&&config_.rcParams.vbvBufferSize==vbv_size)return;
+    auto old=config_;auto oldInit=init_;config_.rcParams.averageBitRate=bitrate;config_.rcParams.maxBitRate=bitrate;config_.rcParams.maxQP=max_qp;config_.rcParams.vbvBufferSize=vbv_size;config_.rcParams.vbvInitialDelay=config_.rcParams.vbvBufferSize;
     init_.frameRateNum=fps;NV_ENC_RECONFIGURE_PARAMS update{NV_ENC_RECONFIGURE_PARAMS_VER};update.reInitEncodeParams=init_;
     if(api_.nvEncReconfigureEncoder(encoder_,&update)!=NV_ENC_SUCCESS){config_=old;init_=oldInit;}
   }
@@ -213,6 +217,11 @@ class NvEncoder : public webrtc::VideoEncoder {
     if(software_)return fallback_->GetEncoderInfo();EncoderInfo info;info.implementation_name="NVIDIA NVENC H264";info.is_hardware_accelerated=true;info.supports_native_handle=true;info.requested_resolution_alignment=2;info.supports_simulcast=false;info.has_trusted_rate_controller=true;return info;
   }
  private:
+  static NV_ENC_QP max_qp_for_bitrate(uint32_t bitrate){
+    if(bitrate<1500000)return NV_ENC_QP{48,50,48};
+    if(bitrate<3000000)return NV_ENC_QP{43,45,43};
+    return NV_ENC_QP{38,40,38};
+  }
   // Capture-to-encoded time per 5 s window; the capture timestamp is taken
   // when a desktop frame becomes available, before any conversion. Bitrate
   // fields separate congestion-control cuts from keyframe size spikes.
@@ -252,8 +261,9 @@ class NvEncoder : public webrtc::VideoEncoder {
     if(api_.nvEncGetEncodePresetConfigEx(encoder_,NV_ENC_CODEC_H264_GUID,NV_ENC_PRESET_P1_GUID,NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,&preset)!=NV_ENC_SUCCESS)return WEBRTC_VIDEO_CODEC_ERROR;
     config_=preset.presetCfg;config_.profileGUID=NV_ENC_H264_PROFILE_HIGH_GUID;config_.gopLength=NVENC_INFINITE_GOPLENGTH;config_.frameIntervalP=1;
     config_.rcParams.rateControlMode=NV_ENC_PARAMS_RC_CBR;config_.rcParams.averageBitRate=std::max(100000u,codec_.startBitrate*1000);config_.rcParams.maxBitRate=config_.rcParams.averageBitRate;
-    config_.rcParams.enableLookahead=0;config_.rcParams.zeroReorderDelay=1;config_.rcParams.enableAQ=1;config_.rcParams.aqStrength=6;config_.rcParams.enableMaxQP=1;config_.rcParams.maxQP={38,40,38};config_.rcParams.multiPass=NV_ENC_MULTI_PASS_DISABLED;
-    config_.rcParams.vbvBufferSize=std::max(24000u,uint32_t(uint64_t(config_.rcParams.averageBitRate)*2/std::max(1u,codec_.maxFramerate)));config_.rcParams.vbvInitialDelay=config_.rcParams.vbvBufferSize;
+    config_.rcParams.enableLookahead=0;config_.rcParams.zeroReorderDelay=1;config_.rcParams.enableAQ=1;config_.rcParams.aqStrength=6;config_.rcParams.enableMaxQP=1;config_.rcParams.maxQP=max_qp_for_bitrate(config_.rcParams.averageBitRate);config_.rcParams.multiPass=NV_ENC_MULTI_PASS_DISABLED;
+    const uint32_t initial_vbv_frames=config_.rcParams.averageBitRate<1500000?1u:(config_.rcParams.averageBitRate<3000000?3u:2u);
+    config_.rcParams.vbvBufferSize=std::max(12000u,uint32_t(uint64_t(config_.rcParams.averageBitRate)*initial_vbv_frames/std::max(1u,codec_.maxFramerate)));config_.rcParams.vbvInitialDelay=config_.rcParams.vbvBufferSize;
     const uint32_t mbs=uint32_t(((codec_.width+15)/16)*((codec_.height+15)/16));
     dpb_refs_=enable_rfi_?(mbs>20000?4u:6u):1u;
     config_.encodeCodecConfig.h264Config.repeatSPSPPS=1;config_.encodeCodecConfig.h264Config.idrPeriod=NVENC_INFINITE_GOPLENGTH;config_.encodeCodecConfig.h264Config.maxNumRefFrames=dpb_refs_;
@@ -289,7 +299,7 @@ class NvEncoder : public webrtc::VideoEncoder {
   Microsoft::WRL::ComPtr<ID3D11Device> device_;GpuShared* gpu_=nullptr;std::vector<Registration> registrations_;std::vector<int> samples_;size_t gpu_frames_=0,window_bytes_=0,max_frame_=0,keyframes_=0;uint32_t min_target_=UINT32_MAX;int min_fps_cap_=240;int64_t window_start_=0;rdpplus::KeyframeGate keyframes_gate_;NV_ENC_INITIALIZE_PARAMS init_{};NV_ENC_CONFIG config_{};
   struct LtrSlot{bool valid=false;uint32_t frame_id=0;uint64_t ts=0;};
   webrtc::VideoCodec codec_{};std::optional<Settings> settings_;webrtc::EncodedImageCallback* callback_=nullptr;std::unique_ptr<webrtc::VideoEncoder> fallback_;
-  bool software_=false,first_=true,paused_=false,enable_rfi_=false,ltr_enabled_=false;
+  bool software_=false,first_=true,paused_=false,enable_rfi_=false,ltr_enabled_=false,publish_network_stats_=true;
   uint32_t dpb_refs_=1,frames_since_ltr_=0;uint64_t ref_seq_=0,last_encode_ts_=0;std::deque<std::pair<uint32_t,uint64_t>> refs_;
   std::array<LtrSlot,2> ltr_slots_{};int pending_use_ltr_slot_=-1,last_marked_ltr_slot_=-1;
   std::atomic<bool> has_acked_{false};std::atomic<uint32_t> last_acked_frame_{0};

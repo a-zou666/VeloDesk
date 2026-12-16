@@ -50,6 +50,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
 
   bool is_software() const { return !hardware_; }
   bool fell_back_to_software() const { return fell_back_to_software_; }
+  void set_publish_network_stats(bool enabled) { publish_network_stats_ = enabled; }
 
   static bool software_available() {
     const HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -206,13 +207,20 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   void SetRates(const RateControlParameters& rates) override {
     const uint32_t cap_bps = path_bps.load();
     const uint32_t allowed = cap_bps ? std::min(rates.bitrate.get_sum_bps(), cap_bps) : rates.bitrate.get_sum_bps();
-    if (allowed > 0) {
+    if (publish_network_stats_ && allowed > 0) {
       network_fps = std::min(readable_fps(allowed, codec_.width, codec_.height), path_fps.load());
       network_bps = allowed;
     }
     paused_ = rates.bitrate.get_sum_bps() == 0;
     if (!transform_ || paused_) return;
     const uint32_t target = std::max(100000u, allowed);
+    if (!max_qp_update_disabled_) {
+      const HRESULT qp_hr = set_u32(CODECAPI_AVEncVideoMaxQP, target < 1500000u ? 50u : 40u);
+      if (FAILED(qp_hr)) {
+        max_qp_update_disabled_ = true;
+        std::cerr << "MFT rejected runtime AVEncVideoMaxQP update; disabling further updates (HRESULT=" << std::hex << qp_hr << std::dec << ")\n";
+      }
+    }
     const uint32_t eff_fps = std::clamp<uint32_t>(uint32_t(std::clamp(rates.framerate_fps, 1.0, double(init_fps_))), 8u, init_fps_);
     fps_ = eff_fps;
     // MFT paces per-frame bits by init_fps_; scale its mean bitrate so reduced fps gets full target/eff_fps bits.
@@ -244,6 +252,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   }
 
  private:
+  bool max_qp_update_disabled_ = false;
   struct FrameMeta { uint32_t rtp_ts; int64_t capture_ms; int64_t ntp_ms; webrtc::VideoRotation rotation; };
 
   void reset_transform_state() {
@@ -817,7 +826,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   LONGLONG sample_time_ = 0;
   uint32_t init_fps_ = 60, fps_ = 60, bitrate_ = 4000000, applied_mft_bps_ = 0;
   int need_input_ = 0, have_output_ = 0;
-  bool com_ = false, mf_ = false, first_ = true, paused_ = false;
+  bool com_ = false, mf_ = false, first_ = true, paused_ = false, publish_network_stats_ = true;
   EncoderProgress progress_;
   bool hardware_ = false, is_async_ = false;
   bool pending_key_ = false, fell_back_to_software_ = false;

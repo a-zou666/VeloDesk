@@ -41,17 +41,27 @@ internal class QueueDelay {
     private var windowStart = 0L
     private var windowMin = 0L
     private var last = 0L
+    private var lastArrivalMs = 0L
     private var started = false
     fun arrival(nowMs: Long, captureMs: Long) {
         val d = nowMs - captureMs
-        if (base.isNotEmpty() && kotlin.math.abs(d - base.first()[1]) > 600_000) base.clear()
+        if (started && nowMs - lastArrivalMs > 2_500) {
+            // Decay stale delay smoothly after an idle source, then establish a fresh base.
+            last = (last * kotlin.math.exp(-(nowMs - lastArrivalMs).toDouble() / 1_000.0)).toLong()
+            base.clear(); started = false
+        }
+        // Large steps indicate a sender clock jump or wrap; positive queue growth is congestion.
+        if (base.isNotEmpty() && kotlin.math.abs(d - base.first()[1]) > 600_000) {
+            base.clear(); last = 0L; started = false
+        }
+        lastArrivalMs = nowMs
         if (!started || nowMs - windowStart >= 100) {
             if (started) close(nowMs)
             started = true; windowStart = nowMs; windowMin = d
         } else if (d < windowMin) windowMin = d
     }
     fun value(): Int = last.coerceIn(0, 65535).toInt()
-    fun reset() { base.clear(); windowStart = 0L; windowMin = 0L; last = 0L; started = false }
+    fun reset() { base.clear(); windowStart = 0L; windowMin = 0L; last = 0L; lastArrivalMs = 0L; started = false }
     private fun close(nowMs: Long) {
         while (base.isNotEmpty() && base.first()[0] < nowMs - 15_000) base.removeFirst()
         while (base.isNotEmpty() && base.last()[1] >= windowMin) base.removeLast()
