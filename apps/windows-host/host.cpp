@@ -544,8 +544,8 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     last_received_=now_ms();silence_released_=false;if(arrival==rp::InputSequence::Arrival::duplicate)return;
     auto p=msg->payload;
     if(msg->type==rp::Type::key)ime_focus_detector_.recheck();
-    if(msg->type==rp::Type::button&&p.size()>9&&p[9]==0)ime_focus_detector_.notify_click();
-    if(msg->type==rp::Type::touch&&p.size()>=13){for(size_t i=0;i<p[0]&&1+i*12+2<p.size();++i)if(p[1+i*12+2]==kTouchUp){ime_focus_detector_.notify_click();break;}}
+    if(msg->type==rp::Type::button&&p.size()>9&&p[8]==0&&p[9]==0)ime_focus_detector_.notify_click(geometry_.native_x(int32_t(rp::get(p,0,4))),geometry_.native_y(int32_t(rp::get(p,4,4))));
+    if(msg->type==rp::Type::touch&&p.size()>=13){for(size_t i=0;i<p[0]&&1+i*12+2<p.size();++i)if(p[1+i*12+2]==kTouchUp||p[1+i*12+2]==kTouchDown){ime_focus_detector_.notify_click(geometry_.native_x(int32_t(rp::get(p,1+i*12+4,4))),geometry_.native_y(int32_t(rp::get(p,1+i*12+8,4))));break;}}
     // Record into a virtual desktop only. Return before every OS input path.
     if(media_test_host){
       switch(msg->type){
@@ -613,7 +613,19 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
         std::vector<TouchContact> contacts;
         if(!TouchInjector::parse_payload(p,geometry_,contacts)){fail("session_processing_failed");break;}
         if(system_host)follow_input_desktop();
-        touch_injector_.inject(contacts,geometry_,system_host,[]{return follow_input_desktop();},now_ms());
+        if(!touch_fallback_id_ && !touch_injector_.inject(contacts,geometry_,system_host,[]{return follow_input_desktop();},now_ms()) && !contacts.empty()){
+          touch_fallback_id_ = contacts.front().id;
+          std::cerr<<"TOUCH_MOUSE_FALLBACK active id="<<*touch_fallback_id_<<'\n';
+        }
+        if(touch_fallback_id_){
+          for(const auto& c:contacts)if(c.id==*touch_fallback_id_){
+            auto in=absolute_mouse_input(geometry_.native_x(c.x),geometry_.native_y(c.y),GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN),GetSystemMetrics(SM_CXVIRTUALSCREEN),GetSystemMetrics(SM_CYVIRTUALSCREEN));
+            if(in&&!inject(1,&*in)){fail("touch_mouse_fallback_failed");break;}
+            if(c.state==kTouchDown||c.state==kTouchUpdate){if(!buttons_[0]){if(mouse_button(0,true))buttons_[0]=true;else fail("touch_mouse_fallback_failed");}}
+            else{if(buttons_[0]){if(mouse_button(0,false))buttons_[0]=false;else fail("touch_mouse_fallback_failed");}touch_fallback_id_.reset();}
+            break;
+          }
+        }
         break;
       }
       default:fail("session_processing_failed");break;
@@ -730,7 +742,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     static const DWORD ups[]={MOUSEEVENTF_LEFTUP,MOUSEEVENTF_RIGHTUP,MOUSEEVENTF_MIDDLEUP,MOUSEEVENTF_XUP,MOUSEEVENTF_XUP};
     INPUT in{};in.type=INPUT_MOUSE;in.mi.dwFlags=down?downs[index]:ups[index];if(index>=3)in.mi.mouseData=index==3?XBUTTON1:XBUTTON2;return inject(1,&in);
   }
-  void release_all(){for(auto code:keys_)key(code,false);keys_.clear();for(unsigned i=0;i<5;++i)if(buttons_[i]){mouse_button(i,false);buttons_[i]=false;}touch_injector_.cancel_all(system_host,[]{return follow_input_desktop();});}
+  void release_all(){for(auto code:keys_)key(code,false);keys_.clear();for(unsigned i=0;i<5;++i)if(buttons_[i]){mouse_button(i,false);buttons_[i]=false;}touch_fallback_id_.reset();touch_injector_.cancel_all(system_host,[]{return follow_input_desktop();});}
   // Converts a Windows cursor (color, alpha or monochrome/inverting) with
   // WebRTC's helper, which outlines inverting pixels so they stay visible.
  public:
@@ -909,7 +921,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   webrtc::scoped_refptr<webrtc::DataChannelInterface> pointer_;
   std::vector<uint8_t> cursor_sent_;int64_t cursor_sent_at_=0;
   bool cursor_subscribed_=false;HCURSOR cursor_handle_=nullptr;uint32_t cursor_selected_=0;rp::CursorCacheMirror cursor_cache_;
-  bool welcomed_=false,silence_released_=false,buttons_[5]={};rp::DisplayGeometry geometry_;std::set<uint16_t> keys_;int64_t last_received_=0;
+  bool welcomed_=false,silence_released_=false,buttons_[5]={};std::optional<uint16_t> touch_fallback_id_;rp::DisplayGeometry geometry_;std::set<uint16_t> keys_;int64_t last_received_=0;
 };
 
 #include "self_test.hpp"

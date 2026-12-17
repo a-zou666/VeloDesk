@@ -41,6 +41,7 @@ try {
         @{ name = 'settings'; start = @('-n', "$package/.DashboardActivity", '--ei', 'page', '1') },
         @{ name = 'session-keyboard-mouse'; start = @('-n', "$package/.UiPreviewActivity", '--ez', 'mouse', 'true', '--ez', 'keyboard', 'true', '--ez', 'tools', 'true') },
         @{ name = 'session-touch'; start = @('-n', "$package/.UiPreviewActivity", '--ez', 'mouse', 'false', '--ez', 'keyboard', 'false', '--ez', 'tools', 'true') },
+        @{ name = 'session-floating-mouse'; start = @('-n', "$package/.UiPreviewActivity", '--ez', 'mouse', 'false', '--ez', 'keyboard', 'false', '--ez', 'tools', 'false', '--ez', 'touchpad', 'true', '--ez', 'floatingMouse', 'true') },
         @{ name = 'session-status'; start = @('-n', "$package/.UiPreviewActivity", '--ez', 'mouse', 'true', '--ez', 'keyboard', 'true', '--ez', 'tools', 'false', '--ez', 'status', 'true') },
         @{ name = 'session-more'; start = @('-n', "$package/.UiPreviewActivity", '--ez', 'mouse', 'false', '--ez', 'keyboard', 'false', '--ez', 'tools', 'true', '--ez', 'more', 'true') }
     )

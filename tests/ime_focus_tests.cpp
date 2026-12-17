@@ -16,6 +16,10 @@ int main(){
   assert(!text_focus_signal(true,false,false));
   assert(text_focus_signal(false,false,true));
   assert(!text_focus_signal(false,false,false));
+  assert(point_in_focus_rect(100,100,100,100,200,200));
+  assert(point_in_focus_rect(80,100,100,100,200,200));
+  assert(!point_in_focus_rect(75,100,100,100,200,200));
+  assert(!point_in_focus_rect(100,100,200,200,100,100));
   AsyncTextFocusDetector detector;
   assert(!detector.editable(0));
 }

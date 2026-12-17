@@ -636,11 +636,14 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
     }
     private fun checkMainThread() { check(Looper.myLooper() === Looper.getMainLooper()) { "WebRTC ownership must stay on main" } }
     private fun disposePeer(pc: PeerConnection) {
-        checkMainThread()
-        diagnostics.event("PEER_DISPOSE_BEGIN thread=${Thread.currentThread().name}")
-        pc.close()
-        pc.dispose()
-        diagnostics.event("PEER_DISPOSE_END thread=${Thread.currentThread().name}")
+        // Detach the peer on main before calling here. Native close/dispose may wait
+        // for WebRTC worker threads, so serialize final release on the session IO executor.
+        io.execute {
+            diagnostics.event("PEER_DISPOSE_BEGIN thread=${Thread.currentThread().name}")
+            try { pc.close() } catch (_: Exception) {}
+            try { pc.dispose() } catch (_: Exception) {}
+            diagnostics.event("PEER_DISPOSE_END thread=${Thread.currentThread().name}")
+        }
     }
     private fun scheduleOfferProbe() {
         if (closed.get() || offerSent.get()) return

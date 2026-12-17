@@ -37,6 +37,17 @@ class RdptReceiverTest {
         assertEquals(1L, stalled.droppedFrames)
     }
 
+    @Test fun reportsUniqueReceivedShardBytesBeforeFrameAssembly() {
+        val r = RdptReceiver(7).apply { deliveryEnabled = true }
+        val parts = frame(0, bytes(5000, 98), true, 0)
+        val shardLen = RdptWire.decodeShard(parts.first().second, parts.first().second.size)!!.len
+        r.onPacket(1_000, parts.first().second)
+        r.onPacket(2_000, parts.first().second) // duplicate does not count twice
+        val fb = r.feedback(11_000)
+        assertEquals(shardLen.toLong(), fb.deliveredBytes)
+        assertEquals(10, fb.deliveryWindowMs)
+    }
+
     @Test fun laterPFramesDoNotCancelProgressOnAStillArrivingFirstKey() {
         val r = RdptReceiver(7)
         val key = bytes(5000, 100)

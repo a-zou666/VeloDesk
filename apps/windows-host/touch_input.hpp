@@ -218,6 +218,7 @@ class TouchInjector {
   }
 
   size_t active_count() const { return active_.size(); }
+  std::optional<uint16_t> primary_id() const { return primary_id_; }
 
  private:
   struct Slot {

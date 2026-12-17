@@ -229,6 +229,17 @@ class RateController {
         probe_loss_sum_ = 0; probe_loss_n_ = 0;
         policer_high_loss_since_ = 0;
         state_ = "policer_probe";
+      } else if (after_loss >= 0.35 && probe_down_pre_loss_ >= 0.45 &&
+                 rate_ > min_ * 1.35) {
+        // A very lossy sample can still be above a low token-bucket ceiling. Keep
+        // descending until the rate is near the floor; only then can unchanged loss
+        // distinguish a policer from bitrate-independent radio loss.
+        rate_ = std::max(min_, rate_ * 0.45);
+        ++probe_down_steps_;
+        probe_down_active_ = true;
+        probe_down_until_ = now_us + 900000;
+        probe_loss_sum_ = 0; probe_loss_n_ = 0;
+        state_ = "policer_probe";
       } else if (after_loss >= 0.25 && probe_down_pre_loss_ >= 0.65 &&
                  probe_down_steps_ == 0 && rate_ > min_) {
         // A first large cut can remain above a low policer. Permit one deeper test
@@ -284,7 +295,9 @@ class RateController {
         // real relay policer ceiling and falsely look like random loss. Cut below half for
         // this short probe, then restore the learned rate when delivery does not improve.
         probe_down_steps_ = 0;
-        const double probe_factor = probe_down_pre_loss_ >= 0.65 ? 0.40 : probe_down_pre_loss_ > 0.30 ? 0.45 : 0.78;
+        const double probe_factor = probe_down_pre_loss_ >= 0.65
+            ? std::clamp((1.0 - probe_down_pre_loss_) * 1.15, 0.20, 0.40)
+            : probe_down_pre_loss_ > 0.30 ? 0.45 : 0.78;
         rate_ = std::max(min_, rate_ * probe_factor);
         probe_down_until_ = now_us + 900000;
         state_ = "policer_probe";

@@ -297,6 +297,25 @@ void app_limited_loss_does_not_trigger_policer_cap() {
   }
   CHECK(converged);
 }
+
+void low_policers_converge_even_with_missing_delivery_feedback() {
+  auto run = [](uint32_t start, uint32_t delivered) {
+    RateController rc(start, 250000, 24000000);
+    rc.on_rtt(70);
+    uint32_t low = start;
+    for (int64_t t = 0; t <= 30000000; t += 100000) {
+      const double loss = rc.rate() > 1100000 ? 0.885 : 0.02;
+      rc.on_feedback(t, 1, loss, loss, true, delivered, start);
+      low = std::min(low, rc.rate());
+    }
+    CHECK(low <= 1400000);
+    CHECK(rc.rate() <= 1400000);
+    CHECK(rc.rate() < start / 2);
+  };
+  run(12000000, 1000000); // correct delivery measurement drives the fast path
+  run(12000000, 0);       // lost feedback still allows severe-loss probing
+  run(3000000, 0);        // reconnect/restart bitrate against the same policer
+}
 }  // namespace
 
 int main() {
@@ -338,6 +357,7 @@ int main() {
   queue_delay_baseline_survives_short_congestion_bursts();
   policer_severe_loss_descends_without_restoring_cause();
   app_limited_loss_does_not_trigger_policer_cap();
+  low_policers_converge_even_with_missing_delivery_feedback();
   video_burst_then_idle_heartbeats();
   recovered_queue_does_not_compound_cuts();
   std::puts("rdpt_rate_tests passed");

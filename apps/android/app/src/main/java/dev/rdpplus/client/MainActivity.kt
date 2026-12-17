@@ -305,23 +305,46 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 button(0, false)
             }
         }
-        ui.onTouchpadLeftClick = {
+        ui.onTouchpadLeftChanged = { down ->
             if (epoch != 0L) {
                 surface.requestFocus()
-                if (touchDragging) { touchDragging = false; ui.selected(ui.drag, false) }
-                button(0, true); button(0, false)
+                if (down) {
+                    if (touchDragging) { touchDragging = false; ui.selected(ui.drag, false) }
+                    button(0, true)
+                } else {
+                    button(0, false)
+                }
             }
         }
-        ui.onTouchpadRightClick = {
+        ui.onTouchpadRightChanged = { down ->
             if (epoch != 0L) {
-                surface.requestFocus(); button(1, true); button(1, false)
-                inputSurface.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                surface.requestFocus()
+                button(1, down)
             }
+        }
+        ui.onTouchpadMiddleClick = {
+            if (epoch != 0L) {
+                surface.requestFocus()
+                button(2, true); button(2, false)
+            }
+        }
+        ui.onTouchpadWheelDelta = { delta ->
+            if (epoch != 0L) {
+                surface.requestFocus()
+                emitScroll(TouchpadScroll.Delta(0, delta))
+            }
+        }
+        ui.floatingMouseToggle.setOnClickListener {
+            val next = !ui.isFloatingMouseEnabled()
+            ui.setFloatingMouseEnabled(next)
+            ui.message(if (next) "悬浮鼠标已开启 · 左/右键与中间滚轮可拖动位置" else "悬浮鼠标已收起")
+            ui.showTools(false)
         }
         ui.mouseRight.setOnClickListener { ui.rightClick.performClick() }
         ui.mouseDrag.setOnClickListener { ui.drag.performClick() }
         ui.touchMode.setOnClickListener {
             releaseCapture(); cancelDirectTouch(); touchpadMode = !touchpadMode; ui.setTouchMode(touchpadMode)
+            if (!touchpadMode && !ui.hasHardwareMouse() && ::cursor.isInitialized) { cursor.visible = false; drawCursor() }
             if (!touchpadMode && epoch != 0L) {
                 ui.hint(if (touchSupported)
                     "直接触摸（Windows 原生触控）：点击、单指滑动滚动、长按右键、双指缩放；需缩放本地画面请点“缩放查看”"
@@ -1119,6 +1142,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     }
     private fun useTouchPointer() {
         absoluteMouseOwnsPosition=false;systemMouseVisible=false
+        if (!touchpadMode && !ui.hasHardwareMouse()) cursor.visible=false
         drawCursor()
     }
     private fun button(index: Int, down: Boolean) {
@@ -1269,7 +1293,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             Wire.CURSOR -> {
                 val ack=message.payload.long;val cx=message.payload.int;val cy=message.payload.int
                 if (ack < 0 || ack > sequence) { connectionFailed("无效的输入确认");return }
-                cursor.shape=message.payload.get().toInt();cursor.visible=message.payload.get().toInt()!=0
+                cursor.shape=message.payload.get().toInt();cursor.visible=message.payload.get().toInt()!=0 && (touchpadMode || ui.hasHardwareMouse())
                 val capabilities=message.payload.short.toInt()
                 textSupported = capabilities and 1 != 0
                 touchSupported = capabilities and Wire.CAPABILITY_TOUCH != 0

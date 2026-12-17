@@ -60,6 +60,7 @@ internal class RdptReceiver(private val session: Long) {
     var t1Dropped = 0L; private set
     private var deliveredBytes = 0L
     private var deliveryWindowStartUs = 0L
+    private var deliveryWindowStarted = false
 
     /** Excess one-way delay measured by RdptLink's clock-offset-independent QueueDelay. */
     fun setQueueDelay(delayMs: Int) { queueDelayMs = delayMs.coerceAtLeast(0) }
@@ -69,6 +70,7 @@ internal class RdptReceiver(private val session: Long) {
         val out = ArrayList<Frame>()
         val h = RdptWire.decodeShard(p, n) ?: return out
         if (h.session != session) return out
+        if (!deliveryWindowStarted) { deliveryWindowStartUs = nowUs; deliveryWindowStarted = true }
         if (countLoss) loss.add(h.seq)
         val frameId = if (!started) h.frame else next + wrapDiff(h.frame, next)
         if (!started) { started = true; next = frameId }
@@ -88,6 +90,7 @@ internal class RdptReceiver(private val session: Long) {
         if (!b.done && shards != null && shards[h.index] == null) {
             pf.lastUs = nowUs
             shards[h.index] = p.copyOfRange(RdptWire.SHARD_HEADER_SIZE, RdptWire.SHARD_HEADER_SIZE + h.len)
+            deliveredBytes = (deliveredBytes + h.len).coerceAtMost(0xFFFFFFFFL)
             if (++b.count >= h.k) complete(pf, b)
         }
         if (!pf.done && pf.blocks.all { it.done }) assemble(pf)
@@ -112,14 +115,14 @@ internal class RdptReceiver(private val session: Long) {
             var id = next
             while (id < hi && nacks.size < RdptWire.MAX_NACKS) { if (!frames.containsKey(id)) nacks.add(RdptWire.Nack(id, RdptWire.WHOLE_FRAME, 0)); id++ }
         }
-        val duration = if (deliveryWindowStartUs == 0L) 0 else ((nowUs - deliveryWindowStartUs) / 1000L).coerceIn(0,65535).toInt()
+        val duration = if (!deliveryWindowStarted) 0 else ((nowUs - deliveryWindowStartUs) / 1000L).coerceIn(0,65535).toInt()
         val feedbackDeliveredBytes = if (deliveryEnabled) deliveredBytes else 0L
         val feedbackDuration = if (deliveryEnabled) duration else 0
         return RdptWire.Feedback(
             session, feedbackSeq++, c.received, c.lost, c.runs,
             keyNeeded, nacks, 0,
             rfiEnabled && recoveryNeeded && !keyNeeded && deliveredAny, rfiEnabled && deliveredAny && !keyNeeded, lastDelivered, deliveryEnabled, feedbackDeliveredBytes, feedbackDuration
-        ).also { deliveredBytes=0; deliveryWindowStartUs=nowUs }
+        ).also { deliveredBytes=0; deliveryWindowStartUs=nowUs; deliveryWindowStarted=true }
     }
 
     private fun complete(pf: Pending, b: Block) {
@@ -181,7 +184,7 @@ internal class RdptReceiver(private val session: Long) {
                         continue
                     }
                     if (pf.key || pf.recovery) { keyNeeded = false; recoveryNeeded = false; recoveryRequestedAt = 0L }
-                    out.add(Frame(next, pf.key, pf.data!!, pf.captureMs, pf.recovery)); deliveredBytes = (deliveredBytes + pf.size).coerceAtMost(0xFFFFFFFFL); deliveredAny = true; lastDelivered = next; drop(next); continue
+                    out.add(Frame(next, pf.key, pf.data!!, pf.captureMs, pf.recovery)); deliveredAny = true; lastDelivered = next; drop(next); continue
                 }
                 val newer = frames.higherEntry(next)
                 if (pf.droppable && newer != null && (nowUs-pf.firstUs >= 25_000L || (newer.value.done && nowUs-pf.firstUs >= 12_000L))) { t1Dropped++; droppedFrames++; drop(next); continue }

@@ -35,8 +35,11 @@ class RemoteUi(private val activity: Activity) {
     val metrics = label("RTT — · — FPS", 11.5f, UiTheme.hudMuted)
     val touchMode = remoteButton("直接触摸")
     val scrollMode = remoteButton("滚动：平滑跟手")
-    var onTouchpadLeftClick: (() -> Unit)? = null
-    var onTouchpadRightClick: (() -> Unit)? = null
+    var onTouchpadLeftChanged: ((Boolean) -> Unit)? = null
+    var onTouchpadRightChanged: ((Boolean) -> Unit)? = null
+    var onTouchpadMiddleClick: (() -> Unit)? = null
+    var onTouchpadWheelDelta: ((Int) -> Unit)? = null
+    val floatingMouseToggle = remoteButton("悬浮鼠标：开")
     val more = remoteButton("更多设置")
     val drag = remoteButton("拖动")
     val rightClick = remoteButton("右键")
@@ -72,8 +75,8 @@ class RemoteUi(private val activity: Activity) {
     private val home = ScrollView(activity)
     private val remote = FrameLayout(activity)
     private val controls = FrameLayout(activity)
-    private val touchpadLeftDot = createMouseDot("左", "触控板快捷左键（可拖动位置）")
-    private val touchpadRightDot = createMouseDot("右", "触控板快捷右键（可拖动位置）")
+    private val floatingMouse = FloatingMousePad(activity)
+    private var floatingMouseEnabled = true
     private val drawerScrim = View(activity)
     private val toolPanel = LinearLayout(activity)
     private val remoteHeader = LinearLayout(activity)
@@ -201,10 +204,25 @@ class RemoteUi(private val activity: Activity) {
         drawerScrim.setOnClickListener { showTools(false) }
         controls.addView(drawerScrim, FrameLayout.LayoutParams(-1, -1))
 
-        controls.addView(touchpadLeftDot, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.START))
-        controls.addView(touchpadRightDot, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.START))
-        makeMouseDotInteractive(touchpadLeftDot, false)
-        makeMouseDotInteractive(touchpadRightDot, true)
+        controls.addView(
+            floatingMouse,
+            FrameLayout.LayoutParams(
+                dp(FloatingMouseMath.BASE_WIDTH_DP),
+                dp(FloatingMouseMath.BASE_HEIGHT_DP),
+                Gravity.TOP or Gravity.START
+            )
+        )
+        floatingMouse.visibility = View.GONE
+        floatingMouse.onLeftButtonChanged = { down -> onTouchpadLeftChanged?.invoke(down) }
+        floatingMouse.onRightButtonChanged = { down -> onTouchpadRightChanged?.invoke(down) }
+        floatingMouse.onMiddleClick = { onTouchpadMiddleClick?.invoke() }
+        floatingMouse.onWheelDelta = { delta -> onTouchpadWheelDelta?.invoke(delta) }
+        floatingMouse.onDragPositionChanged = { rx, ry ->
+            hintPreferences.edit()
+                .putFloat("floatingMouseX", rx)
+                .putFloat("floatingMouseY", ry)
+                .apply()
+        }
 
         // Dark frosted control drawer
         toolPanel.orientation = LinearLayout.VERTICAL
@@ -344,7 +362,7 @@ class RemoteUi(private val activity: Activity) {
         remote.addView(ime, FrameLayout.LayoutParams(1, 1))
         controls.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             positionEdgeHandle()
-            positionTouchpadDots()
+            positionFloatingMouse()
         }
         remote.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             updateKeyboardSpace()
@@ -396,11 +414,11 @@ class RemoteUi(private val activity: Activity) {
     fun configureToolbar() {
         val quickToggles = listOf(audio, mic, camera, fullscreen, switchCam)
         val screenAndControl = listOfNotNull(quality, displayMode, shortcuts, if (hardwareMouse) capture else zoomView)
-        val touchAndKeys = (if (hardwareMouse) emptyList() else listOf(touchMode, mousePanel, rightClick, drag)) +
+        val touchAndKeys = (if (hardwareMouse) emptyList() else listOf(touchMode, floatingMouseToggle, mousePanel, rightClick, drag)) +
             (if (hardwareKeyboard) emptyList() else listOf(phoneKeyboard, keyboard, win))
         val all = listOf(
             statusButton, quality, displayMode, zoomView, audio, mic, camera, switchCam,
-            clipboard, phoneKeyboard, keyboard, mousePanel, fullscreen, touchMode,
+            clipboard, phoneKeyboard, keyboard, mousePanel, fullscreen, touchMode, floatingMouseToggle,
             rightClick, drag, win, capture, rotate, scrollMode, shortcuts
         )
         for (control in all) (control.parent as? ViewGroup)?.removeView(control)
@@ -434,10 +452,10 @@ class RemoteUi(private val activity: Activity) {
 
     /** Physical mouse / keyboard attached or removed: rebuild only when the answer changes. */
     fun setHardware(mouse: Boolean, keyboard: Boolean) {
-        if (mouse == hardwareMouse && keyboard == hardwareKeyboard) { updateTouchpadDotsVisibility(); return }
+        if (mouse == hardwareMouse && keyboard == hardwareKeyboard) { updateFloatingMouseVisibility(); return }
         hardwareMouse = mouse; hardwareKeyboard = keyboard
         configureToolbar()
-        updateTouchpadDotsVisibility()
+        updateFloatingMouseVisibility()
     }
 
     fun hasHardwareMouse() = hardwareMouse
@@ -530,7 +548,7 @@ class RemoteUi(private val activity: Activity) {
 
     fun showRemote(connected: Boolean) {
         this.connected = connected
-        updateTouchpadDotsVisibility()
+        updateFloatingMouseVisibility()
         if (connected) connectedAt = android.os.SystemClock.elapsedRealtime()
         statusCard.visibility = View.GONE
         reconnectIndicator.visibility = View.GONE
@@ -557,7 +575,7 @@ class RemoteUi(private val activity: Activity) {
 
     fun showTools(show: Boolean) {
         drawerOpen = show
-        updateTouchpadDotsVisibility()
+        updateFloatingMouseVisibility()
         toolPanel.animate().cancel()
         drawerScrim.animate().cancel()
         root.removeCallbacks(autoHide)
@@ -630,7 +648,7 @@ class RemoteUi(private val activity: Activity) {
         safeLeft = left; safeTop = top; safeRight = right; safeBottom = bottom
         controls.setPadding(left, top, right, bottom)
         positionEdgeHandle()
-        positionTouchpadDots()
+        positionFloatingMouse()
         updateKeyboardSpace()
     }
 
@@ -643,7 +661,7 @@ class RemoteUi(private val activity: Activity) {
             p.setMargins(safeLeft, safeTop, safeRight, bottom)
             viewport.layoutParams = p
         }
-        positionTouchpadDots()
+        positionFloatingMouse()
     }
 
     private fun wakeEdgeHandle() {
@@ -776,101 +794,66 @@ class RemoteUi(private val activity: Activity) {
         isTouchpadMode = touchpad
         touchMode.text = if (touchpad) "触控板" else "直接触摸"
         val mouseControlsVisible = touchpad && !hardwareMouse
+        floatingMouseToggle.visibility = if (mouseControlsVisible) View.VISIBLE else View.GONE
+        floatingMouseToggle.text = if (floatingMouseEnabled) "悬浮鼠标：开" else "悬浮鼠标：关"
+        selected(floatingMouseToggle, floatingMouseEnabled)
         mousePanel.visibility = if (mouseControlsVisible) View.VISIBLE else View.GONE
         rightClick.visibility = if (mouseControlsVisible) View.VISIBLE else View.GONE
         drag.visibility = if (mouseControlsVisible) View.VISIBLE else View.GONE
         if (!touchpad) showMouse(false)
         configureToolbar()
-        updateTouchpadDotsVisibility()
+        updateFloatingMouseVisibility()
     }
 
-    private fun createMouseDot(text: String, description: String) = TextView(activity).apply {
-        this.text = text
-        textSize = 12.5f
-        setTextColor(UiTheme.hudInk)
-        typeface = Typeface.DEFAULT_BOLD
-        gravity = Gravity.CENTER
-        contentDescription = description
-        background = UiTheme.shape(activity, UiTheme.hudBg, 22, UiTheme.hudLine)
-        elevation = dp(8).toFloat()
-        alpha = 0.78f
-        visibility = View.GONE
+    fun setFloatingMouseEnabled(enabled: Boolean) {
+        floatingMouseEnabled = enabled
+        floatingMouseToggle.text = if (enabled) "悬浮鼠标：开" else "悬浮鼠标：关"
+        selected(floatingMouseToggle, enabled)
+        if (!enabled) floatingMouse.clearHeldButtons()
+        updateFloatingMouseVisibility()
     }
 
-    private fun updateTouchpadDotsVisibility() {
-        val visibility = if (connected && isTouchpadMode && !hardwareMouse && !drawerOpen) View.VISIBLE else View.GONE
-        touchpadLeftDot.visibility = visibility
-        touchpadRightDot.visibility = visibility
-        if (visibility == View.VISIBLE) positionTouchpadDots()
+    fun isFloatingMouseEnabled(): Boolean = floatingMouseEnabled
+
+    private fun updateFloatingMouseVisibility() {
+        val show = connected && isTouchpadMode && floatingMouseEnabled && !hardwareMouse && !drawerOpen
+        val visibility = if (show) View.VISIBLE else View.GONE
+        if (floatingMouse.visibility != visibility) {
+            if (!show) floatingMouse.clearHeldButtons()
+            floatingMouse.visibility = visibility
+        }
+        if (show) {
+            positionFloatingMouse()
+            floatingMouse.wake()
+        }
     }
 
-    private fun positionTouchpadDots() {
+    private fun positionFloatingMouse() {
         val availW = controls.width - controls.paddingLeft - controls.paddingRight
         val availH = controls.height - controls.paddingTop - controls.paddingBottom
         if (availW <= 0 || availH <= 0) return
-        val size = dp(44)
-        fun position(dot: View, keyX: String, keyY: String, defaultX: Float, defaultY: Float) {
-            val maxX = (availW - size).coerceAtLeast(0)
-            val minY = dp(12).coerceAtMost((availH - size).coerceAtLeast(0))
-            val maxY = (availH - keyboardOcclusion - size - dp(12)).coerceAtLeast(minY)
-            val xRatio = hintPreferences.getFloat(keyX, defaultX).coerceIn(0f, 1f)
-            val yRatio = hintPreferences.getFloat(keyY, defaultY).coerceIn(0f, 1f)
-            val lp = (dot.layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(size, size)
-            lp.width = size; lp.height = size
-            lp.leftMargin = (xRatio * maxX).toInt().coerceIn(0, maxX)
-            lp.topMargin = (minY + yRatio * (maxY - minY)).toInt().coerceIn(minY, maxY)
-            dot.layoutParams = lp
-            dot.translationX = 0f; dot.translationY = 0f
-        }
-        position(touchpadLeftDot, "touchpadLeftDotX", "touchpadLeftDotY", 0.04f, 0.56f)
-        position(touchpadRightDot, "touchpadRightDotX", "touchpadRightDotY", 0.96f, 0.56f)
-    }
-
-    private fun makeMouseDotInteractive(dot: View, isRight: Boolean) {
-        val slop = ViewConfiguration.get(activity).scaledTouchSlop
-        var startX = 0f; var startY = 0f; var baseLeft = 0f; var baseTop = 0f; var moved = false
-        dot.setOnTouchListener { view, event ->
-            val availW = (controls.width - controls.paddingLeft - controls.paddingRight - view.width).coerceAtLeast(0)
-            val availH = (controls.height - controls.paddingTop - controls.paddingBottom - view.height).coerceAtLeast(0)
-            val minY = dp(12).coerceAtMost(availH)
-            val maxY = (controls.height - controls.paddingTop - controls.paddingBottom - keyboardOcclusion - view.height - dp(12)).coerceAtLeast(minY)
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    view.alpha = 1f; moved = false
-                    startX = event.rawX; startY = event.rawY
-                    val lp = view.layoutParams as FrameLayout.LayoutParams
-                    baseLeft = lp.leftMargin + view.translationX; baseTop = lp.topMargin + view.translationY
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - startX; val dy = event.rawY - startY
-                    if (kotlin.math.hypot(dx.toDouble(), dy.toDouble()) > slop) moved = true
-                    if (moved) {
-                        view.translationX = (baseLeft + dx).coerceIn(0f, availW.toFloat()) - (view.layoutParams as FrameLayout.LayoutParams).leftMargin
-                        view.translationY = (baseTop + dy).coerceIn(minY.toFloat(), maxY.toFloat()) - (view.layoutParams as FrameLayout.LayoutParams).topMargin
-                    }
-                }
-                MotionEvent.ACTION_UP -> {
-                    view.alpha = 0.78f
-                    if (moved) {
-                        val lp = view.layoutParams as FrameLayout.LayoutParams
-                        val left = (lp.leftMargin + view.translationX).toInt().coerceIn(0, availW)
-                        val top = (lp.topMargin + view.translationY).toInt().coerceIn(minY, maxY)
-                        val ratioX = if (availW == 0) 0f else left.toFloat() / availW
-                        val spanY = maxY - minY
-                        val ratioY = if (spanY == 0) 0f else (top - minY).toFloat() / spanY
-                        val prefix = if (isRight) "touchpadRightDot" else "touchpadLeftDot"
-                        hintPreferences.edit().putFloat("${prefix}X", ratioX).putFloat("${prefix}Y", ratioY).apply()
-                        positionTouchpadDots()
-                    } else {
-                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        if (isRight) onTouchpadRightClick?.invoke() else onTouchpadLeftClick?.invoke()
-                    }
-                    view.performClick()
-                }
-                MotionEvent.ACTION_CANCEL -> { view.alpha = 0.78f; positionTouchpadDots() }
-            }
-            true
-        }
+        val widthPx = dp(FloatingMouseMath.BASE_WIDTH_DP)
+        val heightPx = dp(FloatingMouseMath.BASE_HEIGHT_DP)
+        floatingMouse.setKeyboardOcclusion(keyboardOcclusion)
+        val bounds = FloatingMouseMath.safeBounds(
+            availW = availW,
+            availH = availH,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            marginPx = dp(8),
+            keyboardOcclusionPx = keyboardOcclusion
+        )
+        val ratioX = hintPreferences.getFloat("floatingMouseX", 0.96f)
+        val ratioY = hintPreferences.getFloat("floatingMouseY", 0.72f)
+        val (left, top) = FloatingMouseMath.positionFromRatio(ratioX, ratioY, bounds)
+        val lp = (floatingMouse.layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(widthPx, heightPx)
+        lp.width = widthPx
+        lp.height = heightPx
+        lp.leftMargin = left
+        lp.topMargin = top
+        floatingMouse.layoutParams = lp
+        floatingMouse.translationX = 0f
+        floatingMouse.translationY = 0f
     }
 
     fun selected(button: Button, selected: Boolean) {

@@ -52,7 +52,8 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     fun close() {
         running = false
         socket.close()
-        if (Thread.currentThread() !== thread) thread.join(500)
+        // Closing the socket unblocks receive(); the daemon worker exits and owns no
+        // externally visible resource after that point. Do not block the main thread.
     }
     fun wantKey() { keyWanted = true }
     fun heardAgoMs(): Long = if (lastHeardMs > 0) nowMs() - lastHeardMs else 0L

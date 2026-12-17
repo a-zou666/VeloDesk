@@ -48,8 +48,9 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
     }
     fun close() {
         running = false
-        if (Thread.currentThread() === thread) return
-        try { thread.join(2000) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        // The decode thread owns MediaCodec, Surface and SurfaceTextureHelper and
+        // releases them in its finally block. Never wait for vendor codec teardown
+        // on the caller (normally Android's main thread).
     }
     private fun loop() {
         val info = MediaCodec.BufferInfo()

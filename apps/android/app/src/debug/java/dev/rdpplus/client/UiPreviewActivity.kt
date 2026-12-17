@@ -19,8 +19,11 @@ class UiPreviewActivity : Activity() {
         val ui = RemoteUi(this)
         setContentView(ui.root)
         ui.setHardware(intent.getBooleanExtra("mouse", true), intent.getBooleanExtra("keyboard", true))
+        if (intent.hasExtra("touchpad")) ui.setTouchMode(intent.getBooleanExtra("touchpad", false))
         ui.configureToolbar()
         ui.showRemote(true)
+        if (intent.hasExtra("touchpad")) ui.setTouchMode(intent.getBooleanExtra("touchpad", false))
+        if (intent.hasExtra("floatingMouse")) ui.setFloatingMouseEnabled(intent.getBooleanExtra("floatingMouse", true))
         ui.capabilities(true, true)
         // A desktop-like placeholder: wallpaper gradient with a light window.
         ui.viewport.addView(View(this).apply {
