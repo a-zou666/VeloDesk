@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 390" width="1200" height="390" role="img" aria-label="RDPT 媒体传输与限速感知闭环">
+  <defs>
+    <linearGradient id="pipeBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0A1618" />
+      <stop offset="100%" stop-color="#0D1F1D" />
+    </linearGradient>
+  </defs>
+
+  <rect x="1" y="1" width="1198" height="388" rx="18" fill="url(#pipeBg)" stroke="#1F4540" stroke-width="2" />
+
+  <g font-family="system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <!-- Header -->
+    <text x="40" y="40" fill="#F8FAFC" font-size="18" font-weight="700">一帧画面如何穿过弱网：RDPT 数据面与双分支速率闭环</text>
+    <text x="1160" y="40" text-anchor="end" fill="#6EE7B7" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="12">core/include/rdpplus/rdpt/{wire,sender,receiver,rate}.hpp</text>
+    <line x1="40" y1="54" x2="1160" y2="54" stroke="#183834" stroke-width="1" />
+
+    <!-- Stage 1 -->
+    <rect x="40" y="72" width="254" height="132" rx="12" fill="#0F2421" stroke="#23534A" stroke-width="1.2" />
+    <text x="56" y="96" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11.5" font-weight="700">01 · CAPTURE &amp; ENCODE</text>
+    <text x="56" y="118" fill="#F8FAFC" font-size="15" font-weight="700">桌面采集与预算编码</text>
+    <text x="56" y="142" fill="#CBD5E1" font-size="12.5">· DXGI 采集 → D3D11 → NVENC 硬编</text>
+    <text x="56" y="163" fill="#CBD5E1" font-size="12.5">· 核显 / ARM64 自动切 Media Foundation</text>
+    <text x="56" y="184" fill="#94A3B8" font-size="12">· 编码码率自动扣减包头与校验开销</text>
+
+    <!-- Arrow 1 -> 2 -->
+    <line x1="296" y1="138" x2="322" y2="138" stroke="#34D399" stroke-width="2" />
+    <polygon points="318,133 326,138 318,143" fill="#34D399" />
+
+    <!-- Stage 2 -->
+    <rect x="328" y="72" width="268" height="132" rx="12" fill="#0F2421" stroke="#23534A" stroke-width="1.2" />
+    <text x="344" y="96" fill="#34D399" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11.5" font-weight="700">02 · SHARD, RS(256) &amp; AEAD</text>
+    <text x="344" y="118" fill="#F8FAFC" font-size="15" font-weight="700">分块交织与纠删加密</text>
+    <text x="344" y="142" fill="#CBD5E1" font-size="12.5">· 单分片 &lt;= 1100 B，每块 &lt;= 64 数据片</text>
+    <text x="344" y="163" fill="#CBD5E1" font-size="12.5">· GF(2⁸) Cauchy RS 校验 + 跨块轮询交织</text>
+    <text x="344" y="184" fill="#94A3B8" font-size="12">· Pacer 出队打戳 + AES-256-GCM 封装</text>
+
+    <!-- Arrow 2 -> 3 -->
+    <line x1="598" y1="138" x2="624" y2="138" stroke="#34D399" stroke-width="2" />
+    <polygon points="620,133 628,138 620,143" fill="#34D399" />
+
+    <!-- Stage 3 -->
+    <rect x="630" y="72" width="268" height="132" rx="12" fill="#0F2421" stroke="#23534A" stroke-width="1.2" />
+    <text x="646" y="96" fill="#FCD34D" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11.5" font-weight="700">03 · BOUNDED RECEIVER</text>
+    <text x="646" y="118" fill="#F8FAFC" font-size="15" font-weight="700">乱序容忍与有界交付</text>
+    <text x="646" y="142" fill="#CBD5E1" font-size="12.5">· LossWindow 容忍 8 包乱序免误计丢包</text>
+    <text x="646" y="163" fill="#CBD5E1" font-size="12.5">· 任意收齐 k 片即还原；T1 帧超 25ms 跳过</text>
+    <text x="646" y="184" fill="#94A3B8" font-size="12">· RFI 参考帧失效定向修复，免全量关键帧风暴</text>
+
+    <!-- Arrow 3 -> 4 -->
+    <line x1="900" y1="138" x2="926" y2="138" stroke="#34D399" stroke-width="2" />
+    <polygon points="922,133 930,138 922,143" fill="#34D399" />
+
+    <!-- Stage 4 -->
+    <rect x="932" y="72" width="228" height="132" rx="12" fill="#0F2421" stroke="#23534A" stroke-width="1.2" />
+    <text x="948" y="96" fill="#A78BFA" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11.5" font-weight="700">04 · RENDER &amp; A/V SYNC</text>
+    <text x="948" y="118" fill="#F8FAFC" font-size="15" font-weight="700">硬解门控与音画同步</text>
+    <text x="948" y="142" fill="#CBD5E1" font-size="12.5">· MediaCodec / D3D11 硬件解码</text>
+    <text x="948" y="163" fill="#CBD5E1" font-size="12.5">· 持续积压丢弃陈旧帧防延迟雪崩</text>
+    <text x="948" y="184" fill="#94A3B8" font-size="12">· 切页解码门控 + 环回音频追帧</text>
+
+    <!-- Downward arrow from Stage 3 to Feedback -->
+    <line x1="820" y1="204" x2="820" y2="232" stroke="#38BDF8" stroke-width="1.8" />
+    <polygon points="815,228 820,236 825,228" fill="#38BDF8" />
+
+    <!-- Bottom Right: Feedback Generator -->
+    <rect x="776" y="238" width="384" height="126" rx="12" fill="#0E2228" stroke="#235260" stroke-width="1.2" />
+    <text x="792" y="262" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11.5" font-weight="700">10ms FEEDBACK LOOP (28 B + PER-BLOCK NACK)</text>
+    <text x="792" y="286" fill="#E2E8F0" font-size="12.5">· 100ms 窗口最快包对比 15s 单调基线，剥离时钟偏移算纯排队延迟</text>
+    <text x="792" y="308" fill="#E2E8F0" font-size="12.5">· 附带窗口实收字节 delivered_bytes，直接暴露隐形限速天花板</text>
+    <text x="792" y="330" fill="#BAE6FD" font-size="12.5">· NACK 从不重发原分片，发送端直接生成全新校验片填补任意缺口</text>
+
+    <!-- Leftward arrow from Feedback to Rate Controller -->
+    <line x1="774" y1="301" x2="746" y2="301" stroke="#38BDF8" stroke-width="1.8" />
+    <polygon points="750,296 742,301 750,306" fill="#38BDF8" />
+
+    <!-- Upward closed-loop arrows from Rate Controller back to Stage 01 & Stage 02 -->
+    <line x1="167" y1="238" x2="167" y2="210" stroke="#38BDF8" stroke-width="1.8" stroke-dasharray="3,3" />
+    <polygon points="162,213 167,205 172,213" fill="#38BDF8" />
+    <line x1="462" y1="238" x2="462" y2="210" stroke="#38BDF8" stroke-width="1.8" stroke-dasharray="3,3" />
+    <polygon points="457,213 462,205 467,213" fill="#38BDF8" />
+
+    <!-- Bottom Left: Dual-Branch Rate Controller -->
+    <rect x="40" y="238" width="700" height="126" rx="12" fill="#0E231F" stroke="#24584D" stroke-width="1.2" />
+    <text x="56" y="262" fill="#6EE7B7" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11.5" font-weight="700">RATE CONTROLLER  ·  区分「无线随机丢包」与「网关令牌桶限速」</text>
+
+    <!-- Sub-branch A -->
+    <rect x="56" y="274" width="324" height="76" rx="8" fill="#091816" stroke="#1E4B41" stroke-width="1" />
+    <text x="70" y="295" fill="#34D399" font-size="13" font-weight="700">分支 A：无排队增长 + 降速后交付按比例缩水</text>
+    <text x="70" y="316" fill="#CBD5E1" font-size="12">识别为 Wi-Fi / 蜂窝随机丢包：恢复原目标码率与分辨率，</text>
+    <text x="70" y="335" fill="#94A3B8" font-size="12">进入冷却期不乱砍画质，由自适应 FEC 吸收丢包。</text>
+
+    <!-- Sub-branch B -->
+    <rect x="396" y="274" width="328" height="76" rx="8" fill="#161F13" stroke="#4D6330" stroke-width="1" />
+    <text x="410" y="295" fill="#FCD34D" font-size="13" font-weight="700">分支 B：排队延迟抬升 或 实收卡在固定上限</text>
+    <text x="410" y="316" fill="#CBD5E1" font-size="12">识别为路由积压或运营商 Policer 限速：数百毫秒压至实收</text>
+    <text x="410" y="335" fill="#94A3B8" font-size="12">水位 (policer_cap) 并抑制无效补包，链路净空后阶梯回探。</text>
+  </g>
+</svg>

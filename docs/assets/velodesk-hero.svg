@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360" role="img" aria-label="VeloDesk 架构概览横幅">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#091917" />
+      <stop offset="55%" stop-color="#0D2420" />
+      <stop offset="100%" stop-color="#0A1B1E" />
+    </linearGradient>
+    <linearGradient id="cardGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#112C27" />
+      <stop offset="100%" stop-color="#0B1E1B" />
+    </linearGradient>
+    <linearGradient id="relayGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#163B34" />
+      <stop offset="100%" stop-color="#0F2924" />
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#FFFFFF" stroke-opacity="0.03" stroke-width="1" />
+    </pattern>
+  </defs>
+
+  <!-- Outer Frame -->
+  <rect x="1" y="1" width="1198" height="358" rx="20" fill="url(#bgGrad)" stroke="#1F4A41" stroke-width="2" />
+  <rect x="1" y="1" width="1198" height="358" rx="20" fill="url(#grid)" />
+
+  <!-- Left Column: Identity & Hard Invariants -->
+  <g font-family="system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <!-- Version Pill -->
+    <rect x="52" y="42" width="322" height="30" rx="15" fill="#12352E" stroke="#286659" stroke-width="1" />
+    <circle cx="70" cy="57" r="4.5" fill="#34D399" />
+    <text x="84" y="61" fill="#A7F3D0" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="12.5" font-weight="600">Win/Relay 0.5.13-alpha · Android 0.4.14</text>
+
+    <!-- Title -->
+    <text x="52" y="132" fill="#F8FAFC" font-size="56" font-weight="800" letter-spacing="-1">VeloDesk</text>
+    <rect x="306" y="98" width="76" height="26" rx="6" fill="#164E43" />
+    <text x="344" y="116" text-anchor="middle" fill="#6EE7B7" font-size="13" font-weight="700">青绿远控</text>
+
+    <!-- Core Definition -->
+    <text x="52" y="176" fill="#6EE7B7" font-size="19" font-weight="700">单中继锁线 · GF(2⁸) 纠删传输 · 原生十指直触</text>
+    <text x="52" y="210" fill="#CBD5E1" font-size="14.5">面向跨网抖动、突发令牌桶限速与平板脱键鼠操控场景构建的</text>
+    <text x="52" y="234" fill="#CBD5E1" font-size="14.5">自托管端到端加密 Windows 远程桌面（x64 / ARM64 / Android）。</text>
+
+    <!-- Three Engineering Spec Chips -->
+    <g transform="translate(52, 268)">
+      <rect x="0" y="0" width="150" height="52" rx="10" fill="#0E2622" stroke="#215046" stroke-width="1" />
+      <text x="14" y="22" fill="#34D399" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="14" font-weight="700">&lt;= 1100 B</text>
+      <text x="14" y="41" fill="#94A3B8" font-size="12">IPv6 免分片载荷上限</text>
+
+      <rect x="162" y="0" width="164" height="52" rx="10" fill="#0E2622" stroke="#215046" stroke-width="1" />
+      <text x="176" y="22" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="14" font-weight="700">AES-256-GCM</text>
+      <text x="176" y="41" fill="#94A3B8" font-size="12">中继零转码 · 零明文</text>
+
+      <rect x="338" y="0" width="150" height="52" rx="10" fill="#0E2622" stroke="#215046" stroke-width="1" />
+      <text x="352" y="22" fill="#FCD34D" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="14" font-weight="700">MemoryMax 192M</text>
+      <text x="352" y="41" fill="#94A3B8" font-size="12">单静态二进制服务端</text>
+    </g>
+  </g>
+
+  <!-- Right Column: Topology Schematic Card -->
+  <g transform="translate(568, 36)" font-family="system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <rect x="0" y="0" width="584" height="288" rx="16" fill="#071312" stroke="#1E463E" stroke-width="1.5" />
+    <line x1="0" y1="36" x2="584" y2="36" stroke="#16352F" stroke-width="1" />
+    <circle cx="18" cy="18" r="4" fill="#334155" />
+    <circle cx="32" cy="18" r="4" fill="#334155" />
+    <circle cx="46" cy="18" r="4" fill="#34D399" />
+    <text x="66" y="22" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11.5" font-weight="600">CARRIER LOCKED BEFORE FRAME #1  ·  ZERO P2P PROBING</text>
+
+    <!-- Node 1: Controller -->
+    <rect x="20" y="56" width="160" height="164" rx="12" fill="url(#cardGrad)" stroke="#24574C" stroke-width="1" />
+    <text x="34" y="78" fill="#34D399" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" font-weight="700">CONTROLLER</text>
+    <text x="34" y="102" fill="#F8FAFC" font-size="16" font-weight="700">Android / Win</text>
+    <line x1="34" y1="114" x2="166" y2="114" stroke="#1D463D" stroke-width="1" />
+    <text x="34" y="136" fill="#CBD5E1" font-size="12.5">· 10 指 Win32 直触</text>
+    <text x="34" y="158" fill="#CBD5E1" font-size="12.5">· 18dp/格触感悬浮滚轮</text>
+    <text x="34" y="180" fill="#CBD5E1" font-size="12.5">· 硬件解码与音频追帧</text>
+    <text x="34" y="202" fill="#94A3B8" font-size="12">· 虚拟麦 / 摄上行通话</text>
+
+    <!-- Connector 1 <-> 2 -->
+    <path d="M 184 124 L 210 124" stroke="#34D399" stroke-width="2" />
+    <polygon points="188,119 180,124 188,129" fill="#34D399" />
+    <path d="M 182 152 L 208 152" stroke="#38BDF8" stroke-width="1.8" stroke-dasharray="3,3" />
+    <polygon points="204,147 212,152 204,157" fill="#38BDF8" />
+
+    <!-- Node 2: Single Relay -->
+    <rect x="214" y="56" width="156" height="164" rx="12" fill="url(#relayGrad)" stroke="#34D399" stroke-width="1.5" />
+    <text x="228" y="78" fill="#FCD34D" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" font-weight="700">LOCKED RELAY</text>
+    <text x="228" y="102" fill="#F8FAFC" font-size="16" font-weight="700">Linux 单中继</text>
+    <line x1="228" y1="114" x2="356" y2="114" stroke="#286356" stroke-width="1" />
+    <text x="228" y="136" fill="#E2E8F0" font-size="12.5">· :25565 指纹绑定信令</text>
+    <text x="228" y="158" fill="#E2E8F0" font-size="12.5">· :3478 RDPT / TURN</text>
+    <text x="228" y="180" fill="#E2E8F0" font-size="12.5">· 内置自注册与授权</text>
+    <text x="228" y="202" fill="#A7F3D0" font-size="12">· 纯内存密文直通转发</text>
+
+    <!-- Connector 2 <-> 3 -->
+    <path d="M 374 124 L 400 124" stroke="#34D399" stroke-width="2" />
+    <polygon points="378,119 370,124 378,129" fill="#34D399" />
+    <path d="M 372 152 L 398 152" stroke="#38BDF8" stroke-width="1.8" stroke-dasharray="3,3" />
+    <polygon points="394,147 402,152 394,157" fill="#38BDF8" />
+
+    <!-- Node 3: Windows Host -->
+    <rect x="404" y="56" width="160" height="164" rx="12" fill="url(#cardGrad)" stroke="#24574C" stroke-width="1" />
+    <text x="418" y="78" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="11" font-weight="700">WINDOWS HOST</text>
+    <text x="418" y="102" fill="#F8FAFC" font-size="16" font-weight="700">x64 / ARM64</text>
+    <line x1="418" y1="114" x2="550" y2="114" stroke="#1D463D" stroke-width="1" />
+    <text x="418" y="136" fill="#CBD5E1" font-size="12.5">· DXGI → NVENC / MF</text>
+    <text x="418" y="158" fill="#CBD5E1" font-size="12.5">· Cauchy RS 滑动纠删</text>
+    <text x="418" y="180" fill="#CBD5E1" font-size="12.5">· UIA 文本框命中校验</text>
+    <text x="418" y="202" fill="#94A3B8" font-size="12">· SYSTEM 锁屏/UAC 跟随</text>
+
+    <!-- Bottom Legend Bar -->
+    <rect x="20" y="234" width="544" height="38" rx="8" fill="#0D221F" stroke="#1B423B" stroke-width="1" />
+    <circle cx="38" cy="253" r="4" fill="#34D399" />
+    <text x="48" y="257" fill="#A7F3D0" font-size="12">实线：RDPT 加密视频分片流</text>
+    <circle cx="222" cy="253" r="4" fill="#38BDF8" />
+    <text x="232" y="257" fill="#BAE6FD" font-size="12">虚线：10ms 反馈闭环 + DTLS 触控/音频/剪贴板通道</text>
+  </g>
+</svg>
