@@ -150,6 +150,35 @@ class RdptReceiverTest {
         assertFalse(r.keyNeeded)
     }
 
+    @Test fun shortJitterSpikeDoesNotDropCompleteSmallPFramesOrRequestRepair() {
+        val r = RdptReceiver(7)
+        r.deliveryEnabled = true
+        r.jitterMs = 40
+        r.onPacket(1_000, frame(0, bytes(500, 60), true, 0).single().second)
+        r.setQueueDelay(220)
+        val got = r.onPacket(20_000, frame(1, bytes(500, 61), false, 0).single().second)
+        assertEquals(listOf(1L), got.map { it.id })
+        assertEquals(0L, r.droppedFrames)
+        assertFalse(r.keyNeeded)
+        assertFalse(r.recoveryNeeded)
+    }
+
+    @Test fun sustainedSevereQueueWithBacklogDropsStaleFramesAndRequestsRepair() {
+        val r = RdptReceiver(7)
+        r.deliveryEnabled = true
+        r.rfiEnabled = true
+        r.onPacket(1_000, frame(0, bytes(500, 60), true, 0).single().second)
+        r.setQueueDelay(401)
+        // Start sustained-queue timer with an incomplete head frame, then complete it after 350 ms.
+        val parts = frame(1, bytes(3300, 61), false, 0)
+        r.onPacket(10_000, parts.first().second)
+        for (id in 2L..5L) r.onPacket(20_000 + id, frame(id, bytes(500, id), false, 0).single().second)
+        parts.drop(1).forEach { (_, pkt) -> r.onPacket(370_000, pkt) }
+        r.poll(380_000)
+        assertTrue(r.droppedFrames > 0)
+        assertTrue(r.keyNeeded || r.recoveryNeeded)
+    }
+
     @Test fun doesNotDiscardAnIncompleteFrameUntilItsAssemblyFinishes() {
         val r = RdptReceiver(7)
         assertEquals(listOf(0L), r.onPacket(1_000, frame(0, bytes(500, 64), true, 0).single().second).map { it.id })

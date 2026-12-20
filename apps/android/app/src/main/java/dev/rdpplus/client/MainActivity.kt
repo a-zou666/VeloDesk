@@ -24,6 +24,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     private val main = Handler(Looper.getMainLooper())
     private val autoReconnect = AutoReconnect()
     private val retryConnect = Runnable { if (!isDestroyed && session == null) connect() }
+    private var reconnectGate: NetworkReconnectGate? = null
     private lateinit var ui: RemoteUi
     private var fullscreen = false
     private var quality = QualityTiers.DEFAULT
@@ -1409,14 +1410,15 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         ui.diagnostics.visibility = if (connectionDiagnostics != null) View.VISIBLE else View.GONE
         ui.message((if(qualityFailed)"画质切换失败，已恢复原画质。" else "")+ExperienceMessages.session(reason),true)
         ui.showFailure()
-        ui.connect.setOnClickListener { main.removeCallbacks(retryConnect);autoReconnect.reset();connect() }
-        ui.cancel.setOnClickListener { main.removeCallbacks(retryConnect);finish() }
+        ui.connect.setOnClickListener { main.removeCallbacks(retryConnect);reconnectGate?.stop();reconnectGate=null;autoReconnect.reset();connect() }
+        ui.cancel.setOnClickListener { main.removeCallbacks(retryConnect);reconnectGate?.stop();reconnectGate=null;finish() }
         main.removeCallbacks(retryConnect)
         val delay = if (qualityFailed) null else autoReconnect.failed(android.os.SystemClock.elapsedRealtime(), reason)
         if (delay != null) {
+            if (reconnectGate == null) reconnectGate = NetworkReconnectGate(this, main, { ui.message("等待网络恢复…") }, { retryConnect.run() })
             connectionDiagnostics?.event("AUTO_RECONNECT attempt=${autoReconnect.attempt} delay_ms=$delay")
             ui.message("连接中断，${(delay + 999) / 1000} 秒后自动重连（第 ${autoReconnect.attempt}/${autoReconnect.maxAttempts} 次）。" + ExperienceMessages.session(reason))
-            main.postDelayed(retryConnect, delay)
+            reconnectGate?.schedule(delay)
         } else if (autoReconnect.exhausted()) {
             ui.message("已自动重连 ${autoReconnect.maxAttempts} 次仍未成功。" + ExperienceMessages.session(reason) + " 可点「重新连接」再试。", true)
         }
@@ -1475,7 +1477,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             AvForegroundService.sync(applicationContext, micEnabled, cameraEnabled)
         }
     }
-    override fun onDestroy() { main.removeCallbacks(retryConnect);inputManager.unregisterInputDeviceListener(this);disconnect("已关闭");super.onDestroy() }
+    override fun onDestroy() { main.removeCallbacks(retryConnect);reconnectGate?.stop();reconnectGate=null;inputManager.unregisterInputDeviceListener(this);disconnect("已关闭");super.onDestroy() }
 }
 
 class CursorView(context: Context) : View(context) {

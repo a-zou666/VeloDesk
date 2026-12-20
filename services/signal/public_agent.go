@@ -55,6 +55,9 @@ func newPinnedRemote(config enrollmentConfig) (*pinnedRemote, error) {
 	return &pinnedRemote{config: config, client: &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 func (p *pinnedRemote) request(method, path, token, body string) (int, string, error) {
+	return p.requestEncoding(method, path, token, body, "")
+}
+func (p *pinnedRemote) requestEncoding(method, path, token, body, encoding string) (int, string, error) {
 	req, err := http.NewRequest(method, p.config.Server+path, strings.NewReader(body))
 	if err != nil {
 		return 0, "", err
@@ -62,6 +65,9 @@ func (p *pinnedRemote) request(method, path, token, body string) (int, string, e
 	req.Header.Set("Authorization", "Bearer "+token)
 	if strings.SplitN(path, "?", 2)[0] == "/v1/diag-log" {
 		req.Header.Set("Content-Type", "application/json")
+		if encoding != "" {
+			req.Header.Set("Content-Encoding", encoding)
+		}
 	} else {
 		req.Header.Set("Content-Type", "application/sdp")
 	}

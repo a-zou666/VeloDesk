@@ -87,26 +87,171 @@ class RateController {
       last_queue_sample_ = now_us;
     }
     const double instant_loss = raw_loss >= 0.0 ? raw_loss : loss;
+    const double high = std::clamp(0.5 * std::min(min_rtt_, 400.0) + 35.0, 45.0, 130.0);
     last_delivered_bps_ = delivered_bps;
     const bool app_limited = sent_bps > 0 && double(sent_bps) < rate_ * 0.65;
-    if (!policer_cap_pending_ && !app_limited && delivered_bps > 0 && delivered_bps < rate_ * 0.85 &&
-        queue_ < 15 && instant_loss >= 0.10 && now_us >= policer_cooldown_until_ &&
-        now_us >= hold_until_ && rate_ > min_ * 1.25) {
+    const bool delivery_loss_evidence = delivered_bps > 0 && delivered_bps < rate_ * 0.85 &&
+        !(sent_bps > 0 && double(delivered_bps) >= double(sent_bps) * 0.80);
+    const bool delivery_shortfall = delivered_bps > 0 && sent_bps > 0 &&
+        double(sent_bps) >= std::max(min_ * 3.0, 900000.0) && double(delivered_bps) < double(sent_bps) * 0.72 && instant_loss >= 0.22;
+    const bool zero_delivery_policer = delivered_bps == 0 && sent_bps > 0 &&
+        double(sent_bps) >= std::max(min_ * 3.0, 900000.0) && instant_loss >= 0.50;
+    const bool zero_delivery_draining = zero_delivery_policer && policer_cap_ > 0 &&
+        double(sent_bps) * (1.0 - instant_loss) >= rate_ * 0.85;
+    const bool severe_new_policer = delivery_shortfall &&
+        double(delivered_bps) < double(sent_bps) * 0.65 && instant_loss >= 0.30;
+    const bool new_ceiling_evidence = (severe_new_policer || zero_delivery_policer) &&
+        (rejected_probe_loss_ == 0 || instant_loss >= rejected_probe_loss_ + 0.15);
+    // Once a cap is confirmed, stale wire sending above it is still drain
+    // traffic. Re-probe only when delivery also falls short of the current target.
+    if (!policer_cap_pending_ && !probe_down_active_ && (policer_cap_ == 0 || delivery_loss_evidence || zero_delivery_policer) &&
+        (delivery_shortfall || (!app_limited && delivery_loss_evidence) || zero_delivery_policer) && queue_ < 15 && queue_ms < 25 && instant_loss >= 0.10 &&
+        (now_us >= policer_cooldown_until_ || new_ceiling_evidence) && now_us >= hold_until_ &&
+        rate_ > min_ * 1.25 && !zero_delivery_draining) {
       if (!fast_loss_since_) fast_loss_since_ = now_us;
-      if (now_us - fast_loss_since_ >= 200000) {
+      const int64_t fast_loss_guard_us = zero_delivery_policer ? 150000 :
+          severe_new_policer ? 100000 : (!app_limited && delivery_loss_evidence ? 200000 : 350000);
+      if (now_us - fast_loss_since_ >= fast_loss_guard_us) {
         probe_down_pre_rate_ = rate_;
         probe_down_pre_loss_ = instant_loss;
-        rate_ = std::max(min_, double(last_delivered_bps_) * 0.94);
+        probe_down_pre_sent_ = sent_bps;
+        probe_down_pre_delivered_ = delivered_bps;
+        double probe_rate = delivered_bps == 0
+            ? std::min(rate_ * 0.55, std::max(min_, double(sent_bps) * (1.0 - instant_loss) * 0.94))
+            : double(last_delivered_bps_) * 0.94;
+        // Bound experiments on short, misaligned delivery windows. Sustained
+        // loss with a substantial send/delivery shortfall must reach the measured
+        // cap even below 30% loss, or the probe can remain above the policer.
+        if (instant_loss < 0.30 && sent_bps > 0 && !delivery_shortfall)
+          probe_rate = std::max(probe_rate, rate_ * 0.78);
+        rate_ = std::max(min_, std::min(rate_, probe_rate));
         policer_cap_ = rate_;
         policer_cap_until_ = now_us + 2000000;
         policer_cap_pending_ = true;
+        probe_down_active_ = false;
+        probe_loss_sum_ = 0;
+        probe_loss_n_ = 0;
+        probe_down_steps_ = 0;
+        policer_high_loss_since_ = 0;
+        wait_loss_sum_ = 0;
+        wait_loss_n_ = 0;
+        policer_probe_up_ = false;
+        policer_clean_since_ = 0;
         policer_confirm_since_ = 0;
+        policer_pending_last_cut_us_ = now_us;
         fast_loss_since_ = 0;
         state_ = "policer_cap";
         return;
       }
     } else fast_loss_since_ = 0;
+    // Queue congestion takes precedence over a provisional loss-only ceiling.
+    // Keep the reduced rate and let ordinary queue control drain the path.
+    if (policer_cap_pending_ && ((queue_ > high * 1.15 && queue_ms > high) ||
+        (queue_ >= 15 && now_us >= policer_cap_until_))) {
+      policer_cap_pending_ = false;
+      policer_cap_ = 0;
+      policer_confirm_since_ = 0;
+    }
     if (policer_cap_pending_) {
+      const int64_t settle_us = int64_t(std::max(400.0, rtt_ * 3.5) * 1000.0);
+      if (queue_ >= 15 || instant_loss >= 0.05) policer_confirm_since_ = 0;
+      const bool loss_improved = instant_loss <= probe_down_pre_loss_ * 0.65 &&
+          probe_down_pre_loss_ - instant_loss >= 0.05;
+      // A fixed ceiling preserves delivery when actual sending falls. Comparing
+      // delivery only with the old target rate also "confirms" independent loss.
+      const bool delivery_pinned = probe_down_pre_sent_ > 0 && probe_down_pre_delivered_ > 0 &&
+          sent_bps > 0 && double(sent_bps) <= probe_down_pre_sent_ * 0.85 &&
+          double(delivered_bps) >= probe_down_pre_delivered_ * 0.90 &&
+          double(delivered_bps) <= probe_down_pre_delivered_ * 1.10;
+      // Random loss makes delivery fall in proportion to actual sending.
+      // A timeout, zero delivery, or fewer sent bytes alone cannot distinguish
+      // it from a draining policer. Do not require sending to match the target:
+      // FEC/repair traffic and encoder bursts can still exceed that target.
+      // Zero-delivery windows still expose surviving wire throughput. Use it
+      // only to reject proportional random loss, never as a delivery plateau.
+      const double baseline_delivery = probe_down_pre_delivered_ > 0 ? probe_down_pre_delivered_ :
+          probe_down_pre_sent_ * (1.0 - probe_down_pre_loss_);
+      const bool has_delivery_baseline = probe_down_pre_sent_ > 0 && baseline_delivery > 0;
+      const double expected_delivery = has_delivery_baseline
+          ? baseline_delivery * double(sent_bps) / probe_down_pre_sent_ : 0;
+      const bool baseline_undercounted = has_delivery_baseline && probe_down_pre_delivered_ > 0 &&
+          probe_down_pre_delivered_ < probe_down_pre_sent_ * (1.0 - probe_down_pre_loss_) * 0.65;
+      const bool delivery_tracks_send = has_delivery_baseline && sent_bps > 0 && delivered_bps > 0 &&
+          double(sent_bps) <= probe_down_pre_sent_ * 0.85 &&
+          ((double(delivered_bps) >= expected_delivery * 0.85 &&
+            double(delivered_bps) <= expected_delivery * 1.15) ||
+           (baseline_undercounted && double(delivered_bps) >= double(sent_bps) * (1.0 - instant_loss) * 0.90));
+      // Wire sending includes headers absent from delivered payload bytes. A
+      // proportional reduction still rejects random loss despite that overhead.
+      const bool severe_delivery_bottleneck = delivered_bps > 0 && sent_bps > 0 &&
+          !(delivery_tracks_send && (sent_bps == 0 || double(sent_bps) <= rate_ * 1.25)) &&
+          double(delivered_bps) < double(sent_bps) * 0.78 && instant_loss >= 0.15 &&
+          ((double(delivered_bps) < double(sent_bps) * 0.55 && instant_loss >= 0.30) || loss_improved);
+      // Bursts can outlive a cut, but actual sending can also fall below a
+      // target that still exceeds the ceiling. Continue on a substantial
+      // residual shortfall only when delivery does not track the send reduction.
+      const bool draining_delivery_bottleneck = delivered_bps > 0 && instant_loss >= 0.15 &&
+          (double(sent_bps) > rate_ * 1.10 || (delivery_shortfall && !delivery_tracks_send));
+      const bool actively_draining_above_target = sent_bps > 0 && delivered_bps > 0 &&
+          double(sent_bps) > rate_ * 1.25 &&
+          double(delivered_bps) < double(sent_bps) * 0.78;
+      if (now_us - policer_pending_last_cut_us_ >= settle_us && queue_ < 15 &&
+          !loss_improved && !delivery_pinned && !severe_delivery_bottleneck &&
+          instant_loss >= 0.105 && delivery_tracks_send &&
+          (sent_bps == 0 || double(sent_bps) <= rate_ * 1.25) &&
+          !draining_delivery_bottleneck) {
+        // The cut did not fix loss or expose a delivery plateau. Restore once,
+        // then honor the cooldown unless a materially worse ceiling appears.
+        rate_ = std::min(max_, probe_down_pre_rate_);
+        policer_cap_ = 0;
+        policer_cap_pending_ = false;
+        policer_confirm_since_ = 0;
+        rejected_probe_loss_ = probe_down_pre_loss_;
+        ++policer_probe_misses_;
+        policer_cooldown_until_ = now_us + 120000000;
+        state_ = "hold";
+        return;
+      }
+      const bool cut_delivery_bottleneck = delivered_bps > 0 && double(delivered_bps) < rate_ * 0.80 &&
+          (severe_delivery_bottleneck || draining_delivery_bottleneck ||
+           ((loss_improved || delivery_pinned) && instant_loss >= 0.15 &&
+            (sent_bps == 0 || double(delivered_bps) < double(sent_bps) * 0.78)));
+      if (cut_delivery_bottleneck) {
+        if (now_us - policer_pending_last_cut_us_ >= 500000) {
+          const double next_rate = std::max(min_, std::min(rate_ * 0.75, double(delivered_bps) * 0.88));
+          if (next_rate < rate_) {
+            rate_ = next_rate;
+            policer_cap_ = rate_;
+            policer_cap_until_ = now_us + 2000000;
+            policer_confirm_since_ = 0;
+            policer_pending_last_cut_us_ = now_us;
+            ++cuts_;
+          }
+        }
+        if (now_us < policer_cap_until_) {
+          state_ = "policer_cap";
+          return;
+        }
+      }
+      const bool unresolved_delivery_bottleneck = severe_delivery_bottleneck ||
+          (probe_down_pre_sent_ > 0 && delivered_bps == 0 && (loss >= 0.105 || instant_loss >= 0.105));
+      if (unresolved_delivery_bottleneck && now_us < policer_cap_until_) {
+        state_ = "policer_cap";
+        return;
+      }
+      if (unresolved_delivery_bottleneck && now_us >= policer_cap_until_ &&
+          (loss >= 0.105 || instant_loss >= 0.105)) {
+        // Missing delivery cannot prove random loss. Retain the reduced ceiling,
+        // but end the provisional state after its bounded drain window.
+        policer_cap_pending_ = false;
+        policer_cap_until_ = now_us + 45000000;
+        policer_clean_since_ = 0;
+        policer_up_interval_us_ = 2000000;
+        policer_up_clean_probes_ = 0;
+        policer_probe_up_ = false;
+        state_ = "policer_cap";
+        return;
+      }
       // A loss burst can end by itself during the probe. Keep the reduced rate
       // provisional until the improvement remains clean after the step; only then
       // latch the long policer cap. If loss returns, discard the false positive.
@@ -115,21 +260,57 @@ class RateController {
         if (now_us - policer_confirm_since_ >= 500000) {
           policer_cap_pending_ = false;
           policer_cap_until_ = now_us + 45000000;
+          policer_clean_since_ = now_us;
+          policer_up_interval_us_ = 2000000;
+          policer_up_clean_probes_ = 0;
+          policer_probe_up_ = false;
           state_ = "policer_cap";
         } else {
-          if (now_us >= policer_cap_until_) {
-            policer_cap_pending_ = false;
-            policer_cap_ = 0;
-            policer_confirm_since_ = 0;
-            policer_cooldown_until_ = now_us + 15000000;
-            rate_ = std::min(max_, probe_down_pre_rate_);
-            state_ = "hold";
-            return;
-          }
           state_ = "policer_cap";
           return;
         }
       } else if (instant_loss >= 0.105 || queue_ >= 15) {
+        const bool capped_below_pre = instant_loss >= 0.105 && queue_ < 25 && delivered_bps > 0 &&
+            delivery_pinned && double(delivered_bps) < double(sent_bps) * 0.78;
+        if (loss_improved || capped_below_pre) {
+          if (now_us < policer_cap_until_) {
+            state_ = "policer_cap";
+            return;
+          }
+          policer_cap_pending_ = false;
+          policer_cap_until_ = now_us + 45000000;
+          policer_clean_since_ = now_us;
+          policer_up_interval_us_ = 2000000;
+          policer_up_clean_probes_ = 0;
+          policer_probe_up_ = false;
+          state_ = "policer_cap";
+          return;
+        }
+        const bool random_loss_evidence = !loss_improved && !delivery_pinned &&
+            delivery_tracks_send && !draining_delivery_bottleneck &&
+            (sent_bps == 0 || double(sent_bps) <= rate_ * 1.25);
+        if (now_us - policer_pending_last_cut_us_ < settle_us ||
+            (now_us < policer_cap_until_ && (delivered_bps == 0 || !random_loss_evidence ||
+            (queue_ >= 15 && instant_loss >= 0.105) ||
+            !(queue_ < 15 && (delivered_bps > 0 || now_us >= policer_cap_until_) &&
+              !(delivered_bps > 0 && sent_bps > 0 &&
+                double(delivered_bps) < double(sent_bps) * 0.80) &&
+              !actively_draining_above_target)))) {
+          state_ = "policer_cap";
+          return;
+        }
+        if (!random_loss_evidence) {
+          // Ambiguous returning windows cannot restore the pre-cut rate.
+          // End the bounded experiment while retaining its reduced ceiling.
+          policer_cap_pending_ = false;
+          policer_cap_until_ = now_us + 45000000;
+          policer_clean_since_ = 0;
+          policer_up_interval_us_ = 2000000;
+          policer_up_clean_probes_ = 0;
+          policer_probe_up_ = false;
+          state_ = "policer_cap";
+          return;
+        }
         rate_ = std::min(max_, probe_down_pre_rate_);
         policer_cap_ = 0;
         policer_cap_pending_ = false;
@@ -138,7 +319,22 @@ class RateController {
         state_ = "hold";
         return;
       } else {
-        if (now_us < policer_cap_until_) {
+        const bool random_loss_evidence = !loss_improved && !delivery_pinned &&
+            delivery_tracks_send && !draining_delivery_bottleneck &&
+            (sent_bps == 0 || double(sent_bps) <= rate_ * 1.25);
+        if (now_us - policer_pending_last_cut_us_ < settle_us || now_us < policer_cap_until_) {
+          state_ = "policer_cap";
+          return;
+        }
+        if (!random_loss_evidence) {
+          // Ambiguous moderate loss cannot restore the pre-cut rate.
+          // End the bounded experiment while retaining its reduced ceiling.
+          policer_cap_pending_ = false;
+          policer_cap_until_ = now_us + 45000000;
+          policer_clean_since_ = 0;
+          policer_up_interval_us_ = 2000000;
+          policer_up_clean_probes_ = 0;
+          policer_probe_up_ = false;
           state_ = "policer_cap";
           return;
         }
@@ -151,16 +347,69 @@ class RateController {
         return;
       }
     }
+    if (policer_cap_ > 0 && !policer_cap_pending_) {
+      if (queue_ < 25 && instant_loss < 0.04) {
+        if (policer_clean_since_ == 0) policer_clean_since_ = now_us;
+      } else if (queue_ >= 25 || instant_loss >= 0.06) {
+        policer_clean_since_ = 0;
+        if (instant_loss >= 0.08 || queue_ >= 25) policer_up_clean_probes_ = 0;
+      }
+      if (policer_probe_up_) {
+        policer_up_loss_sum_ += instant_loss;
+        ++policer_up_loss_n_;
+        // Loss-only feedback must also abort a lossy up-probe; missing send
+        // counters cannot establish that delivery kept pace with the higher rate.
+        const bool delivery_failed = instant_loss >= 0.25 || (instant_loss >= 0.12 &&
+            (sent_bps == 0 || (delivered_bps > 0 && double(delivered_bps) < double(sent_bps) * 0.80)));
+        if (now_us >= policer_up_until_ || delivery_failed) {
+          const double avg_loss = policer_up_loss_n_ > 0 ? policer_up_loss_sum_ / policer_up_loss_n_ : instant_loss;
+          const bool clean_probe = !delivery_failed && queue_ < 15 && avg_loss < 0.05 &&
+              !(delivered_bps > 0 && sent_bps > 0 && double(delivered_bps) < double(sent_bps) * 0.82);
+          policer_probe_up_ = false;
+          policer_up_loss_sum_ = 0; policer_up_loss_n_ = 0;
+          if (clean_probe) {
+            ++policer_up_clean_probes_;
+            policer_up_interval_us_ = 1000000;
+            if (policer_up_clean_probes_ >= 2 || policer_cap_ >= max_ * 0.90) {
+              policer_cap_ = 0;
+              policer_up_clean_probes_ = 0;
+              policer_clean_since_ = 0;
+            }
+          } else {
+            policer_cap_ = policer_up_prev_cap_;
+            rate_ = std::min(rate_, policer_up_prev_cap_);
+            policer_cap_until_ = now_us + 45000000;
+            policer_up_interval_us_ = std::min<int64_t>(6000000, policer_up_interval_us_ * 2);
+            policer_up_clean_probes_ = 0;
+            policer_clean_since_ = 0;
+          }
+        } else {
+          state_ = "policer_probe_up";
+        }
+      }
+      if (!policer_probe_up_ && policer_cap_ > 0 && policer_clean_since_ > 0 &&
+          now_us - policer_clean_since_ >= policer_up_interval_us_) {
+        policer_up_prev_cap_ = policer_cap_;
+        policer_cap_ = std::min(max_, std::max(policer_cap_ * 1.65, policer_cap_ + 600000.0));
+        rate_ = std::max(rate_, std::min(max_, policer_cap_));
+        policer_probe_up_ = true;
+        policer_up_until_ = now_us + 1000000;
+        policer_up_loss_sum_ = instant_loss; policer_up_loss_n_ = 1;
+        state_ = "policer_probe_up";
+      }
+    }
     if (now_us - last_update_ < 100000) return;
     const double control_dt_us = last_update_ == INT64_MIN / 2 ? 100000.0 : std::min(500000.0, double(now_us - last_update_));
     last_update_ = now_us;
-    if (policer_cap_ > 0 && now_us >= policer_cap_until_) {
+    if (policer_cap_ > 0 && !policer_probe_up_ && now_us >= policer_cap_until_) {
       policer_cap_ = 0;
       policer_cap_pending_ = false;
       policer_confirm_since_ = 0;
+      policer_clean_since_ = 0;
+      policer_up_clean_probes_ = 0;
     }
     const double effective_max = policer_cap_ > 0 ? std::min(max_, policer_cap_) : max_;
-    const double high = std::clamp(0.5 * std::min(min_rtt_, 400.0) + 35.0, 45.0, 130.0);
+    if (policer_probe_up_) state_ = "policer_probe_up";
     if (queue_ < 15 && instant_loss < 0.05) {
       if (good_rate_ <= 0) good_rate_ = rate_;
       else if (rate_ > good_rate_) good_rate_ += 0.25 * (rate_ - good_rate_);
@@ -185,13 +434,15 @@ class RateController {
       const double nominal_cut = queue_ > 2 * high ? 0.72 : 0.82;
       const double cut_interval_us = !recent_cut ? 300000.0 : std::min(500000.0, double(now_us - last_cut_));
       rate_ = std::max(min_, rate_ * std::pow(nominal_cut, cut_interval_us / 300000.0));
-      last_cut_ = now_us; hold_until_ = now_us + 500000; state_ = "queue"; ++cuts_;
+      last_cut_ = now_us; hold_until_ = now_us + 500000;
+      if (!policer_probe_up_) state_ = "queue";
+      ++cuts_;
       return;
     }
     // The smoothed queue trails a fast drain. Don't compound a cut with stale heavy-loss
     // samples while bytes are draining, or probe up on the leading edge of a fresh burst.
     if (queue_ >= 0.55 * high || queue_ms > high) {
-      state_ = "hold";
+      if (!policer_probe_up_) state_ = "hold";
       return;
     }
     if (probe_down_active_) {
@@ -204,6 +455,16 @@ class RateController {
       policer_high_loss_since_ = 0;
       const double after_loss = probe_loss_n_ > 0 ? (probe_loss_sum_ / double(probe_loss_n_)) : instant_loss;
       probe_loss_sum_ = 0; probe_loss_n_ = 0;
+      if (delivered_bps > 0 && sent_bps > 0 && double(delivered_bps) < double(sent_bps) * 0.75 && instant_loss >= 0.25 &&
+          (instant_loss <= probe_down_pre_loss_ * 0.75 || double(delivered_bps) < double(sent_bps) * 0.55)) {
+        rate_ = std::max(min_, std::min(rate_ * 0.75, double(delivered_bps) * 0.88));
+        policer_cap_ = rate_; policer_cap_until_ = now_us + 2000000;
+        policer_cap_pending_ = true; policer_pending_last_cut_us_ = now_us;
+        probe_down_steps_ = 0;
+        if (!policer_probe_up_) state_ = "policer_cap";
+        ++cuts_;
+        return;
+      }
       if (after_loss <= probe_down_pre_loss_ * 0.55 && probe_down_pre_loss_ - after_loss >= 0.04) {
         // Loss collapsed cleanly when pacing dropped: confirm UDP policer ceiling.
         policer_cap_ = std::max(min_, rate_ * 1.05);
@@ -212,10 +473,11 @@ class RateController {
         policer_cap_until_ = now_us + 2000000;
         policer_cap_pending_ = true;
         policer_confirm_since_ = 0;
+        policer_pending_last_cut_us_ = now_us;
         policer_probe_misses_ = 0;
         last_cut_ = now_us;
         hold_until_ = now_us + 1000000;
-        state_ = "policer_cap";
+        if (!policer_probe_up_) state_ = "policer_cap";
         ++cuts_;
       } else if (after_loss >= 0.25 &&
                  probe_down_pre_loss_ - after_loss >= 0.03 &&
@@ -228,7 +490,7 @@ class RateController {
         probe_down_until_ = now_us + 900000;
         probe_loss_sum_ = 0; probe_loss_n_ = 0;
         policer_high_loss_since_ = 0;
-        state_ = "policer_probe";
+        if (!policer_probe_up_) state_ = "policer_probe";
       } else if (after_loss >= 0.35 && probe_down_pre_loss_ >= 0.45 &&
                  rate_ > min_ * 1.35) {
         // A very lossy sample can still be above a low token-bucket ceiling. Keep
@@ -239,7 +501,7 @@ class RateController {
         probe_down_active_ = true;
         probe_down_until_ = now_us + 900000;
         probe_loss_sum_ = 0; probe_loss_n_ = 0;
-        state_ = "policer_probe";
+        if (!policer_probe_up_) state_ = "policer_probe";
       } else if (after_loss >= 0.25 && probe_down_pre_loss_ >= 0.65 &&
                  probe_down_steps_ == 0 && rate_ > min_) {
         // A first large cut can remain above a low policer. Permit one deeper test
@@ -249,34 +511,36 @@ class RateController {
         probe_down_active_ = true;
         probe_down_until_ = now_us + 900000;
         probe_loss_sum_ = 0; probe_loss_n_ = 0;
-        state_ = "policer_probe";
+        if (!policer_probe_up_) state_ = "policer_probe";
       } else if (after_loss >= 0.25 && probe_down_pre_loss_ >= 0.65) {
         // A much deeper cut with unchanged severe loss is random loss, not a
         // bitrate ceiling. Restore the original rate and cool down future probes.
         rate_ = std::min(effective_max, probe_down_pre_rate_);
         probe_down_steps_ = 0;
         ++policer_probe_misses_;
+        rejected_probe_loss_ = probe_down_pre_loss_;
         policer_cooldown_until_ = now_us + 120000000;
-        state_ = "hold";
+        if (!policer_probe_up_) state_ = "hold";
       } else {
         // Random wireless loss ignores bitrate cuts; back off future probes and let FEC handle it.
         rate_ = std::min(effective_max, probe_down_pre_rate_);
         probe_down_steps_ = 0;
         ++policer_probe_misses_;
+        rejected_probe_loss_ = probe_down_pre_loss_;
         const int64_t cooldown_us = policer_probe_misses_ == 1
                                   ? (probe_down_pre_loss_ > 0.30 ? 120000000LL : 15000000LL)
                                   : policer_probe_misses_ == 2 ? 45000000LL
                                   : policer_probe_misses_ == 3 ? 120000000LL
                                                                : 300000000LL;
         policer_cooldown_until_ = now_us + cooldown_us;
-        state_ = "hold";
+        if (!policer_probe_up_) state_ = "hold";
       }
       return;
     }
     // Loss without queue growth is ambiguous. It can be a UDP policer, which merits a
     // controlled probe-down, or random radio loss, which bitrate cuts cannot fix and FEC
     // should handle. Require continuous evidence before probing, including for severe loss.
-    if (queue_ < 12 && instant_loss >= 0.105 && rate_ > min_ * 1.25 &&
+    if (queue_ < 12 && instant_loss >= 0.105 && rate_ > min_ * 1.25 && !zero_delivery_draining &&
         now_us >= hold_until_ && now_us >= policer_cooldown_until_) {
       if (policer_high_loss_since_ == 0) {
         policer_high_loss_since_ = now_us;
@@ -289,6 +553,8 @@ class RateController {
         probe_down_active_ = true;
         probe_down_pre_rate_ = rate_;
         probe_down_pre_loss_ = wait_loss_n_ > 0 ? (wait_loss_sum_ / double(wait_loss_n_)) : instant_loss;
+        probe_down_pre_sent_ = sent_bps;
+        probe_down_pre_delivered_ = delivered_bps;
         wait_loss_sum_ = 0; wait_loss_n_ = 0;
         probe_loss_sum_ = 0; probe_loss_n_ = 0;
         // Large sustained loss needs a useful experiment. A 22% nudge can stay above a
@@ -300,23 +566,29 @@ class RateController {
             : probe_down_pre_loss_ > 0.30 ? 0.45 : 0.78;
         rate_ = std::max(min_, rate_ * probe_factor);
         probe_down_until_ = now_us + 900000;
-        state_ = "policer_probe";
+        if (!policer_probe_up_) state_ = "policer_probe";
         return;
       }
-      state_ = "policer_wait";
+      if (!policer_probe_up_) state_ = "policer_wait";
       return;
     } else if (instant_loss < 0.105) {
       policer_high_loss_since_ = 0;
       wait_loss_sum_ = 0; wait_loss_n_ = 0;
       if (instant_loss < 0.05) policer_probe_misses_ = 0;
     }
+    const bool random_loss_cooldown = rejected_probe_loss_ > 0 && now_us < policer_cooldown_until_ &&
+        instant_loss <= rejected_probe_loss_ + 0.05;
+    const bool suppress_probe_up = !random_loss_cooldown && (instant_loss >= 0.105 ||
+        (delivered_bps > 0 && sent_bps > 0 &&
+         double(delivered_bps) < double(sent_bps) * 0.80 && instant_loss >= 0.05));
     if (queue_ < 12 && queue_ms < 15 && now_us >= hold_until_ && instant_loss < 0.04 &&
+        !suppress_probe_up &&
         good_rate_ > 0 && rate_ < good_rate_ * 0.82) {
       // Recover quickly after a short video burst. Bound each probe to one RTT of growth
       // on slower paths so a previous high bitrate cannot refill the queue before feedback.
       const double recovery_step = std::min(control_dt_us, 200000.0) / std::max(100000.0, rtt_ * 1000);
       rate_ = std::min({effective_max, good_rate_ * 0.82, rate_ * std::pow(1.085, recovery_step)});
-      state_ = "recover";
+      if (!policer_probe_up_) state_ = policer_cap_ > 0 ? "policer_cap" : "recover";
       return;
     }
     // A failed policer experiment on persistent severe loss means bitrate did not
@@ -324,15 +596,18 @@ class RateController {
     // above the same loss regime. Moderate random loss keeps its gentle recovery probe.
     const bool loss_recovery_allowed = instant_loss < 0.105 ||
         (instant_loss <= 0.30 && now_us < policer_cooldown_until_);
-    if (queue_ < 0.55 * high && now_us >= hold_until_ && loss_recovery_allowed) {
+    if (queue_ < 0.55 * high && now_us >= hold_until_ && loss_recovery_allowed && !suppress_probe_up) {
       rate_ = std::min(effective_max, rate_ * std::pow(recent_cut ? 1.008 : 1.018, control_dt_us / 100000.0));
-      state_ = rate_ >= effective_max ? (policer_cap_ > 0 ? "policer_cap" : "max") : "probe";
+      if (!policer_probe_up_) state_ = rate_ >= effective_max ? (policer_cap_ > 0 ? "policer_cap" : "max") : "probe";
     } else if ((queue_ >= 0.55 * high && queue_ <= high) || now_us >= hold_until_) {
-      state_ = "hold";
+      if (!policer_probe_up_) state_ = "hold";
     }
+    if (policer_cap_ > 0 && !policer_probe_up_ && rate_ >= effective_max * 0.98) state_ = "policer_cap";
   }
   uint32_t rate() const { return uint32_t(rate_); }
   uint32_t policer_cap() const { return uint32_t(policer_cap_); }
+  bool policer_probe_active() const { return probe_down_active_ || policer_cap_pending_; }
+  bool policer_probe_up() const { return policer_probe_up_; }
   double queue_ms() const { return queue_; }
   const char* state() const { return state_; }
   uint32_t cuts() const { return cuts_; }
@@ -341,17 +616,23 @@ class RateController {
   static constexpr double queue_tau_us_ = 280000.0;
   double rtt_ = 60, min_rtt_ = 1e9, queue_ = 0;
   double policer_cap_ = 0, probe_down_pre_rate_ = 0, probe_down_pre_loss_ = 0;
+  double probe_down_pre_sent_ = 0, probe_down_pre_delivered_ = 0, rejected_probe_loss_ = 0;
   double wait_loss_sum_ = 0, probe_loss_sum_ = 0;
   int wait_loss_n_ = 0, probe_loss_n_ = 0, policer_probe_misses_ = 0, probe_down_steps_ = 0;
   int64_t last_update_ = INT64_MIN / 2, last_cut_ = INT64_MIN / 2, hold_until_ = 0;
   int64_t last_queue_sample_ = 0;
   int64_t policer_cap_until_ = 0, policer_high_loss_since_ = 0, policer_cooldown_until_ = 0, probe_down_until_ = 0;
+  int64_t policer_clean_since_ = 0, policer_up_until_ = 0, policer_up_interval_us_ = 2000000;
+  double policer_up_prev_cap_ = 0, policer_up_loss_sum_ = 0;
+  int policer_up_loss_n_ = 0, policer_up_clean_probes_ = 0;
+  int64_t policer_pending_last_cut_us_ = 0;
   int64_t fast_loss_since_ = 0;
   int64_t policer_confirm_since_ = 0;
   uint32_t last_delivered_bps_ = 0;
   int64_t congested_since_ = 0;
   bool probe_down_active_ = false;
   bool policer_cap_pending_ = false;
+  bool policer_probe_up_ = false;
   bool queue_sample_started_ = false;
   const char* state_ = "start";
   uint32_t cuts_ = 0;

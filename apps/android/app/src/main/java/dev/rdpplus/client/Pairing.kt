@@ -71,7 +71,7 @@ class Pairing(link: String, private val diagnostics: ConnectionDiagnostics? = nu
         val relay = json.optJSONArray("rdptRelay")?.let { r -> (0 until minOf(r.length(), 2)).map { r.optString(it) }.filter { it.isNotEmpty() && it.length < 64 } } ?: emptyList()
         return Ice(addresses,json.getString("username"),json.getString("password"),relay)
     }
-    fun request(method: String, path: String, text: String? = null, budgetMs: Long = Long.MAX_VALUE, contentType: String = "application/sdp"): Pair<Int, String> {
+    fun request(method: String, path: String, text: String? = null, budgetMs: Long = Long.MAX_VALUE, contentType: String = "application/sdp", contentEncoding: String? = null): Pair<Int, String> {
         if (budgetMs <= 0) throw java.net.SocketTimeoutException()
         val started = System.nanoTime()
         var result = "exception=unknown"
@@ -88,7 +88,10 @@ class Pairing(link: String, private val diagnostics: ConnectionDiagnostics? = nu
         try {
             if (text != null) {
                 val body = if (method == "POST" && path == "/v1/offer") SdpAuth.seal(key,"offer",SdpAuth.nonce(),text) else text
-                c.doOutput = true; c.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                val plain = body.toByteArray(Charsets.UTF_8)
+                val (bytes, compressed) = if (path == "/v1/diag-log" && contentEncoding != "identity") gzipIfSmaller(plain) else plain to false
+                if (compressed) c.setRequestProperty("Content-Encoding", "gzip")
+                c.doOutput = true; c.outputStream.use { it.write(bytes) }
             }
             val status = c.responseCode
             result = "status=$status"

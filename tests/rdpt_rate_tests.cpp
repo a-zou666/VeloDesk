@@ -307,6 +307,7 @@ void low_policers_converge_even_with_missing_delivery_feedback() {
       const double loss = rc.rate() > 1100000 ? 0.885 : 0.02;
       rc.on_feedback(t, 1, loss, loss, true, delivered, start);
       low = std::min(low, rc.rate());
+      if (delivered > 0 && t == 400000) CHECK(rc.rate() <= 1400000);
     }
     CHECK(low <= 1400000);
     CHECK(rc.rate() <= 1400000);
@@ -315,6 +316,744 @@ void low_policers_converge_even_with_missing_delivery_feedback() {
   run(12000000, 1000000); // correct delivery measurement drives the fast path
   run(12000000, 0);       // lost feedback still allows severe-loss probing
   run(3000000, 0);        // reconnect/restart bitrate against the same policer
+}
+
+void severe_delivery_bottleneck_never_restores_probe_rate() {
+  RateController rc(3'400'000, 250'000, 12'000'000);
+  uint32_t peak = rc.rate();
+  for (int64_t now = 0; now <= 2'000'000; now += 100'000) {
+    rc.on_feedback(now, 0, 0.70, 0.70, true, 750'000, 3'400'000);
+    peak = std::max(peak, rc.rate());
+  }
+  CHECK(peak <= 3'400'000);
+  CHECK(rc.rate() <= 1'200'000);
+  CHECK(std::string(rc.state()) == "policer_cap" || rc.rate() <= 1'200'000);
+}
+
+void policer_rollercoaster_metrics() {
+  RateController rc(12'000'000, 250'000, 12'000'000);
+  rc.on_rtt(78);
+  uint32_t p1_end = 0, p2_min = UINT32_MAX, p2_end = 0;
+  uint32_t p3_max = 0, p3_end = 0, p4_min = UINT32_MAX, p4_end = 0;
+  uint32_t p5_end = 0, p5_3s = 0;
+  int64_t p2_conv_ms = -1, p4_conv_ms = -1;
+  for (int64_t now = 0; now <= 28'000'000; now += 50'000) {
+    int phase = 0;
+    uint32_t cap = 0;
+    if (now < 4'000'000) {
+      phase = 1; cap = 12'000'000;
+    } else if (now < 10'000'000) {
+      phase = 2; cap = 900'000;
+    } else if (now < 16'000'000) {
+      phase = 3; cap = 4'000'000;
+    } else if (now < 22'000'000) {
+      phase = 4; cap = 600'000;
+    } else {
+      phase = 5; cap = 12'000'000;
+    }
+    const uint32_t sent = rc.rate();
+    const uint32_t deliv = std::min(sent, cap);
+    const double loss = sent > cap ? double(sent - cap) / double(sent) : 0.0;
+    rc.on_feedback(now, 1, loss, loss, true, deliv, sent);
+    const uint32_t rate = rc.rate();
+    if (phase == 1) {
+      p1_end = rate;
+    } else if (phase == 2) {
+      p2_min = std::min(p2_min, rate);
+      p2_end = rate;
+      if (p2_conv_ms < 0 && rate <= 1'100'000)
+        p2_conv_ms = (now - 4'000'000) / 1000;
+    } else if (phase == 3) {
+      p3_max = std::max(p3_max, rate);
+      p3_end = rate;
+    } else if (phase == 4) {
+      p4_min = std::min(p4_min, rate);
+      p4_end = rate;
+      if (p4_conv_ms < 0 && rate <= 750'000)
+        p4_conv_ms = (now - 16'000'000) / 1000;
+    } else {
+      p5_end = rate;
+      if (now == 25'000'000) p5_3s = rate;
+    }
+  }
+  std::printf("STRESS_RATE rollercoaster p1_end=%u p2_min=%u p2_end=%u p2_conv_ms=%lld "
+              "p3_max=%u p3_end=%u p4_min=%u p4_end=%u p4_conv_ms=%lld "
+              "p5_end=%u p5_3s=%u cuts=%u cap=%u state=%s\n",
+              p1_end, p2_min, p2_end, static_cast<long long>(p2_conv_ms),
+              p3_max, p3_end, p4_min, p4_end, static_cast<long long>(p4_conv_ms),
+              p5_end, p5_3s, rc.cuts(), rc.policer_cap(), rc.state());
+  CHECK(rc.rate() >= 250'000 && rc.rate() <= 12'000'000);
+  CHECK(p2_min <= 1'200'000);
+  CHECK(p4_min <= 900'000);
+  CHECK(p2_conv_ms >= 100 && p2_conv_ms <= 400);
+  CHECK(p4_conv_ms >= 100 && p4_conv_ms <= 400);
+  CHECK(p3_end > 1'800'000);
+  CHECK(p5_end > 2'500'000);
+}
+
+void rollercoaster_drain_does_not_restore_probe_rate() {
+  auto run_case = [](uint32_t cut_delivered, uint32_t draining_sent,
+                     uint32_t draining_delivered, double loss) {
+    RateController rc(3'000'000, 250'000, 12'000'000);
+    rc.on_rtt(78);
+    // Keep the original 3 Mbps probe baseline, then reproduce the deep cut seen
+    // on the 600 kbps rollercoaster link.
+    rc.on_feedback(0, 1, loss, loss, true, 1'351'000, 3'000'000);
+    rc.on_feedback(100'000, 1, loss, loss, true, 1'351'000, 3'000'000);
+    rc.on_feedback(400'000, 1, loss, loss, true, cut_delivered, 3'000'000);
+    const uint32_t cut_rate = rc.rate();
+    CHECK(cut_rate < 600'000);
+
+    // The encoder is still sending above the provisional target while delivery
+    // remains below 78% of wire sending. This must stay a pending cap, never a
+    // rollback to the 3 Mbps pre-probe rate.
+    rc.on_feedback(800'000, 1, loss, loss, true, draining_delivered, draining_sent);
+    CHECK(rc.rate() == cut_rate);
+    rc.on_feedback(3'000'000, 1, loss, loss, true, draining_delivered, draining_sent);
+    CHECK(rc.rate() == cut_rate);
+    CHECK(rc.rate() < 1'000'000);
+  };
+
+  run_case(570'000, 1'351'000, 575'000, 0.57);
+  run_case(489'000, 1'496'000, 601'000, 0.60);
+}
+
+void random_loss_15pct_with_delivery_feedback() {
+  RateController rc(12'000'000, 250'000, 12'000'000);
+  rc.on_rtt(78);
+  uint32_t rng = 0x7A31D5E9u;
+  uint32_t min_rate = rc.rate();
+  for (int64_t now = 0; now <= 30'000'000; now += 50'000) {
+    int lost = 0;
+    for (int packet = 0; packet < 100; ++packet) {
+      rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+      if (double(rng) / 4294967296.0 < 0.15) ++lost;
+    }
+    const double loss = double(lost) / 100.0;
+    const uint32_t sent = rc.rate();
+    const uint32_t deliv = uint32_t(double(sent) * (1.0 - loss));
+    rc.on_feedback(now, 2, loss, loss, true, deliv, sent);
+    min_rate = std::min(min_rate, rc.rate());
+  }
+  std::printf("STRESS_RATE random15_deliv min=%u final=%u cap=%u cuts=%u state=%s\n",
+              min_rate, rc.rate(), rc.policer_cap(), rc.cuts(), rc.state());
+  CHECK(rc.policer_cap() == 0);
+  CHECK(rc.rate() >= 10'000'000);
+}
+
+void random_loss_15pct_with_jitter_spikes() {
+  RateController rc(12'000'000, 250'000, 12'000'000);
+  rc.on_rtt(78);
+  uint32_t rng = 0x51F2A9C3u;
+  uint32_t min_rate = rc.rate();
+  for (int64_t now = 0; now <= 14'000'000; now += 50'000) {
+    int lost = 0;
+    for (int packet = 0; packet < 100; ++packet) {
+      rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+      if (double(rng) / 4294967296.0 < 0.15) ++lost;
+    }
+    const double loss = double(lost) / 100.0;
+    const bool spike_q = (now >= 2'000'000) && ((now % 2'000'000) < 200'000);
+    const bool spike_dip = (now >= 2'000'000) && ((now % 2'000'000) == 0);
+    uint16_t q_ms = 2;
+    if (spike_q) q_ms = uint16_t(120 + (rng % 81));
+    const uint32_t sent = rc.rate();
+    uint32_t deliv = uint32_t(double(sent) * (1.0 - loss));
+    if (spike_dip) deliv /= 2;
+    rc.on_feedback(now, q_ms, loss, loss, true, deliv, sent);
+    min_rate = std::min(min_rate, rc.rate());
+  }
+  std::printf("STRESS_RATE random15_jitter min=%u final=%u cap=%u cuts=%u state=%s\n",
+              min_rate, rc.rate(), rc.policer_cap(), rc.cuts(), rc.state());
+  CHECK(rc.policer_cap() == 0);
+  CHECK(rc.rate() >= 8'000'000);
+}
+
+void sustained_random_loss_with_delivery_does_not_latch_a_cap() {
+  for (const double base_loss : {0.30, 0.36, 0.38, 0.40, 0.42}) {
+    for (const double source_fraction : {0.5, 1.0}) {
+      for (const double rtt_ms : {78.0, 220.0, 500.0}) {
+        RateController rc(12'000'000, 250'000, 12'000'000);
+        rc.on_rtt(rtt_ms);
+        uint32_t rng = 0x89ABCDEFu;
+        for (int64_t now = 0; now <= 60'000'000; now += 50'000) {
+          rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+          const double loss = base_loss + (double(rng % 401) - 200.0) / 10000.0;
+          const uint32_t sent = uint32_t(rc.rate() * source_fraction);
+          const uint32_t delivered = uint32_t(sent * (1.0 - loss));
+          rc.on_feedback(now, 2, loss, loss, true, delivered, sent);
+          // One short rate experiment is allowed. Unchanged loss must reject it,
+          // including with an app-limited encoder and throughout the cooldown.
+          if (now >= 3'000'000) {
+            CHECK(rc.policer_cap() == 0);
+            CHECK(rc.rate() >= 10'000'000);
+          }
+        }
+        // A genuinely new ceiling must still be detected during random-loss cooldown.
+        bool converged = false;
+        for (int64_t now = 60'050'000; now <= 60'450'000; now += 50'000) {
+          const uint32_t sent = uint32_t(rc.rate() * source_fraction);
+          const uint32_t delivered = std::min(sent, 900'000u);
+          const double loss = 1.0 - double(delivered) / sent;
+          rc.on_feedback(now, 2, loss, loss, true, delivered, sent);
+          if (rc.rate() <= 1'100'000) converged = true;
+        }
+        CHECK(converged);
+      }
+    }
+  }
+}
+
+void delivery_window_dips_do_not_deep_cut_moderate_random_loss() {
+  RateController rc(12'000'000, 250'000, 12'000'000);
+  rc.on_rtt(220);
+  for (int64_t now = 0; now <= 5'000'000; now += 50'000) {
+    const uint32_t sent = uint32_t(rc.rate() * 0.8);
+    // Delayed feedback may temporarily undercount bytes without a corresponding
+    // increase in packet loss. It cannot justify cascading deep cuts.
+    const uint32_t delivered = uint32_t(sent * (now < 700'000 ? 0.10 : 0.82));
+    rc.on_feedback(now, 2, 0.18, 0.18, true, delivered, sent);
+    CHECK(rc.rate() >= 9'000'000);
+    if (now >= 3'000'000) CHECK(rc.policer_cap() == 0);
+  }
+  for (int64_t now = 5'050'000; now <= 5'550'000; now += 50'000)
+    rc.on_feedback(now, 180, 0.18, 0.18, true, uint32_t(rc.rate() * 0.82), rc.rate());
+  const uint32_t after_queue = rc.rate();
+  CHECK(after_queue < 10'000'000);
+  for (int64_t now = 5'600'000; now <= 20'000'000; now += 50'000)
+    rc.on_feedback(now, 2, 0.18, 0.18, true, uint32_t(rc.rate() * 0.82), rc.rate());
+  CHECK(rc.policer_cap() == 0);
+  CHECK(rc.rate() > after_queue * 1.15);
+  CHECK(rc.rate() >= 11'000'000);
+}
+
+void random_loss_with_wire_overhead_rejects_the_cap() {
+  for (const double loss : {0.40, 0.41, 0.42}) {
+    for (const double source_fraction : {0.5, 1.0}) {
+      for (const double rtt_ms : {78.0, 500.0}) {
+        RateController rc(3'000'000, 250'000, 3'000'000);
+        rc.on_rtt(rtt_ms);
+        const uint32_t pre_probe = rc.rate();
+        bool saw_pending = false;
+        for (int64_t now = 1'000'000; now <= 6'000'000; now += 50'000) {
+          const uint32_t sent = uint32_t(rc.rate() * source_fraction);
+          // Wire sending includes ~106 B headers for each 1100 B shard payload.
+          const uint32_t delivered = uint32_t(double(sent) * (1.0 - loss) * 0.91);
+          rc.on_feedback(now, 1, loss, loss, true, delivered, sent);
+          saw_pending = saw_pending || rc.policer_probe_active();
+          if (now >= 3'000'000) {
+            CHECK(rc.rate() == pre_probe);
+            CHECK(rc.policer_cap() == 0);
+            CHECK(!rc.policer_probe_active());
+          }
+        }
+        CHECK(saw_pending);
+      }
+    }
+  }
+}
+
+void clean_feedback_after_pending_deadline_keeps_the_cut() {
+  RateController rc(3'000'000, 250'000, 12'000'000);
+  rc.on_rtt(78);
+  rc.on_feedback(1'000'000, 1, .30, .30, true, 1'000'000, 3'000'000);
+  rc.on_feedback(1'100'000, 1, .30, .30, true, 1'000'000, 3'000'000);
+  rc.on_feedback(1'600'000, 1, .30, .30, true, 570'000, 3'000'000);
+  const uint32_t cut_rate = rc.rate();
+  CHECK(cut_rate == 501'600);
+  // The wire encoder remains above target for >2.5 s after the last cut.
+  // Residual loss is below the severe threshold and has not improved enough
+  // relative to the original 30% loss to confirm a cap on its own.
+  for (int64_t now = 1'650'000; now <= 4'200'000; now += 50'000) {
+    rc.on_feedback(now, 1, .237, .237, true, 575'000, 1'351'000);
+    CHECK(rc.rate() == cut_rate);
+    CHECK(rc.policer_probe_active() == (now < 3'600'000));
+  }
+  // The first clean sample arrives after the 3.6 s deadline retained the cap.
+  for (int64_t now = 4'250'000; now <= 4'750'000; now += 50'000) {
+    const uint32_t sent = rc.rate();
+    rc.on_feedback(now, 1, 0, 0, true, sent, sent);
+    CHECK(rc.rate() == cut_rate);
+    CHECK(rc.policer_cap() > 0);
+    CHECK(!rc.policer_probe_active());
+  }
+}
+
+void zero_delivery_confirms_the_cap_at_pending_expiry() {
+  RateController rc(3'000'000, 250'000, 12'000'000);
+  rc.on_rtt(78);
+  rc.on_feedback(1'000'000, 1, .40, .40, true, 700'000, 3'000'000);
+  rc.on_feedback(1'100'000, 1, .40, .40, true, 700'000, 3'000'000);
+  const uint32_t pending_rate = rc.rate();
+  CHECK(pending_rate == 658'000 && rc.policer_probe_active());
+  for (int64_t now = 1'150'000; now <= 3'100'000; now += 50'000) {
+    rc.on_feedback(now, 1, .237, .237, true, 0, 1'028'000);
+    CHECK(rc.rate() == pending_rate);
+    CHECK(rc.policer_cap() > 0);
+    CHECK(rc.policer_probe_active() == (now < 3'100'000));
+  }
+}
+
+void zero_delivery_severe_policer_cuts_fast_and_settles() {
+  for (const uint32_t sent : {2'500'000u, 4'221'000u, 9'092'000u}) {
+    RateController rc(9'092'000, 250'000, 12'000'000);
+    rc.on_rtt(83);
+    int64_t cut_at = 0;
+    for (int64_t now = 1'000'000; now <= 1'300'000; now += 50'000) {
+      rc.on_feedback(now, 2, .80, .80, true, 0, sent);
+      if (rc.policer_cap() > 0) { cut_at = now; break; }
+      CHECK(rc.rate() == 9'092'000);
+    }
+    CHECK(cut_at >= 1'150'000 && cut_at <= 1'300'000);
+    const uint32_t cut_rate = rc.rate();
+    const double surviving = double(sent) * (1.0 - .80);
+    CHECK(std::abs(double(cut_rate) - surviving * .94) <= 1);
+    CHECK(cut_rate > 250'000 && cut_rate < 2'000'000);
+    CHECK(rc.policer_probe_active());
+    CHECK(std::string(rc.state()) == "policer_cap");
+
+    RateController held = rc;
+    // Missing delivery and stale wire bursts must end the provisional state
+    // after two seconds without restoring or repeatedly re-probing 9 Mbps.
+    for (int64_t now = cut_at + 50'000; now <= cut_at + 3'000'000; now += 50'000) {
+      held.on_feedback(now, 2, .80, .80, true, 0, sent);
+      CHECK(held.rate() == cut_rate && held.policer_cap() == cut_rate);
+      CHECK(held.policer_probe_active() == (now < cut_at + 2'000'000));
+    }
+    // Once delivery returns, the retained ceiling can still test recovery.
+    // A ceiling that remains in force must reject those upward experiments.
+    bool probed_up = false;
+    for (int64_t now = cut_at + 3'050'000; now <= cut_at + 10'000'000; now += 50'000) {
+      const uint32_t wire = held.rate();
+      const uint32_t delivered = std::min(wire, uint32_t(surviving));
+      const double loss = 1.0 - double(delivered) / wire;
+      held.on_feedback(now, 2, loss, loss, true, delivered, wire);
+      probed_up = probed_up || held.rate() > cut_rate;
+      CHECK(held.rate() >= 250'000 && held.rate() < surviving * 2.3);
+    }
+    CHECK(probed_up);
+    CHECK(held.policer_cap() > 0);
+
+    // Clean nonzero delivery before the deadline confirms the cut, then
+    // releases it through normal upward probes when capacity has recovered.
+    for (int64_t now = cut_at + 50'000; now <= cut_at + 8'000'000; now += 50'000) {
+      const uint32_t wire = rc.rate();
+      rc.on_feedback(now, 2, 0, 0, true, wire, wire);
+      if (now <= cut_at + 550'000) {
+        CHECK(rc.rate() == cut_rate && rc.policer_cap() == cut_rate);
+        CHECK(rc.policer_probe_active() == (now < cut_at + 550'000));
+      }
+    }
+    CHECK(!rc.policer_probe_active());
+    CHECK(rc.policer_cap() == 0 && rc.rate() > cut_rate * 1.5);
+  }
+}
+
+void zero_delivery_probe_rejects_random_loss_and_honors_cooldown() {
+  for (const double loss : {.50, .60, .80}) {
+    for (const double payload_fraction : {1.0, .91}) {
+      RateController rc(9'092'000, 250'000, 12'000'000);
+      rc.on_rtt(83);
+      for (int64_t now = 1'000'000; now <= 1'200'000; now += 50'000)
+        rc.on_feedback(now, 2, loss, loss, true, 0, 2'500'000);
+      CHECK(rc.policer_cap() > 0 && rc.policer_probe_active());
+      // Real delivery follows the rate cut with unchanged independent loss,
+      // including payload/wire overhead absent from the inferred baseline.
+      for (int64_t now = 1'250'000; now <= 3'000'000; now += 50'000) {
+        const uint32_t sent = rc.rate();
+        rc.on_feedback(now, 2, loss, loss, true,
+                       uint32_t(sent * (1.0 - loss) * payload_fraction), sent);
+      }
+      CHECK(rc.rate() == 9'092'000 && rc.policer_cap() == 0);
+      CHECK(!rc.policer_probe_active());
+      // Both zero and nonzero delivery must honor the rejected-loss cooldown.
+      for (int64_t now = 3'050'000; now <= 10'000'000; now += 50'000) {
+        const uint32_t sent = rc.rate();
+        const uint32_t delivered = now % 1'000'000 < 500'000 ? 0 :
+            uint32_t(sent * (1.0 - loss) * payload_fraction);
+        rc.on_feedback(now, 2, loss, loss, true, delivered, sent);
+        CHECK(rc.rate() == 9'092'000 && rc.policer_cap() == 0);
+        CHECK(!rc.policer_probe_active());
+      }
+      // A materially worse new policer bypasses that cooldown in <=300 ms.
+      for (const uint32_t delivered : {0u, 150'000u}) {
+        RateController new_ceiling = rc;
+        const double severe_loss = loss < .80 ? .80 : .98;
+        for (int64_t now = 10'050'000; now <= 10'350'000; now += 50'000)
+          new_ceiling.on_feedback(now, 2, severe_loss, severe_loss, true, delivered, 9'092'000);
+        CHECK(new_ceiling.policer_cap() > 0 && new_ceiling.rate() < 2'000'000);
+      }
+    }
+  }
+  // Ordinary random loss with missing delivery must not enter the fast path.
+  for (const double loss : {.10, .20, .30, .40}) {
+    RateController rc(9'092'000, 250'000, 12'000'000);
+    for (int64_t now = 1'000'000; now <= 1'300'000; now += 50'000) {
+      rc.on_feedback(now, 2, loss, loss, true, 0, 2'500'000);
+      CHECK(rc.rate() >= 9'092'000 && rc.policer_cap() == 0);
+      CHECK(!rc.policer_probe_active());
+    }
+  }
+}
+
+void delivery_cuts_at_the_floor_do_not_extend_pending() {
+  RateController rc(3'000'000, 250'000, 12'000'000);
+  rc.on_rtt(78);
+  rc.on_feedback(1'000'000, 1, .70, .70, true, 500'000, 3'000'000);
+  rc.on_feedback(1'100'000, 1, .70, .70, true, 500'000, 3'000'000);
+  rc.on_feedback(1'600'000, 1, .70, .70, true, 100'000, 3'000'000);
+  CHECK(rc.rate() == 250'000 && rc.policer_probe_active());
+  const uint32_t cuts_at_floor = rc.cuts();
+  CHECK(cuts_at_floor > 0);
+  for (int64_t now = 1'650'000; now <= 3'600'000; now += 50'000) {
+    rc.on_feedback(now, 1, .70, .70, true, 100'000, 1'000'000);
+    CHECK(rc.rate() == 250'000);
+    CHECK(rc.cuts() == cuts_at_floor);
+    CHECK(rc.policer_cap() > 0);
+    CHECK(rc.policer_probe_active() == (now < 3'600'000));
+  }
+}
+
+void confirmed_cap_expires_despite_persistent_random_loss() {
+  RateController rc(3'000'000, 250'000, 12'000'000);
+  rc.on_rtt(78);
+  rc.on_feedback(1'000'000, 1, .40, .40, true, 700'000, 3'000'000);
+  rc.on_feedback(1'100'000, 1, .40, .40, true, 700'000, 3'000'000);
+  for (int64_t now = 1'150'000; now <= 1'650'000; now += 50'000) {
+    const uint32_t sent = rc.rate();
+    rc.on_feedback(now, 1, 0, 0, true, sent, sent);
+  }
+  const uint32_t old_cap = rc.policer_cap();
+  CHECK(old_cap == 658'000 && !rc.policer_probe_active());
+  // Capacity has recovered, but 10% independent loss prevents clean up-probes.
+  // The 45 s lifetime must still release the confirmed ceiling.
+  for (int64_t now = 1'700'000; now <= 56'750'000; now += 50'000) {
+    const uint32_t sent = rc.rate();
+    rc.on_feedback(now, 1, .10, .10, true, uint32_t(sent * 0.90), sent);
+    if (now < 46'650'000) CHECK(rc.policer_cap() == old_cap);
+    if (now >= 46'750'000) CHECK(rc.policer_cap() == 0);
+    CHECK(!rc.policer_probe_active());
+  }
+  CHECK(rc.rate() > old_cap * 2);
+}
+
+void pending_cap_releases_to_normal_queue_control() {
+  // High queue releases immediately into cuts. Moderate queue releases at the
+  // pending deadline, retaining the cut while ordinary queue control holds it.
+  for (const uint16_t queue : {30, 100}) {
+    RateController rc(3'000'000, 250'000, 12'000'000);
+    rc.on_rtt(78);
+    rc.on_feedback(1'000'000, 1, .36, .36, true, 1'920'000, 3'000'000);
+    rc.on_feedback(1'100'000, 1, .36, .36, true, 1'920'000, 3'000'000);
+    const uint32_t pending_rate = rc.rate();
+    const uint32_t pending_cuts = rc.cuts();
+    CHECK(pending_rate < 3'000'000 && rc.policer_probe_active());
+    for (int64_t now = 1'150'000; now <= 3'500'000; now += 50'000) {
+      const uint32_t sent = rc.rate();
+      rc.on_feedback(now, queue, .36, .36, true, uint32_t(sent * 0.64), sent);
+      CHECK(rc.rate() <= pending_rate);
+      if (now >= (queue == 100 ? 1'700'000 : 3'100'000)) CHECK(!rc.policer_probe_active());
+    }
+    if (queue == 100) {
+      CHECK(rc.rate() < pending_rate);
+      CHECK(rc.cuts() > pending_cuts);
+    } else {
+      CHECK(rc.rate() == pending_rate);
+      CHECK(rc.cuts() == pending_cuts);
+    }
+    CHECK(!rc.policer_probe_active());
+    CHECK(rc.policer_cap() == 0);
+    CHECK(std::string(rc.state()) == "queue" || std::string(rc.state()) == "hold");
+  }
+}
+
+void pending_cap_requires_consecutive_clean_feedback() {
+  RateController rc(12'000'000, 250'000, 12'000'000);
+  rc.on_rtt(78);
+  for (int64_t now = 0; now <= 150'000; now += 50'000)
+    rc.on_feedback(now, 2, 0.40, 0.40, true, 7'200'000, 12'000'000);
+  CHECK(rc.policer_probe_active());
+  for (int64_t now = 200'000; now <= 1'400'000; now += 50'000) {
+    const double loss = now % 300'000 == 0 ? 0.06 : 0.02;
+    const uint32_t sent = rc.rate();
+    rc.on_feedback(now, 2, loss, loss, true, uint32_t(sent * (1.0 - loss)), sent);
+    CHECK(rc.policer_probe_active());
+  }
+  // A real reduction to consistently clean loss still confirms the same cap.
+  for (int64_t now = 1'450'000; now <= 2'100'000; now += 50'000) {
+    const uint32_t sent = rc.rate();
+    rc.on_feedback(now, 2, 0.02, 0.02, true, uint32_t(sent * 0.98), sent);
+  }
+  CHECK(!rc.policer_probe_active());
+  CHECK(rc.policer_cap() > 0);
+}
+
+void moderate_loss_policer_reaches_ceiling_without_stalling() {
+  RateController rc(1'960'000, 250'000, 12'000'000);
+  rc.on_rtt(83);
+  // Exact 1200 kbps sawtooth feedback: the encoder sends just below 65% of
+  // the target. Require sustained evidence, then reach below the ceiling in
+  // two 200 ms feedback intervals rather than stopping at 1529 kbps.
+  for (int64_t now = 1'000'000; now <= 1'400'000; now += 200'000) {
+    rc.on_feedback(now, 1, .247, .247, true, 809'000, 1'267'000);
+    if (now < 1'400'000) {
+      CHECK(rc.rate() == 1'960'000);
+      CHECK(rc.policer_cap() == 0);
+    }
+  }
+  CHECK(rc.rate() == 760'460); // 0.94 * delivered_bps
+  CHECK(rc.rate() < 1'200'000);
+  CHECK(rc.policer_cap() > 0 && rc.policer_probe_active());
+
+  // If the first window only warranted a bounded probe, the same residual
+  // shortfall must still cut when sending is below the provisional target.
+  // Delivery is neither pinned to the baseline nor proportional to sending.
+  RateController pending(1'960'000, 250'000, 12'000'000);
+  pending.on_rtt(83);
+  for (int64_t now = 1'000'000; now <= 1'200'000; now += 100'000)
+    pending.on_feedback(now, 1, .218, .218, true, 1'000'000, 2'000'000);
+  CHECK(pending.rate() > 1'500'000 && pending.rate() < 1'600'000);
+  const uint32_t provisional = pending.rate();
+  for (int64_t now = 1'450'000; now <= 1'700'000; now += 250'000) {
+    pending.on_feedback(now, 1, .247, .247, true, 809'000, 1'267'000);
+    if (now == 1'450'000) CHECK(pending.rate() == provisional);
+  }
+  CHECK(pending.rate() < 1'200'000);
+  CHECK(pending.policer_cap() > 0 && pending.policer_probe_active());
+
+  // One misaligned moderate-loss sample cannot start a deep probe.
+  RateController brief(1'960'000, 250'000, 12'000'000);
+  brief.on_feedback(1'000'000, 1, .247, .247, true, 809'000, 1'267'000);
+  CHECK(brief.rate() == 1'960'000 && brief.policer_cap() == 0);
+  brief.on_feedback(1'200'000, 1, .02, .02, true, 1'240'000, 1'267'000);
+  CHECK(brief.rate() >= 1'960'000 && brief.policer_cap() == 0);
+}
+
+void sawtooth_policer_cuts_converge_and_survive_encoder_drain() {
+  RateController rc(1'968'000, 250'000, 12'000'000);
+  rc.on_rtt(83);
+  // The moderate-loss guard initially leaves the target above the 1200 kbps
+  // ceiling. Delivery can rise as old bursts drain, so it need not stay pinned
+  // to the first, short delivery window (832 kbps).
+  for (int64_t now = 1'000'000; now <= 1'200'000; now += 50'000)
+    rc.on_feedback(now, 1, .218, .218, true, 832'000, 2'700'000);
+  CHECK(rc.policer_probe_active());
+  CHECK(rc.rate() > 1'200'000 && rc.rate() < 1'600'000);
+  for (int64_t now = 1'250'000; now <= 1'700'000; now += 50'000) {
+    rc.on_feedback(now, 1, .237, .237, true, 1'073'000, 1'937'000);
+    CHECK(rc.policer_cap() > 0);
+  }
+  CHECK(rc.rate() < 1'200'000);
+
+  // A second ceiling arrives before the provisional cut has settled. Its
+  // delivery window is no longer pinned to the 1200 kbps path, either.
+  for (int64_t now = 1'750'000; now <= 2'200'000; now += 50'000)
+    rc.on_feedback(now, 1, .40, .40, true, 626'000, 1'574'000);
+  CHECK(rc.rate() < 700'000);
+  CHECK(rc.rate() > 500'000);
+  const uint32_t cut_rate = rc.rate();
+  // Resize/keyframe traffic exceeds the new target while the network drains.
+  // Neither a nonzero window near the cut rate nor missing delivery at expiry
+  // proves that the loss is independent of bitrate. Exercise both, including
+  // loss below the severe-bottleneck threshold and a transient 22 ms queue.
+  for (const uint32_t delivered : {545'000u, 0u}) {
+    RateController draining = rc;
+    for (int64_t now = 2'250'000; now <= 5'000'000; now += 50'000) {
+      const uint16_t queue = now < 2'500'000 ? 22 : 1;
+      const double loss = now < 2'500'000 ? .492 : .237;
+      draining.on_feedback(now, queue, loss, loss, true, delivered, 1'028'000);
+      CHECK(draining.rate() <= cut_rate);
+      CHECK(draining.policer_cap() > 0);
+      // Both missing and ambiguous returning delivery retain the reduced cap
+      // and end the provisional state at the drain deadline.
+      CHECK(draining.policer_probe_active() == (now < 4'200'000));
+    }
+    // Clean delivery after the drain confirms the cut and can later probe up
+    // when capacity returns; holding the cap must not freeze recovery.
+    for (int64_t now = 5'050'000; now <= 9'000'000; now += 50'000) {
+      const uint32_t sent = draining.rate();
+      draining.on_feedback(now, 1, 0, 0, true, sent, sent);
+    }
+    CHECK(draining.rate() > cut_rate * 1.5);
+  }
+
+  // Reproduce the exact 1574 -> 551 kbps experiment independently of the
+  // first ceiling. Even severe residual loss must not compound a successful
+  // cut when delivered bytes already exceed the current target.
+  RateController cut(1'574'000, 250'000, 12'000'000);
+  cut.on_rtt(83);
+  for (int64_t now = 10'000'000; now <= 10'100'000; now += 50'000)
+    cut.on_feedback(now, 1, .40, .40, true, 587'000, 1'574'000);
+  const uint32_t below_ceiling = cut.rate();
+  CHECK(below_ceiling >= 550'000 && below_ceiling <= 552'000);
+  for (const uint32_t delivered : {545'000u, 0u}) {
+    RateController draining = cut;
+    for (int64_t now = 10'150'000; now <= 13'000'000; now += 50'000) {
+      const double loss = now < 10'500'000 ? .492 : .237;
+      draining.on_feedback(now, 1, loss, loss, true, delivered, 1'028'000);
+      CHECK(draining.rate() == below_ceiling);
+      CHECK(draining.policer_cap() > 0);
+    }
+  }
+}
+void blackout_returning_window_does_not_restore_pre_cut_rate() {
+  RateController rc(7'834'000, 250'000, 12'000'000);
+  rc.on_rtt(83);
+  for (int64_t now = 1'000'000; now <= 1'150'000; now += 50'000)
+    rc.on_feedback(now, 1, .687, .687, true, 0, 3'614'000);
+  const uint32_t cut_rate = rc.rate();
+  CHECK(cut_rate >= 1'063'000 && cut_rate <= 1'064'000);
+  CHECK(rc.policer_probe_active());
+  // Returning bytes can exceed this send window without proving random loss:
+  // the zero-delivery baseline and current sending are still misaligned.
+  for (int64_t now = 1'200'000; now <= 3'150'000; now += 50'000) {
+    rc.on_feedback(now, 1, .687, .687, true, 1'748'000, 1'400'000);
+    CHECK(rc.rate() == cut_rate && rc.policer_cap() == cut_rate);
+    CHECK(rc.policer_probe_active() == (now < 3'150'000));
+    CHECK(std::string(rc.state()) == "policer_cap");
+  }
+}
+
+void ambiguous_shortfall_ends_pending_and_retained_cap_expires() {
+  RateController rc(3'000'000, 250'000, 12'000'000);
+  rc.on_rtt(78);
+  for (int64_t now = 1'000'000; now <= 1'200'000; now += 100'000)
+    rc.on_feedback(now, 1, .12, .12, true, 1'900'000, 3'000'000);
+  CHECK(rc.rate() == 2'340'000 && rc.policer_probe_active());
+  // This shortfall is neither severe nor proportional to the baseline, and
+  // must not keep the provisional state alive beyond its two-second deadline.
+  for (int64_t now = 1'250'000; now <= 3'200'000; now += 50'000) {
+    rc.on_feedback(now, 1, .12, .12, true, 1'670'000, 2'200'000);
+    CHECK(rc.rate() == 2'340'000 && rc.policer_cap() == 2'340'000);
+    CHECK(rc.policer_probe_active() == (now < 3'200'000));
+    CHECK(std::string(rc.state()) == "policer_cap");
+  }
+  // With no new ceiling evidence and no clean up-probes, the retained cap
+  // lasts 45 seconds from pending expiry, then releases on a control tick.
+  // Align 100 ms control ticks with that deadline rather than the 50 ms
+  // feedback-only ticks, which intentionally do not update the rate.
+  for (int64_t now = 3'300'000; now <= 48'200'000; now += 100'000) {
+    const uint32_t sent = rc.rate();
+    rc.on_feedback(now, 1, .10, .10, true, uint32_t(sent * .90), sent);
+    CHECK(!rc.policer_probe_active());
+    CHECK(rc.policer_cap() == (now < 48'200'000 ? 2'340'000u : 0u));
+  }
+  CHECK(rc.rate() > 2'340'000);
+}
+
+void moderate_loss_without_evidence_retains_cap_on_expiry() {
+  RateController rc(3'000'000, 250'000, 12'000'000);
+  rc.on_rtt(78);
+  for (int64_t now = 1'000'000; now <= 1'200'000; now += 100'000)
+    rc.on_feedback(now, 1, .12, .12, true, 1'900'000, 3'000'000);
+  CHECK(rc.rate() == 2'340'000 && rc.policer_probe_active());
+
+  for (int64_t now = 1'250'000; now <= 3'200'000; now += 50'000) {
+    rc.on_feedback(now, 1, .10, .10, true, 1'670'000, 2'200'000);
+    CHECK(rc.rate() != 3'000'000);
+    if (now == 3'200'000) {
+      CHECK(!rc.policer_probe_active());
+      CHECK(rc.policer_cap() == 2'340'000);
+    }
+  }
+  rc.on_feedback(3'250'000, 1, .10, .10, true, 1'670'000, 2'200'000);
+  CHECK(!rc.policer_probe_active());
+  CHECK(rc.policer_cap() == 2'340'000);
+  rc.on_feedback(3'300'000, 1, .10, .10, true, 1'670'000, 2'200'000);
+  CHECK(!rc.policer_probe_active());
+  CHECK(rc.policer_cap() == 2'340'000);
+  CHECK(!rc.policer_probe_active());
+  CHECK(rc.policer_cap() == 2'340'000);
+  rc.on_feedback(48'300'000, 1, 0, 0, true, 3'000'000, 3'000'000);
+  CHECK(!rc.policer_probe_active());
+  CHECK(rc.policer_cap() == 0);
+}
+
+void moderate_loss_draining_ends_pending_on_expiry() {
+  RateController rc(3'000'000, 250'000, 12'000'000);
+  rc.on_rtt(78);
+  for (int64_t now = 1'000'000; now <= 1'200'000; now += 100'000)
+    rc.on_feedback(now, 1, .12, .12, true, 1'900'000, 3'000'000);
+  CHECK(rc.rate() == 2'340'000 && rc.policer_probe_active());
+
+  for (int64_t now = 1'250'000; now <= 3'200'000; now += 50'000) {
+    rc.on_feedback(now, 1, .10, .10, true, 1'670'000, 3'000'000);
+    CHECK(rc.rate() != 3'000'000);
+    if (now == 3'200'000) {
+      CHECK(!rc.policer_probe_active());
+      CHECK(rc.policer_cap() == 2'340'000);
+    }
+  }
+  rc.on_feedback(3'250'000, 1, .10, .10, true, 1'670'000, 3'000'000);
+  CHECK(!rc.policer_probe_active());
+  CHECK(rc.policer_cap() == 2'340'000);
+  rc.on_feedback(3'300'000, 1, .10, .10, true, 1'670'000, 3'000'000);
+  CHECK(!rc.policer_probe_active());
+  CHECK(rc.policer_cap() == 2'340'000);
+  CHECK(!rc.policer_probe_active());
+  CHECK(rc.policer_cap() == 2'340'000);
+  rc.on_feedback(60'200'000, 1, 0, 0, true, 3'000'000, 3'000'000);
+  CHECK(!rc.policer_probe_active());
+  CHECK(rc.policer_cap() == 0);
+}
+
+void conflicting_ceiling_evidence_does_not_restore_pre_cut_rate() {
+  RateController rc(3'000'000, 250'000, 12'000'000);
+  rc.on_rtt(78);
+  for (int64_t now : {1'000'000, 1'100'000, 1'200'000})
+    rc.on_feedback(now, 1, .12, .12, true, 1'900'000, 3'000'000);
+  CHECK(rc.rate() == 2'340'000 && rc.policer_probe_active());
+
+  for (int64_t now = 1'250'000; now <= 3'200'000; now += 50'000) {
+    rc.on_feedback(now, 1, .06, .06, true, 1'850'000, 2'550'000);
+    CHECK(rc.rate() != 3'000'000);
+    if (now == 3'200'000) {
+      CHECK(!rc.policer_probe_active());
+      CHECK(rc.policer_cap() == 2'340'000);
+    }
+  }
+  rc.on_feedback(48'300'000, 1, 0, 0, true, 3'000'000, 3'000'000);
+  CHECK(!rc.policer_probe_active());
+  CHECK(rc.policer_cap() == 0);
+}
+
+void active_policer_up_probe_preserves_state_until_completion() {
+  RateController rc(3'000'000, 250'000, 3'000'000);
+  rc.on_rtt(78);
+  rc.on_feedback(1'000'000, 1, 0, 0, true, 3'000'000, 3'000'000);
+  rc.on_feedback(1'100'000, 1, .40, .40, true, 700'000, 3'000'000);
+  rc.on_feedback(1'200'000, 1, .40, .40, true, 700'000, 3'000'000);
+  CHECK(rc.rate() == 658'000 && rc.policer_probe_active());
+  for (int64_t now = 1'250'000; now <= 3'750'000; now += 50'000) {
+    const uint32_t sent = rc.rate();
+    rc.on_feedback(now, 1, 0, 0, true, sent, sent);
+    CHECK(rc.policer_probe_up() == (now == 3'750'000));
+  }
+  CHECK(!rc.policer_probe_active());
+  CHECK(std::string(rc.state()) == "policer_probe_up");
+  // Exercise ordinary recover, probe, effective-max and hold paths during
+  // the same one-second up-probe without allowing their labels to hide it.
+  for (const std::string branch : {"recover", "probe", "max", "hold"}) {
+    RateController probing = rc;
+    if (branch == "recover" || branch == "probe") probing.cap_rate(rc.rate() / 2);
+    const double loss = branch == "recover" ? 0 : branch == "hold" ? .06 : .04;
+    for (int64_t now = 3'800'000; now < 4'750'000; now += 50'000) {
+      const uint32_t before = probing.rate();
+      const uint32_t delivered = branch == "hold" ? uint32_t(before * .70) : before;
+      probing.on_feedback(now, 1, loss, loss, true, delivered, before);
+      CHECK(probing.policer_probe_up());
+      CHECK(std::string(probing.state()) == "policer_probe_up");
+      if (now == 3'850'000) {
+        if (branch == "recover" || branch == "probe") CHECK(probing.rate() > before);
+        else CHECK(probing.rate() == before);
+      }
+    }
+    // A non-clean sample prevents immediately chaining another up-probe.
+    const uint32_t sent = probing.rate();
+    probing.on_feedback(4'750'000, 1, .08, .08, true, sent, sent);
+    CHECK(!probing.policer_probe_up());
+    CHECK(std::string(probing.state()) != "policer_probe_up");
+  }
 }
 }  // namespace
 
@@ -358,7 +1097,31 @@ int main() {
   policer_severe_loss_descends_without_restoring_cause();
   app_limited_loss_does_not_trigger_policer_cap();
   low_policers_converge_even_with_missing_delivery_feedback();
+  severe_delivery_bottleneck_never_restores_probe_rate();
   video_burst_then_idle_heartbeats();
   recovered_queue_does_not_compound_cuts();
+  policer_rollercoaster_metrics();
+  rollercoaster_drain_does_not_restore_probe_rate();
+  random_loss_15pct_with_delivery_feedback();
+  random_loss_15pct_with_jitter_spikes();
+  sustained_random_loss_with_delivery_does_not_latch_a_cap();
+  delivery_window_dips_do_not_deep_cut_moderate_random_loss();
+  random_loss_with_wire_overhead_rejects_the_cap();
+  clean_feedback_after_pending_deadline_keeps_the_cut();
+  zero_delivery_confirms_the_cap_at_pending_expiry();
+  zero_delivery_severe_policer_cuts_fast_and_settles();
+  zero_delivery_probe_rejects_random_loss_and_honors_cooldown();
+  delivery_cuts_at_the_floor_do_not_extend_pending();
+  confirmed_cap_expires_despite_persistent_random_loss();
+  pending_cap_releases_to_normal_queue_control();
+  pending_cap_requires_consecutive_clean_feedback();
+  moderate_loss_policer_reaches_ceiling_without_stalling();
+  sawtooth_policer_cuts_converge_and_survive_encoder_drain();
+  blackout_returning_window_does_not_restore_pre_cut_rate();
+  ambiguous_shortfall_ends_pending_and_retained_cap_expires();
+  moderate_loss_without_evidence_retains_cap_on_expiry();
+  moderate_loss_draining_ends_pending_on_expiry();
+  conflicting_ceiling_evidence_does_not_restore_pre_cut_rate();
+  active_policer_up_probe_preserves_state_until_completion();
   std::puts("rdpt_rate_tests passed");
 }

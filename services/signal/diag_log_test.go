@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -497,5 +498,121 @@ func TestDiagEventsCursorLimitAndExpiry(t *testing.T) {
 	}
 	if len(hub.diagCursors) != 1 {
 		t.Fatal("expired cursor state was not pruned")
+	}
+}
+
+func gzipBytesForTest(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	gz := gzip.NewWriter(&out)
+	if _, err := gz.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+func diagGzipRequest(t *testing.T, hub *publicHub, token string, raw []byte, encoding string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/v1/diag-log", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	if encoding != "" {
+		req.Header.Set("Content-Encoding", encoding)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	out := httptest.NewRecorder()
+	hub.handler().ServeHTTP(out, req)
+	return out
+}
+
+func TestDiagGzipAndRejectCodes(t *testing.T) {
+	dir := t.TempDir()
+	token := secret()
+	hub := &publicHub{config: publicConfig{EnrollmentToken: token}, stateDir: dir, rooms: map[string]*publicRoom{}}
+	plain, err := json.Marshal(diagBody("gz-device", "gz-session", "android", 1, 2, 3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	compressed := gzipBytesForTest(t, plain)
+	if ack := diagAck(t, diagGzipRequest(t, hub, token, compressed, "gzip")); ack != 3 {
+		t.Fatalf("unexpected gzip ack: %d", ack)
+	}
+	if out := diagGzipRequest(t, hub, token, []byte("not-gzip"), "gzip"); out.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid gzip, got %d", out.Code)
+	}
+	if out := diagGzipRequest(t, hub, token, plain, "br"); out.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for unsupported encoding, got %d", out.Code)
+	}
+	bomb := make([]byte, diagDecompressedMax+128)
+	for i := range bomb {
+		bomb[i] = 'a'
+	}
+	if out := diagGzipRequest(t, hub, token, gzipBytesForTest(t, bomb), "gzip"); out.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for gzip bomb, got %d", out.Code)
+	}
+}
+
+func TestDiagCursorDebounceFlushAndLogRecovery(t *testing.T) {
+	dir := t.TempDir()
+	hub := &publicHub{stateDir: dir, diagCursors: map[string]diagCursor{}}
+	t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	stream := diagStream("android", "dev-1", "ses-1")
+	send := func(at time.Time, seq uint64) uint64 {
+		in := diagUpload{Source: "android", Device: "dev-1", Session: "ses-1", Events: json.RawMessage(fmt.Sprintf(`[{"seq":%d,"at":"2026-12-20T12:00:00Z","line":"ev-%d"}]`, seq, seq))}
+		recs, _, err := in.records(at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := hub.appendDiagRecords(recs, stream, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := send(t0, 1); got != 1 {
+		t.Fatal(got)
+	}
+	if got := send(t0.Add(time.Second), 2); got != 2 {
+		t.Fatal(got)
+	}
+	cursorPath := filepath.Join(dir, "diag-logs", "diag-cursors.json")
+	rawBefore, err := os.ReadFile(cursorPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before map[string]diagCursor
+	if err = json.Unmarshal(rawBefore, &before); err != nil {
+		t.Fatal(err)
+	}
+	if before[stream].Through != 1 {
+		t.Fatalf("expected debounced cursor disk value 1 before flush, got %d", before[stream].Through)
+	}
+	if err = hub.flushDiagCursors(t0.Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	rawAfter, err := os.ReadFile(cursorPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var after map[string]diagCursor
+	if err = json.Unmarshal(rawAfter, &after); err != nil {
+		t.Fatal(err)
+	}
+	if after[stream].Through != 2 {
+		t.Fatalf("expected flushed cursor value 2, got %d", after[stream].Through)
+	}
+	if err = os.Remove(cursorPath); err != nil {
+		t.Fatal(err)
+	}
+	recovered := &publicHub{stateDir: dir}
+	if err = recovered.loadDiagCursors(t0.Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if recovered.diagCursors[stream].Through != 2 {
+		t.Fatalf("expected recovered cursor 2 from log replay, got %d", recovered.diagCursors[stream].Through)
 	}
 }

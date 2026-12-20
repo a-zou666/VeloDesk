@@ -98,14 +98,16 @@ type publicRoom struct {
 	expires   time.Time
 }
 type publicHub struct {
-	mu              sync.Mutex
-	config          publicConfig
-	stateDir        string
-	rooms           map[string]*publicRoom
-	registry        *registry
-	diagCursors     map[string]diagCursor
-	turnMu          sync.Mutex
-	turnAllocations map[turnAllocationKey]struct{}
+	mu                  sync.Mutex
+	config              publicConfig
+	stateDir            string
+	rooms               map[string]*publicRoom
+	registry            *registry
+	diagCursors         map[string]diagCursor
+	diagCursorDirty     bool
+	diagCursorLastFlush time.Time
+	turnMu              sync.Mutex
+	turnAllocations     map[turnAllocationKey]struct{}
 }
 
 func (h *publicHub) lookup(id string) *publicRoom {

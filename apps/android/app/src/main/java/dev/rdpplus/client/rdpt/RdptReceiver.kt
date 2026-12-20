@@ -52,6 +52,7 @@ internal class RdptReceiver(private val session: Long) {
     @Volatile var jitterMs = 0
         set(value) { field = value.coerceIn(0, 1000) }
     private var queueDelayMs = 0
+    private var staleQueueSinceUs = 0L
     var keyNeeded = true; private set
     var recoveryNeeded = false; private set
     private var recoveryRequestedAt = 0L
@@ -59,18 +60,25 @@ internal class RdptReceiver(private val session: Long) {
     var droppedFrames = 0L; private set
     var t1Dropped = 0L; private set
     private var deliveredBytes = 0L
+    private val seenDeliverySeq = LongArray(256) { -1L }
     private var deliveryWindowStartUs = 0L
     private var deliveryWindowStarted = false
 
     /** Excess one-way delay measured by RdptLink's clock-offset-independent QueueDelay. */
-    fun setQueueDelay(delayMs: Int) { queueDelayMs = delayMs.coerceAtLeast(0) }
-    fun resetPathDelay() { queueDelayMs = 0 }
+    @Synchronized fun setQueueDelay(delayMs: Int) { queueDelayMs = delayMs.coerceAtLeast(0); if (queueDelayMs <= effectiveStaleQueueMs()) staleQueueSinceUs = 0L }
+    @Synchronized fun resetPathDelay() { queueDelayMs = 0; staleQueueSinceUs = 0L }
 
     @Synchronized fun onPacket(nowUs: Long, p: ByteArray, n: Int = p.size, countLoss: Boolean = true): List<Frame> {
         val out = ArrayList<Frame>()
         val h = RdptWire.decodeShard(p, n) ?: return out
         if (h.session != session) return out
         if (!deliveryWindowStarted) { deliveryWindowStartUs = nowUs; deliveryWindowStarted = true }
+        // Count each UDP sequence once; retransmissions with new sequences are real wire bytes.
+        val seqSlot = (h.seq and 255L).toInt()
+        if (seenDeliverySeq[seqSlot] != h.seq) {
+            seenDeliverySeq[seqSlot] = h.seq
+            deliveredBytes = (deliveredBytes + h.len).coerceAtMost(0xFFFFFFFFL)
+        }
         if (countLoss) loss.add(h.seq)
         val frameId = if (!started) h.frame else next + wrapDiff(h.frame, next)
         if (!started) { started = true; next = frameId }
@@ -90,7 +98,6 @@ internal class RdptReceiver(private val session: Long) {
         if (!b.done && shards != null && shards[h.index] == null) {
             pf.lastUs = nowUs
             shards[h.index] = p.copyOfRange(RdptWire.SHARD_HEADER_SIZE, RdptWire.SHARD_HEADER_SIZE + h.len)
-            deliveredBytes = (deliveredBytes + h.len).coerceAtMost(0xFFFFFFFFL)
             if (++b.count >= h.k) complete(pf, b)
         }
         if (!pf.done && pf.blocks.all { it.done }) assemble(pf)
@@ -98,7 +105,7 @@ internal class RdptReceiver(private val session: Long) {
         return out
     }
     @Synchronized fun poll(nowUs: Long): List<Frame> = ArrayList<Frame>().also { deliver(nowUs, it) }
-    fun requireKey() { keyNeeded = true; recoveryNeeded = false; recoveryRequestedAt = 0L }
+    @Synchronized fun requireKey() { keyNeeded = true; recoveryNeeded = false; recoveryRequestedAt = 0L }
 
     @Synchronized fun feedback(nowUs: Long): RdptWire.Feedback {
         val c = loss.take()
@@ -115,14 +122,20 @@ internal class RdptReceiver(private val session: Long) {
             var id = next
             while (id < hi && nacks.size < RdptWire.MAX_NACKS) { if (!frames.containsKey(id)) nacks.add(RdptWire.Nack(id, RdptWire.WHOLE_FRAME, 0)); id++ }
         }
-        val duration = if (!deliveryWindowStarted) 0 else ((nowUs - deliveryWindowStartUs) / 1000L).coerceIn(0,65535).toInt()
+        val duration = if (!deliveryWindowStarted) 0 else ((nowUs - deliveryWindowStartUs) / 1000L).coerceIn(1,65535).toInt()
         val feedbackDeliveredBytes = if (deliveryEnabled) deliveredBytes else 0L
         val feedbackDuration = if (deliveryEnabled) duration else 0
         return RdptWire.Feedback(
             session, feedbackSeq++, c.received, c.lost, c.runs,
             keyNeeded, nacks, 0,
             rfiEnabled && recoveryNeeded && !keyNeeded && deliveredAny, rfiEnabled && deliveredAny && !keyNeeded, lastDelivered, deliveryEnabled, feedbackDeliveredBytes, feedbackDuration
-        ).also { deliveredBytes=0; deliveryWindowStartUs=nowUs; deliveryWindowStarted=true }
+        ).also {
+            if (deliveryEnabled) {
+                deliveredBytes = 0
+                deliveryWindowStartUs = nowUs
+                deliveryWindowStarted = true
+            }
+        }
     }
 
     private fun complete(pf: Pending, b: Block) {
@@ -140,8 +153,14 @@ internal class RdptReceiver(private val session: Long) {
         pf.blocks.forEach { it.data = null }
     }
     private fun isUseless(pf: Pending) = (keyNeeded && !pf.key) || (recoveryNeeded && !pf.key && !pf.recovery)
-    private fun effectiveStaleQueueMs(): Int = if (deliveryEnabled) (3*jitterMs+60).coerceIn(80,220) else STALE_QUEUE_MS
-    private fun isStale(pf: Pending) = deliveredAny && pf.done && !pf.key && !pf.recovery && queueDelayMs > effectiveStaleQueueMs()
+    private fun effectiveStaleQueueMs(): Int = if (deliveryEnabled) (3*jitterMs+120).coerceIn(140,320) else STALE_QUEUE_MS
+    private fun isStale(pf: Pending, nowUs: Long): Boolean {
+        if (!deliveredAny || !pf.done || pf.key || pf.recovery || queueDelayMs <= effectiveStaleQueueMs()) return false
+        if (!deliveryEnabled) return true
+        return staleQueueSinceUs != 0L &&
+            nowUs - staleQueueSinceUs >= 350_000L &&
+            (frames.size >= 4 || queueDelayMs > 400)
+    }
     private fun drop(id: Long) { frames.remove(id); next = id + 1 }
     private fun effectiveGiveUpUs(): Long =
         if (rfiEnabled && deliveredAny) ((rttMs * 2200.0).toLong() + 40_000L).coerceIn(120_000L, 450_000L) else GIVE_UP_US
@@ -154,6 +173,11 @@ internal class RdptReceiver(private val session: Long) {
         }
     }
     private fun deliver(nowUs: Long, out: MutableList<Frame>) {
+        if (queueDelayMs > effectiveStaleQueueMs()) {
+            if (staleQueueSinceUs == 0L) staleQueueSinceUs = nowUs
+        } else {
+            staleQueueSinceUs = 0L
+        }
         val limitUs = effectiveGiveUpUs()
         if (recoveryNeeded && !keyNeeded && recoveryRequestedAt > 0L && nowUs - recoveryRequestedAt > RFI_TIMEOUT_US) {
             requireKey()
@@ -164,7 +188,7 @@ internal class RdptReceiver(private val session: Long) {
             // An RFI frame is usable only with the reference we asked the encoder to keep.
             if ((pf == null || !pf.done || isUseless(pf)) && frames.isNotEmpty() && frames.lastKey() > next) {
                 val ready = frames.entries.firstOrNull { (_, candidate) ->
-                    candidate.done && !isStale(candidate) &&
+                    candidate.done && !isStale(candidate, nowUs) &&
                         (candidate.key || (recoveryNeeded && !keyNeeded && candidate.recovery))
                 }
                 if (ready != null) {
@@ -177,7 +201,7 @@ internal class RdptReceiver(private val session: Long) {
             if (pf != null) {
                 if (isUseless(pf)) { droppedFrames++; drop(next); continue }
                 if (pf.done) {
-                    if (isStale(pf)) {
+                    if (isStale(pf, nowUs)) {
                         requestRepair(nowUs)
                         droppedFrames++
                         drop(next)

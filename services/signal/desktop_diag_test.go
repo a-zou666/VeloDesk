@@ -259,3 +259,40 @@ func TestDesktopDiagnosticCorruptHistoryDoesNotBlockOtherPendingSessions(t *test
 		t.Fatal("corrupt evidence was removed")
 	}
 }
+
+func TestDesktopDiagnosticCorruptTelemetryIsQuarantined(t *testing.T) {
+	directory := t.TempDir()
+	path := filepath.Join(directory, "viewer-telemetry.json")
+	if err := os.WriteFile(path, []byte("{corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	u, err := newDesktopDiagnosticUploads(directory)
+	if err != nil {
+		t.Fatalf("corrupt viewer-telemetry.json should be quarantined, got err: %v", err)
+	}
+	if len(u.sessions) != 0 {
+		t.Fatalf("expected empty sessions after quarantine, got %d", len(u.sessions))
+	}
+	if _, err = os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("original corrupt viewer-telemetry.json still exists")
+	}
+	matches, _ := filepath.Glob(filepath.Join(directory, "viewer-telemetry.json*.corrupt"))
+	if len(matches) != 1 {
+		t.Fatalf("expected quarantined .corrupt file, got %v", matches)
+	}
+}
+
+func TestDesktopDiagnosticRetriesTransient503(t *testing.T) {
+	attempts := 0
+	req := func(method, path, body string) (int, string, error) {
+		attempts++
+		if attempts == 1 {
+			return 503, "busy", nil
+		}
+		return 200, `{"acceptedThrough":8}`, nil
+	}
+	code, resp, err := diagRequestWithRetry(req, "POST", "/v1/diag-log", "{}")
+	if err != nil || code != 200 || attempts != 2 || !strings.Contains(resp, "acceptedThrough") {
+		t.Fatalf("unexpected retry result: code=%d attempts=%d resp=%q err=%v", code, attempts, resp, err)
+	}
+}

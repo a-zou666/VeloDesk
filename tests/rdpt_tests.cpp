@@ -579,6 +579,40 @@ void policer_closed_loop() {
   CHECK(wireless.policer_cap() == 0 && wireless.rate() > 10000000);
 }
 
+void wifi_jitter_does_not_stale_complete_p_frames() {
+  Sender sender(0xCAFE);
+  Receiver receiver(0xCAFE, true);
+  receiver.set_delivery_enabled(true);
+  receiver.set_jitter_ms(40);
+  for (auto& p : sender.on_frame(0, 0, std::vector<uint8_t>(1200, 0x11), true, false))
+    receiver.on_packet(1000, p.data(), p.size());
+  size_t delivered = 0;
+  receiver.set_queue_delay_ms(220);
+  for (uint32_t id = 1; id <= 3; ++id) {
+    for (auto& p : sender.on_frame(int64_t(id) * 16667, id, std::vector<uint8_t>(1200, uint8_t(id)), false, false))
+      for (auto& frame : receiver.on_packet(220000 + int64_t(id) * 1000, p.data(), p.size()))
+        if (!frame.key) ++delivered;
+  }
+  CHECK(delivered == 3);
+  CHECK(receiver.dropped_frames() == 0);
+  CHECK(!receiver.recovery_needed() && !receiver.key_needed());
+
+  // A real backlog still recovers once high queueing persists and at least four
+  // complete P frames are waiting behind a stalled reference.
+  Sender congested(0xCAFF);
+  Receiver backed_up(0xCAFF, true);
+  for (auto& p : congested.on_frame(0, 0, std::vector<uint8_t>(1200, 1), true, false))
+    backed_up.on_packet(1000, p.data(), p.size());
+  auto stalled = congested.on_frame(16667, 1, std::vector<uint8_t>(5000, 2), false, false);
+  backed_up.set_queue_delay_ms(500);
+  if (!stalled.empty()) backed_up.on_packet(20000, stalled.front().data(), stalled.front().size());
+  for (uint32_t id = 2; id <= 5; ++id)
+    for (auto& p : congested.on_frame(int64_t(id) * 16667, id, std::vector<uint8_t>(1200, uint8_t(id)), false, false))
+      backed_up.on_packet(30000 + int64_t(id) * 1000, p.data(), p.size());
+  backed_up.poll(700000);
+  CHECK(backed_up.dropped_frames() >= 4 && backed_up.recovery_needed());
+}
+
 void rfi_recovery_and_dual_loss() {
   Feedback fb;
   fb.session = 0x11223344; fb.seq = 12; fb.has_ack = true; fb.ref_invalid = true; fb.ack_frame = 42;
@@ -808,6 +842,7 @@ int main(int argc, char** argv) {
   relay_wire();
   relay_url_parsing();
   rate_control();
+  wifi_jitter_does_not_stale_complete_p_frames();
   policer_closed_loop();
   rfi_recovery_and_dual_loss();
   vectors();

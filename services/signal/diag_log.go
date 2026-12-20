@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -22,11 +23,12 @@ import (
 )
 
 const (
-	diagRequestMax    = 64 << 10
-	diagSessionMax    = 96
-	diagDeviceNameMax = 80
-	diagCursorMax     = 8192
-	diagCursorFileMax = 2 << 20
+	diagRequestMax      = 64 << 10
+	diagSessionMax      = 96
+	diagDeviceNameMax   = 80
+	diagCursorMax       = 8192
+	diagCursorFileMax   = 2 << 20
+	diagDecompressedMax = 512 << 10
 )
 
 type diagEvent struct {
@@ -142,6 +144,7 @@ func (h *publicHub) diagLog(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPost:
 		if !admin && !(h.registry != nil && token != "" && h.registry.validLogin(token)) && !h.validDiagRoomToken(token) && !h.validDiagRoomToken(r.URL.Query().Get("token")) {
+			log.Printf("DIAG_REJECT status=%d reason=%s", http.StatusUnauthorized, "unauthorized")
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
@@ -149,12 +152,54 @@ func (h *publicHub) diagLog(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Diagnostic log storage unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, diagRequestMax))
+		encoding := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
+		if encoding != "" && encoding != "identity" && encoding != "gzip" {
+			log.Printf("DIAG_REJECT status=%d reason=%s", http.StatusUnsupportedMediaType, "content_encoding")
+			http.Error(w, "Unsupported content encoding", http.StatusUnsupportedMediaType)
+			return
+		}
+		var data []byte
+		var err error
+		if encoding == "gzip" {
+			compressed, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, diagRequestMax))
+			if readErr != nil {
+				var tooLarge *http.MaxBytesError
+				if errors.As(readErr, &tooLarge) {
+					log.Printf("DIAG_REJECT status=%d reason=%s", http.StatusRequestEntityTooLarge, "compressed_too_large")
+					http.Error(w, "Diagnostic log too large", http.StatusRequestEntityTooLarge)
+				} else {
+					log.Printf("DIAG_REJECT status=%d reason=%s", http.StatusBadRequest, "invalid_body")
+					http.Error(w, "Invalid diagnostic log", http.StatusBadRequest)
+				}
+				return
+			}
+			gz, gzipErr := gzip.NewReader(bytes.NewReader(compressed))
+			if gzipErr == nil {
+				data, err = io.ReadAll(io.LimitReader(gz, diagDecompressedMax+1))
+				if err == nil {
+					err = gz.Close()
+				}
+			}
+			if gzipErr != nil || err != nil {
+				log.Printf("DIAG_REJECT status=%d reason=%s", http.StatusBadRequest, "invalid_gzip")
+				http.Error(w, "Invalid diagnostic log", http.StatusBadRequest)
+				return
+			}
+			if len(data) > diagDecompressedMax {
+				log.Printf("DIAG_REJECT status=%d reason=%s", http.StatusRequestEntityTooLarge, "decompressed_too_large")
+				http.Error(w, "Diagnostic log too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+		} else {
+			data, err = io.ReadAll(http.MaxBytesReader(w, r.Body, diagRequestMax))
+		}
 		if err != nil {
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {
+				log.Printf("DIAG_REJECT status=%d reason=%s", http.StatusRequestEntityTooLarge, "body_too_large")
 				http.Error(w, "Diagnostic log too large", http.StatusRequestEntityTooLarge)
 			} else {
+				log.Printf("DIAG_REJECT status=%d reason=%s", http.StatusBadRequest, "invalid_body")
 				http.Error(w, "Invalid diagnostic log", http.StatusBadRequest)
 			}
 			return
@@ -162,12 +207,14 @@ func (h *publicHub) diagLog(w http.ResponseWriter, r *http.Request) {
 		var input diagUpload
 		trimmed := bytes.TrimSpace(data)
 		if len(trimmed) == 0 || trimmed[0] != '{' || !utf8.Valid(data) || json.Unmarshal(data, &input) != nil {
+			log.Printf("DIAG_REJECT status=%d reason=%s", http.StatusBadRequest, "invalid_json")
 			http.Error(w, "Invalid diagnostic log", http.StatusBadRequest)
 			return
 		}
 		now := time.Now().UTC()
 		records, modern, err := input.records(now)
 		if err != nil {
+			log.Printf("DIAG_REJECT status=%d reason=%s", http.StatusBadRequest, "invalid_payload")
 			http.Error(w, "Invalid diagnostic log", http.StatusBadRequest)
 			return
 		}
@@ -178,6 +225,7 @@ func (h *publicHub) diagLog(w http.ResponseWriter, r *http.Request) {
 		through, err := h.appendDiagRecords(records, stream, now)
 		if err != nil {
 			if errors.Is(err, errDiagCursorLimit) {
+				log.Printf("DIAG_REJECT status=%d reason=%s", http.StatusTooManyRequests, "cursor_limit")
 				http.Error(w, "Diagnostic session limit reached", http.StatusTooManyRequests)
 			} else {
 				log.Printf("DIAG_STORAGE_ERROR %v", err)
@@ -424,21 +472,47 @@ func (h *publicHub) appendDiagRecords(records []diagRecord, stream string, now t
 		h.diagCursors[stream] = cursor
 	}
 	if stream != "" || len(h.diagCursors) > 0 {
-		state, err := json.Marshal(h.diagCursors)
-		if err != nil {
-			return 0, err
-		}
-		if len(state) > diagCursorFileMax {
-			return 0, errDiagCursorLimit
-		}
-		if err := os.MkdirAll(filepath.Join(h.stateDir, "diag-logs"), 0755); err != nil {
-			return 0, err
-		}
-		if err := writeDiagAtomic(filepath.Join(h.stateDir, "diag-logs", "diag-cursors.json"), state); err != nil {
-			return 0, err
+		h.diagCursorDirty = true
+		if h.diagCursorLastFlush.IsZero() || now.Sub(h.diagCursorLastFlush) >= 5*time.Second {
+			if err := h.flushDiagCursorsLocked(now); err != nil {
+				return 0, err
+			}
 		}
 	}
 	return cursor.Through, nil
+}
+
+func (h *publicHub) flushDiagCursors(now ...time.Time) error {
+	diagLogMu.Lock()
+	defer diagLogMu.Unlock()
+	t := time.Now().UTC()
+	if len(now) > 0 {
+		t = now[0].UTC()
+	}
+	return h.flushDiagCursorsLocked(t)
+}
+
+func (h *publicHub) flushDiagCursorsLocked(now time.Time) error {
+	if !h.diagCursorDirty || h.stateDir == "" {
+		return nil
+	}
+	state, err := json.Marshal(h.diagCursors)
+	if err != nil {
+		return err
+	}
+	if len(state) > diagCursorFileMax {
+		return errDiagCursorLimit
+	}
+	dir := filepath.Join(h.stateDir, "diag-logs")
+	if err = os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	if err = writeDiagAtomic(filepath.Join(dir, "diag-cursors.json"), state); err != nil {
+		return err
+	}
+	h.diagCursorDirty = false
+	h.diagCursorLastFlush = now
+	return nil
 }
 
 func readDiagLogFiltered(dir string, maxLines int, now time.Time, filter diagFilter) (string, error) {

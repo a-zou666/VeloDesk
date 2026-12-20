@@ -6,6 +6,8 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.io.DataOutputStream
+import java.io.ByteArrayInputStream
+import java.util.zip.GZIPInputStream
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -23,6 +25,56 @@ class DiagnosticUploadTest {
     private fun stored(directory: File, capacity: Int = 1024): DiagnosticUploadQueue {
         val session = UUID.randomUUID().toString()
         return DiagnosticUploadQueue(device, "Test / Android 16", session, capacity, File(directory, session + ".queue"))
+    }
+
+    @Test fun gzipCompressesRepetitivePayloadAndLeavesShortTextUnchanged() {
+        val source = ("NET sample=1 ".repeat(100)).toByteArray(Charsets.UTF_8)
+        val (compressed, used) = gzipIfSmaller(source)
+        assertTrue(used)
+        assertArrayEquals(source, GZIPInputStream(ByteArrayInputStream(compressed)).readBytes())
+        val short = "NET x=1".toByteArray(Charsets.UTF_8)
+        assertFalse(gzipIfSmaller(short).second)
+        assertArrayEquals(short, gzipIfSmaller(short).first)
+    }
+
+    @Test fun corruptQueueIsDeletedAndDoesNotBlockHealthyQueue() {
+        val directory = temporary.newFolder()
+        val outbox = File(directory, "diagnostic-outbox").apply { mkdirs() }
+        File(outbox, "bad.queue").writeBytes(byteArrayOf(1, 2, 3))
+        val healthy = stored(outbox)
+        healthy.offer("NET healthy=1", 0)
+        DiagnosticUploadQueue.awaitPersistence()
+        val sent = mutableListOf<String>()
+        val result = ManualDiagnosticUpload.upload(directory, "https://example.test", "a".repeat(64), null, null, "token", device, "Android", "NET current=1") { json, _, _, _ -> sent += json; accepted(json) }
+        assertTrue(result.ok)
+        assertFalse(File(outbox, "bad.queue").exists())
+        assertTrue(sent.any { it.contains("DIAGNOSTICS_CORRUPT_SKIPPED") })
+        assertTrue(sent.any { it.contains("healthy=1") })
+        assertTrue(sent.any { it.contains("current=1") })
+    }
+
+    @Test fun manualUploadRetries503AndPersistsSnapshotAfterExhaustion() {
+        val directory = temporary.newFolder()
+        var attempts = 0
+        val success = ManualDiagnosticUpload.upload(directory, "https://example.test", "a".repeat(64), null, null, "token", device, "Android", "NET retry=1") { json, _, _, _ ->
+            attempts++; if (attempts < 2) 503 to "" else accepted(json)
+        }
+        assertTrue(success.ok)
+        assertEquals(2, attempts)
+        attempts = 0
+        val failed = ManualDiagnosticUpload.upload(directory, "https://example.test", "a".repeat(64), null, null, "token", device, "Android", "NET pending=1") { _, _, _, _ -> attempts++; 503 to "" }
+        assertFalse(failed.ok)
+        assertTrue(failed.message.contains("服务器暂不可用"))
+        assertEquals(3, attempts)
+        DiagnosticUploadQueue.awaitPersistence()
+        assertTrue(directory.resolve("diagnostic-outbox").walkTopDown().any { it.extension == "queue" })
+    }
+
+    @Test fun invalidPinAndCorruptMarkerPrivacyHaveClearMessages() {
+        val result = ManualDiagnosticUpload.upload(temporary.newFolder(), "https://example.test", "bad", null, null, "token", device, "Android", null) { _, _, _, _ -> accepted("{\"acceptedThrough\":1}") }
+        assertFalse(result.ok)
+        assertEquals("缺少或无效的服务器证书指纹", result.message)
+        assertNotNull(DiagnosticPrivacy.line("DIAGNOSTICS_CORRUPT_SKIPPED reason=IOException"))
     }
 
     @Test fun onlyMetadataCrossesBoundaryAndSensitiveValuesAreRemoved() {
@@ -81,7 +133,7 @@ class DiagnosticUploadTest {
         var count = 0
         while (queue.size() > 0) {
             val batch = queue.batch()!!
-            assertTrue(batch.events.size <= 80)
+            assertTrue(batch.events.size <= 200)
             assertTrue(batch.json.toByteArray(Charsets.UTF_8).size <= 48 * 1024)
             assertTrue(batch.json.contains("\\\"quoted\\\""))
             assertTrue(batch.json.contains("value=\\\\ "))
@@ -145,7 +197,7 @@ class DiagnosticUploadTest {
         val requests = AtomicInteger()
         val uploader = DiagnosticUploader(queue, { json -> requests.incrementAndGet(); accepted(json) }, { fail(it) }, intervalMs = 30_000)
         assertTrue(uploader.close(2000).get(3, TimeUnit.SECONDS))
-        assertEquals(3, requests.get())
+        assertEquals(1, requests.get())
         assertEquals(0, queue.size())
     }
 

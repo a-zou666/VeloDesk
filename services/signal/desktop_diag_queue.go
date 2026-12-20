@@ -53,37 +53,59 @@ func newDesktopDiagnosticUploads(directory string) (*desktopDiagnosticUploads, e
 		return nil, err
 	}
 	if len(data) > 2<<20 {
-		return nil, errors.New("viewer diagnostic spool exceeds limit")
+		_ = quarantineDiagFile(u.path)
+		log.Printf("ANOMALY_DIAG_CORRUPT source=viewer_telemetry reason=too_large")
+		return u, nil
 	}
 	if err = json.Unmarshal(data, &u.sessions); err != nil {
-		return nil, err
+		_ = quarantineDiagFile(u.path)
+		log.Printf("ANOMALY_DIAG_CORRUPT source=viewer_telemetry reason=invalid_json")
+		return u, nil
 	}
 	total := 0
 	for _, s := range u.sessions {
 		if len(s.Scope) != 64 || !diagnosticUUIDPattern.MatchString(s.Session) {
-			return nil, errors.New("invalid viewer diagnostic spool session")
+			_ = quarantineDiagFile(u.path)
+			log.Printf("ANOMALY_DIAG_CORRUPT source=viewer_telemetry reason=invalid_session")
+			return &desktopDiagnosticUploads{path: u.path, directory: directory, backoff: time.Second}, nil
 		}
 		if _, err = hex.DecodeString(s.Scope); err != nil {
-			return nil, err
+			_ = quarantineDiagFile(u.path)
+			log.Printf("ANOMALY_DIAG_CORRUPT source=viewer_telemetry reason=invalid_scope")
+			return &desktopDiagnosticUploads{path: u.path, directory: directory, backoff: time.Second}, nil
 		}
 		for i := 0; i < len(s.Events); i += 120 {
 			if err = validateDesktopDiagnosticEvents(s.Events[i:min(i+120, len(s.Events))]); err != nil {
-				return nil, err
+				_ = quarantineDiagFile(u.path)
+				log.Printf("ANOMALY_DIAG_CORRUPT source=viewer_telemetry reason=invalid_events")
+				return &desktopDiagnosticUploads{path: u.path, directory: directory, backoff: time.Second}, nil
 			}
 		}
 		var seq uint64
 		for _, event := range s.Events {
 			if event.Seq <= seq || event.Seq > s.LastSeq {
-				return nil, errors.New("invalid viewer diagnostic spool sequence")
+				_ = quarantineDiagFile(u.path)
+				log.Printf("ANOMALY_DIAG_CORRUPT source=viewer_telemetry reason=invalid_sequence")
+				return &desktopDiagnosticUploads{path: u.path, directory: directory, backoff: time.Second}, nil
 			}
 			seq = event.Seq
 		}
 		total += len(s.Events)
 	}
 	if total > desktopDiagnosticQueueLimit || len(u.sessions) > desktopDiagnosticQueueLimit+128 {
-		return nil, errors.New("viewer diagnostic spool exceeds queue limit")
+		_ = quarantineDiagFile(u.path)
+		log.Printf("ANOMALY_DIAG_CORRUPT source=viewer_telemetry reason=queue_limit")
+		return &desktopDiagnosticUploads{path: u.path, directory: directory, backoff: time.Second}, nil
 	}
 	return u, nil
+}
+
+func quarantineDiagFile(path string) error {
+	target := path + ".corrupt"
+	if _, err := os.Stat(target); err == nil {
+		target = fmt.Sprintf("%s.%d.corrupt", path, time.Now().UnixNano())
+	}
+	return os.Rename(path, target)
 }
 
 func (u *desktopDiagnosticUploads) saveLocked() error {

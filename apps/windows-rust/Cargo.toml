@@ -1,6 +1,6 @@
 [package]
 name = "rdpplus"
-version = "0.5.12-alpha"
+version = "0.5.13-alpha"
 edition = "2024"
 publish = false
 

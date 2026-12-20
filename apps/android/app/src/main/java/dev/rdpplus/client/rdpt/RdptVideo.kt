@@ -31,6 +31,7 @@ internal class RdptVideo(private val egl: EglBase.Context,
     private var answer: RdptControl.Answer? = null
     private var startedAt = 0L
     private var activeAt = 0L
+    @Volatile private var lastPacketMs = 0L
     private var lastStats: LongArray? = null
     private var anomalyStats: LongArray? = null
     private var lastAnomalyMs = 0L
@@ -80,6 +81,8 @@ internal class RdptVideo(private val egl: EglBase.Context,
         diagnostics.event("RDPT_STRICT sent")
         if (!send(offer)) stop("channel", false)
     }
+    fun isHealthy(nowMs: Long = android.os.SystemClock.elapsedRealtime(), maxIdleMs: Long = 2_500L): Boolean =
+        state == State.ACTIVE && (nowMs - lastPacketMs <= maxIdleMs || nowMs - lastFrameMs <= maxIdleMs)
     /** Text from the host on the RDPT channel (main thread). */
     fun control(text: String) {
         if (stopped) return
@@ -211,7 +214,7 @@ internal class RdptVideo(private val egl: EglBase.Context,
                 if (!send("rdpt-start")) stop("channel", false)
             }
         }
-        override fun frame(frame: RdptReceiver.Frame) { decoder?.submit(frame) }
+        override fun frame(frame: RdptReceiver.Frame) { lastPacketMs = android.os.SystemClock.elapsedRealtime(); decoder?.submit(frame) }
         override fun suspect(silentMs: Long) { main.post { markSuspect("silent", silentMs) } }
         override fun silent() { main.post { stop("silent", true) } }
 

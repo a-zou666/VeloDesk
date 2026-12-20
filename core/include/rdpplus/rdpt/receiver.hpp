@@ -57,7 +57,7 @@ class Receiver {
   static constexpr int64_t give_up_us = 250000;
   static constexpr int64_t rfi_timeout_us = 500000;
   static constexpr uint16_t stale_queue_ms = 180;
-  explicit Receiver(uint32_t session, bool rfi_enabled = false) : session_(session), rfi_enabled_(rfi_enabled) {}
+  explicit Receiver(uint32_t session, bool rfi_enabled = false) : session_(session), rfi_enabled_(rfi_enabled) { seen_delivery_seq_.fill(-1); }
   void set_rfi_enabled(bool enabled) { rfi_enabled_ = enabled; }
   void set_rtt_ms(double rtt_ms) { if (rtt_ms > 0) rtt_ms_ = rtt_ms; }
   void set_queue_delay_ms(uint16_t queue_ms) { queue_delay_ms_ = queue_ms; }
@@ -71,6 +71,12 @@ class Receiver {
     if (!h || h->session != session_) return out;
     if (count_loss) loss_.add(h->seq);
     if (!delivery_window_started_) { delivery_window_start_us_ = now_us; delivery_window_started_ = true; }
+    // Count each UDP sequence once; retransmissions with new sequences are real wire bytes.
+    const uint32_t seq_slot = h->seq & 255u;
+    if (seen_delivery_seq_[seq_slot] != int64_t(h->seq)) {
+      seen_delivery_seq_[seq_slot] = int64_t(h->seq);
+      delivered_bytes_window_ = uint32_t(std::min<uint64_t>(uint64_t(delivered_bytes_window_) + h->len, UINT32_MAX));
+    }
     if (!started_) { started_ = true; next_ = h->frame; }
     // A later P-frame can reach us before the startup key because of loss or reordering.
     // Until any frame is displayed, a complete older key is still the best recovery point.
@@ -93,7 +99,6 @@ class Receiver {
     if (!b.done && b.shards[h->index].empty()) {
       pf.last_us = now_us;
       b.shards[h->index].assign(p + shard_header_size, p + shard_header_size + h->len);
-      delivered_bytes_window_ += h->len;
       if (++b.count >= h->k) complete_block(pf, h->block);
     }
     if (!pf.done && std::all_of(pf.blocks.begin(), pf.blocks.end(), [](const Block& x) { return x.done; })) assemble(pf);
@@ -144,7 +149,7 @@ class Receiver {
   uint64_t t1_dropped() const { return t1_dropped_; }
   uint16_t queue_delay_ms() const { return queue_delay_ms_; }
   uint16_t effective_stale_queue_ms() const {
-    return delivery_enabled_ ? uint16_t(std::clamp(3 * jitter_ms_ + 60, 80, 220)) : stale_queue_ms;
+    return delivery_enabled_ ? uint16_t(std::clamp(3 * jitter_ms_ + 120, 140, 320)) : stale_queue_ms;
   }
 
  private:
@@ -185,12 +190,19 @@ class Receiver {
   bool is_useless(const Pending& pf) const {
     return (need_key_ && !pf.key) || (need_recovery_ && !pf.key && !pf.recovery);
   }
-  bool is_stale(const Pending& pf) const {
+  bool is_stale(const Pending& pf, int64_t now_us) const {
     // Independent recovery points must remain deliverable even when the queue is deep.
     if (pf.key || pf.recovery) return false;
     // Keep startup capable of displaying its first complete key frame. There is no prior image
     // to preserve and its first shards may be spread over several pacing intervals.
-    return delivered_any_ && pf.done && queue_delay_ms_ > effective_stale_queue_ms();
+    if (!delivered_any_ || !pf.done || queue_delay_ms_ <= effective_stale_queue_ms())
+      return false;
+    if (!delivery_enabled_) return true;
+    // Short Wi-Fi spikes in modern delivery mode should drain complete frames.
+    // Stale recovery triggers only after sustained buildup indicates real congestion.
+    return stale_queue_since_us_ != 0 &&
+        now_us - stale_queue_since_us_ >= 350000 &&
+        (frames_.size() >= 4 || queue_delay_ms_ > 400);
   }
   void drop(uint32_t id) { frames_.erase(id); next_ = id + 1; }
   int64_t effective_give_up_us() const {
@@ -207,6 +219,11 @@ class Receiver {
     }
   }
   void deliver(int64_t now_us, std::vector<Frame>& out) {
+    if (queue_delay_ms_ > effective_stale_queue_ms()) {
+      if (stale_queue_since_us_ == 0) stale_queue_since_us_ = now_us;
+    } else {
+      stale_queue_since_us_ = 0;
+    }
     const int64_t limit_us = effective_give_up_us();
     if (need_recovery_ && !need_key_ && recovery_requested_at_ > 0 && now_us - recovery_requested_at_ > rfi_timeout_us) {
       need_key_ = true;
@@ -232,7 +249,7 @@ class Receiver {
       // Normal delta frames still wait for their references or the normal recovery deadline.
       if (it == frames_.end() || !it->second.done || is_useless(it->second)) {
         auto usable = std::find_if(frames_.upper_bound(next_), frames_.end(), [&](const auto& entry) {
-          return entry.second.done && !is_stale(entry.second) &&
+          return entry.second.done && !is_stale(entry.second, now_us) &&
                  (entry.second.key || (need_recovery_ && entry.second.recovery));
         });
         if (usable != frames_.end()) {
@@ -246,7 +263,7 @@ class Receiver {
         auto& pf = it->second;
         if (is_useless(pf)) { ++dropped_; drop(next_); continue; }
         if (pf.done) {
-          if (is_stale(pf)) {
+          if (is_stale(pf, now_us)) {
             request_repair(now_us);
             ++dropped_;
             drop(next_);
@@ -284,10 +301,12 @@ class Receiver {
   int jitter_ms_ = 0;
   double rtt_ms_ = 60.0;
   int64_t recovery_requested_at_ = 0, delivery_window_start_us_ = 0;
+  int64_t stale_queue_since_us_ = 0;
   std::map<uint32_t, Pending> frames_;
   LossWindow loss_;
   uint16_t queue_delay_ms_ = 0;
   uint64_t recovered_ = 0, dropped_ = 0, t1_dropped_ = 0;
   uint32_t delivered_bytes_window_ = 0;
+  std::array<int64_t, 256> seen_delivery_seq_;
 };
 }  // namespace rdpplus::rdpt

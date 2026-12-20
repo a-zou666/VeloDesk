@@ -265,12 +265,12 @@ void droppable_t1_skip_and_delivery_windows() {
 void jitter_adapts_stale_queue_threshold() {
   Receiver receiver(7);
   receiver.set_delivery_enabled(true);
-  for (const auto& sample : {std::pair{0, 80}, std::pair{20, 120}, std::pair{40, 180}}) {
+  for (const auto& sample : {std::pair{0, 140}, std::pair{20, 180}, std::pair{40, 240}}) {
     receiver.set_jitter_ms(sample.first);
     CHECK(receiver.effective_stale_queue_ms() == sample.second);
   }
   receiver.set_jitter_ms(100);
-  CHECK(receiver.effective_stale_queue_ms() == 220);
+  CHECK(receiver.effective_stale_queue_ms() == 320);
 }
 }
 int main() {

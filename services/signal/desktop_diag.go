@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -13,6 +15,39 @@ import (
 	"strings"
 	"time"
 )
+
+func diagRequestWithRetry(req desktopDiagnosticRequest, method, path, body string) (int, string, error) {
+	var (
+		code int
+		resp string
+		err  error
+	)
+	for attempt := 0; attempt < 3; attempt++ {
+		code, resp, err = req(method, path, body)
+		if err == nil && code != 429 && (code < 500 || code > 599) {
+			return code, resp, nil
+		}
+		if attempt < 2 {
+			time.Sleep(time.Duration(attempt*800+400) * time.Millisecond)
+		}
+	}
+	return code, resp, err
+}
+
+func gzipJSONPayload(body []byte) ([]byte, bool) {
+	if len(body) < 512 {
+		return body, false
+	}
+	var out bytes.Buffer
+	gz := gzip.NewWriter(&out)
+	if _, err := gz.Write(body); err != nil {
+		return body, false
+	}
+	if err := gz.Close(); err != nil || out.Len() >= len(body) {
+		return body, false
+	}
+	return out.Bytes(), true
+}
 
 var diagnosticUUIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
@@ -228,10 +263,22 @@ func (d *desktopBridge) uploadDiagnosticsNow() (int, error) {
 	contexts := map[string]desktopDiagnosticRequest{}
 	if remote != nil && profile.Token != "" {
 		token := profile.Token
-		contexts[diagnosticServerScope(remote)] = func(method, path, body string) (int, string, error) { return remote.request(method, path, token, body) }
+		rawReq := func(method, path, body string) (int, string, error) {
+			payload, zipped := gzipJSONPayload([]byte(body))
+			if zipped {
+				return remote.requestEncoding(method, path, token, string(payload), "gzip")
+			}
+			return remote.request(method, path, token, body)
+		}
+		contexts[diagnosticServerScope(remote)] = func(method, path, body string) (int, string, error) {
+			return diagRequestWithRetry(rawReq, method, path, body)
+		}
 	}
 	for _, pair := range pairs {
-		contexts[diagnosticServerScope(pair.remote)] = pair.request
+		pairReq := pair.request
+		contexts[diagnosticServerScope(pair.remote)] = func(method, path, body string) (int, string, error) {
+			return diagRequestWithRetry(pairReq, method, path, body)
+		}
 	}
 	if len(contexts) == 0 {
 		return 0, errors.New("no active account or room token for diagnostics")

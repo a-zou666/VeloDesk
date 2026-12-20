@@ -13,6 +13,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -25,7 +26,7 @@ import javax.net.ssl.*
 
 /** Only connection metadata may cross the diagnostic upload boundary. */
 internal object DiagnosticPrivacy {
-    private val permitted = Regex("""^(?:RDPT_[A-Z_]+|MEDIA(?:_[A-Z_]+)?|DROP|WIFI|NET(?:_[A-Z_]+)?|ICE(?:_[A-Z_]+)?|PEER(?:_[A-Z_]+)?|CONNECT(?:_[A-Z_]+)?|SIGNAL(?:ING|_[A-Z_]+)?|GATHERING|MODE|VIDEO(?:_[A-Z_]+)?|AUTO_RECONNECT(?:_[A-Z_]+)?|CLOSE(?:_[A-Z_]+)?|END_REASON|INPUT_CONGESTED|INPUT_PATH_CLOSED|HEARTBEAT_STALL|MAIN_STALL(?:_[A-Z_]+)?|NETWORK_CAP|SESSION_(?:OPEN|FAILURE|CLOSED)|HTTP|TREND|ANOMALY_[A-Z_]+|RENDERER|AUDIO_[A-Z_]+|DISPLAY(?:_[A-Z_]+)?|DIAGNOSTICS_DROPPED)(?:\s|$)""")
+    private val permitted = Regex("""^(?:RDPT_[A-Z_]+|MEDIA(?:_[A-Z_]+)?|DROP|WIFI|NET(?:_[A-Z_]+)?|ICE(?:_[A-Z_]+)?|PEER(?:_[A-Z_]+)?|CONNECT(?:_[A-Z_]+)?|SIGNAL(?:ING|_[A-Z_]+)?|GATHERING|MODE|VIDEO(?:_[A-Z_]+)?|AUTO_RECONNECT(?:_[A-Z_]+)?|CLOSE(?:_[A-Z_]+)?|END_REASON|INPUT_CONGESTED|INPUT_PATH_CLOSED|HEARTBEAT_STALL|MAIN_STALL(?:_[A-Z_]+)?|NETWORK_CAP|SESSION_(?:OPEN|FAILURE|CLOSED)|HTTP|TREND|ANOMALY_[A-Z_]+|RENDERER|AUDIO_[A-Z_]+|DISPLAY(?:_[A-Z_]+)?|DIAGNOSTICS_[A-Z_]+)(?:\s|$)""")
     private val url = Regex("""(?i)(?:https?|rdpplus)://[^\s]+""")
     private val mac = Regex("""(?i)(?<![0-9a-f])(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?![0-9a-f])""")
     private val privateField = Regex("""(?i)\b(password|passwd|token|secret|credential|authorization|api[_-]?key|key|pwd|ufrag|room|ssid|bssid|session(?:_?id)?|peer(?:_?id)?|candidate(?:_?id)?|username|text|clipboard|payload|sdp|link|url|mac|address|ip)\b\s*([=:])\s*("[^"]*"|'[^']*'|[^\s,;]+)""")
@@ -50,6 +51,14 @@ internal object DiagnosticPrivacy {
 
 internal data class DiagnosticEvent(val seq: Long, val at: String, val line: String)
 internal data class DiagnosticBatch(val events: List<DiagnosticEvent>, val json: String)
+
+internal fun gzipIfSmaller(utf8Bytes: ByteArray): Pair<ByteArray, Boolean> {
+    if (utf8Bytes.size < 256) return utf8Bytes to false
+    val output = ByteArrayOutputStream()
+    java.util.zip.GZIPOutputStream(output).use { it.write(utf8Bytes) }
+    val compressed = output.toByteArray()
+    return if (compressed.size < utf8Bytes.size) compressed to true else utf8Bytes to false
+}
 
 /** A failed batch stays at the head and is retried with the same sequence numbers. */
 internal class DiagnosticUploadQueue(
@@ -82,7 +91,7 @@ internal class DiagnosticUploadQueue(
         changed()
         return true
     }
-    @Synchronized fun batch(maxEvents: Int = 80): DiagnosticBatch? {
+    @Synchronized fun batch(maxEvents: Int = 200): DiagnosticBatch? {
         if (pending.isEmpty() && dropped == 0L) return null
         val selected = ArrayList<DiagnosticEvent>()
         var json = ""
@@ -243,7 +252,8 @@ internal class DiagnosticUploader(
     private val failure: (String) -> Unit,
     private val intervalMs: Long = 5000L,
     private val retryBaseMs: Long = 1000L,
-    private val historyDirectory: File? = null
+    private val historyDirectory: File? = null,
+    private val onPendingRemaining: () -> Unit = {}
 ) {
     private val executor = Executors.newSingleThreadScheduledExecutor { task -> Thread(task, "diagnostics-upload").apply { isDaemon = true } }
     private val lock = Any()
@@ -291,7 +301,9 @@ internal class DiagnosticUploader(
         }
         try { DiagnosticUploadQueue.awaitPersistence() }
         catch (error: Exception) { failure("DIAGNOSTICS_STORAGE_WAIT_ERROR type=" + error.javaClass.simpleName) }
+        val remaining = pendingCount()
         synchronized(lock) { completion.complete(success); scheduled?.cancel(false); scheduled = null; executor.shutdown() }
+        if (!success && remaining > 0) onPendingRemaining()
         synchronized(OUTBOX_LOCK) { ACTIVE_OUTBOX_FILES.removeAll(queues.orEmpty().mapNotNull { it.storagePath() }.toSet()) }
     }
     private fun upload() {
@@ -352,8 +364,11 @@ object ManualDiagnosticUpload {
     private val uploading = AtomicBoolean(false)
     fun uploadNow(context: Context, serverUrl: String, pin: String, roomToken: String? = null,
                   room: String? = null, loginToken: String? = null, deviceId: String? = null,
-                  deviceName: String? = null, currentSnapshot: String? = null): ManualUploadResult =
-        upload(context, serverUrl, pin, roomToken, room, loginToken, deviceId, deviceName, currentSnapshot) { json, auth, targetRoom, base -> sendHttps(json, auth, targetRoom, base, pin) }
+                  deviceName: String? = null, currentSnapshot: String? = null): ManualUploadResult {
+        val result = upload(context, serverUrl, pin, roomToken, room, loginToken, deviceId, deviceName, currentSnapshot) { json, auth, targetRoom, base -> sendHttps(json, auth, targetRoom, base, pin) }
+        if (!result.ok && result.message.contains("后台补传")) DiagnosticUploadJobService.schedule(context)
+        return result
+    }
 
     internal fun upload(context: Context, serverUrl: String, pin: String, roomToken: String?, room: String?,
                         loginToken: String?, deviceId: String?, deviceName: String?, currentSnapshot: String?,
@@ -373,28 +388,46 @@ object ManualDiagnosticUpload {
                         send: (String, String?, String?, String) -> Pair<Int, String>): ManualUploadResult {
         var count = 0
         return try {
-            require(pin.matches(Regex("[a-fA-F0-9]{64}")))
+            if (!pin.matches(Regex("[a-fA-F0-9]{64}"))) return ManualUploadResult(false, count, "缺少或无效的服务器证书指纹")
             val token = loginToken?.takeIf { it.isNotBlank() }
             if (roomToken.isNullOrBlank() && token.isNullOrBlank()) return ManualUploadResult(false, count, "请先登录账号或连接服务器")
             synchronized(DiagnosticUploader.OUTBOX_LOCK) {
                 val root = File(filesDir, "diagnostic-outbox")
                 val queues = mutableListOf<DiagnosticUploadQueue>()
                 if (root.exists()) root.walkTopDown().filter { it.isFile && it.extension == "queue" && it.absolutePath !in DiagnosticUploader.ACTIVE_OUTBOX_FILES }.forEach { file ->
-                    queues.add(DiagnosticUploadQueue.restore(file) {})
+                    try { queues.add(DiagnosticUploadQueue.restore(file) {}) }
+                    catch (error: Exception) {
+                        if (!file.delete()) android.util.Log.e("VeloDeskDiagnostics", "无法删除损坏队列: ${file.absolutePath}", error)
+                        val marker = DiagnosticUploadQueue(deviceId ?: UUID.randomUUID().toString(), deviceName ?: "Android")
+                        marker.offer("DIAGNOSTICS_CORRUPT_SKIPPED reason=${error.javaClass.simpleName}", System.currentTimeMillis())
+                        queues.add(marker)
+                    }
                 }
-                val snapshotQueue = DiagnosticUploadQueue(deviceId ?: UUID.randomUUID().toString(), deviceName ?: "Android")
+                val scopeKey = serverUrl.trimEnd('/').removePrefix("https://").removePrefix("http://") + "|" + pin.lowercase(java.util.Locale.ROOT)
+                val scope = sha256(scopeKey)
+                val scopeDirectory = File(root, scope).also { it.mkdirs() }
+                val snapshotSession = UUID.randomUUID().toString()
+                val snapshotQueue = DiagnosticUploadQueue(deviceId ?: UUID.randomUUID().toString(), deviceName ?: "Android", snapshotSession, storage = File(scopeDirectory, "$snapshotSession.queue"))
                 currentSnapshot.orEmpty().lineSequence().take(10000).forEach { snapshotQueue.offer(it, System.currentTimeMillis()) }
                 if (snapshotQueue.size() > 0) queues.add(snapshotQueue)
                 for (queue in queues) while (queue.size() > 0) {
-                    val batch = queue.batch(60) ?: break
-                    var (status, body) = if (!roomToken.isNullOrBlank() && !room.isNullOrBlank()) send(batch.json, roomToken, room, serverUrl)
-                        else 401 to ""
+                    val batch = queue.batch(200) ?: break
+                    var (status, body) = if (!roomToken.isNullOrBlank() && !room.isNullOrBlank()) sendWithRetry(batch.json, roomToken, room, serverUrl, send) else 401 to ""
                     if (status == 401 || status == 403) {
                         if (token.isNullOrBlank()) return@synchronized ManualUploadResult(false, count, "请先登录账号或连接服务器")
-                        val fallback = send(batch.json, token, null, serverUrl)
+                        val fallback = sendWithRetry(batch.json, token, null, serverUrl, send)
                         status = fallback.first; body = fallback.second
                     }
-                    if (status !in 200..299) return@synchronized ManualUploadResult(false, count, "上传失败（HTTP $status）")
+                    if (status !in 200..299) {
+                        val message = when {
+                            status == 429 -> "服务器请求过于频繁（HTTP 429），已加入后台补传队列"
+                            status in 500..599 -> "服务器暂不可用（HTTP $status），已加入后台补传队列"
+                            status == 401 || status == 403 -> "登录已过期，请重新登录"
+                            else -> "上传失败（HTTP $status）"
+                        }
+                        DiagnosticUploadQueue.awaitPersistence()
+                        return@synchronized ManualUploadResult(false, count, message)
+                    }
                     val ack = DiagnosticUploader.acknowledgedThrough(body)
                     if (ack == null || ack < batch.events.last().seq) return@synchronized ManualUploadResult(false, count, "上传失败（服务器确认无效）")
                     count += batch.events.size
@@ -402,9 +435,29 @@ object ManualDiagnosticUpload {
                 }
                 ManualUploadResult(true, count, "已上传 $count 条日志")
             }
-        } catch (error: Exception) { ManualUploadResult(false, count, "上传失败（${error.message ?: error.javaClass.simpleName}）") }
+        } catch (error: Exception) {
+            runCatching { DiagnosticUploadQueue.awaitPersistence() }
+            val message = if (error is IOException || error is java.net.SocketTimeoutException || error.cause is IOException) "网络连接超时，已加入后台补传队列" else (error.message ?: error.javaClass.simpleName)
+            ManualUploadResult(false, count, if (message.contains("已加入后台")) message else "上传失败（$message）")
+        }
     }
+
+    private fun sendWithRetry(json: String, auth: String, room: String?, serverUrl: String,
+                              send: (String, String?, String?, String) -> Pair<Int, String>): Pair<Int, String> {
+        var last: Pair<Int, String> = 599 to ""
+        repeat(3) { attempt ->
+            try {
+                last = send(json, auth, room, serverUrl)
+                if (last.first !in 500..599 && last.first != 429) return last
+            } catch (error: IOException) { if (attempt == 2) throw error }
+            if (attempt < 2) Thread.sleep(if (attempt == 0) 400L else 1200L)
+        }
+        return last
+    }
+    private fun sha256(value: String): String = java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+
     private fun sendHttps(json: String, auth: String?, room: String?, serverUrl: String, pin: String): Pair<Int, String> {
+        if (!pin.matches(Regex("[a-fA-F0-9]{64}"))) throw IllegalArgumentException("缺少或无效的服务器证书指纹")
         val expected = pin.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         val trust = object : X509TrustManager {
             override fun getAcceptedIssuers() = emptyArray<X509Certificate>()
@@ -412,7 +465,7 @@ object ManualDiagnosticUpload {
             override fun checkServerTrusted(chain: Array<X509Certificate>?, type: String?) {
                 val cert = chain?.firstOrNull() ?: error("缺少服务器证书")
                 cert.checkValidity()
-                require(java.security.MessageDigest.isEqual(expected, java.security.MessageDigest.getInstance("SHA-256").digest(cert.encoded))) { "服务器证书不匹配" }
+                if (!java.security.MessageDigest.isEqual(expected, java.security.MessageDigest.getInstance("SHA-256").digest(cert.encoded))) throw SSLPeerUnverifiedException("服务器证书不匹配")
             }
         }
         val ssl = SSLContext.getInstance("TLS").apply { init(null, arrayOf<TrustManager>(trust), SecureRandom()) }
@@ -422,9 +475,12 @@ object ManualDiagnosticUpload {
         connection.hostnameVerifier = HostnameVerifier { _, _ -> true }
         connection.connectTimeout = 8000; connection.readTimeout = 12000; connection.instanceFollowRedirects = false
         connection.requestMethod = "POST"; connection.setRequestProperty("Authorization", "Bearer $auth")
-        connection.setRequestProperty("Content-Type", "application/json"); connection.doOutput = true
+        val (payload, compressed) = gzipIfSmaller(json.toByteArray(Charsets.UTF_8))
+        connection.setRequestProperty("Content-Type", "application/json")
+        if (compressed) connection.setRequestProperty("Content-Encoding", "gzip")
+        connection.doOutput = true
         try {
-            connection.outputStream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+            connection.outputStream.use { it.write(payload) }
             val status = connection.responseCode
             val input = if (status in 200..299) connection.inputStream else connection.errorStream
             val body = input?.bufferedReader(Charsets.UTF_8)?.use { it.readText().take(262144) }.orEmpty()

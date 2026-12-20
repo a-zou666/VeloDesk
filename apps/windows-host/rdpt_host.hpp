@@ -154,6 +154,25 @@ inline std::pair<int, int> resolution_floor_for_source(int width, int height, Re
           std::min(source_even_height, even_ceil(double(height) * scale))};
 }
 
+inline std::pair<int, int> quantize_emergency_resolution(int width, int height, int source_width, int source_height) {
+  if (width < 2 || height < 2 || source_width < 2 || source_height < 2) return {width, height};
+  const auto source = fit_even_resolution(source_width, source_height, source_width, source_height);
+  const double source_long = std::max(source.first, source.second);
+  const double desired_long = std::min(source_long, double(std::max(width, height)));
+  constexpr int tiers[] = {1280, 960, 800, 640};
+  double snapped_long = source_long;
+  bool tier_found = false;
+  for (const int tier : tiers) {
+    if (tier <= desired_long) { snapped_long = std::min(source_long, double(tier)); tier_found = true; break; }
+  }
+  if (!tier_found) snapped_long = std::min(source_long, desired_long);
+  const auto floor = resolution_floor_for_source(source.first, source.second, ResolutionFloor{640, 400});
+  const double scale = std::min(1.0, snapped_long / source_long);
+  const int out_width = std::clamp(int(double(source.first) * scale) & ~1, floor.first, source.first);
+  const int out_height = std::clamp(int(double(source.second) * scale) & ~1, floor.second, source.second);
+  return {out_width, out_height};
+}
+
 template <typename SizeAtLevel>
 inline int maximum_scale_level_at_resolution_floor(int source_width, int source_height, ResolutionFloor configured_floor,
                                                     int max_width, int max_height, int level_count,
@@ -390,6 +409,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
   }
   bool streaming() const { return streaming_; }
   uint32_t rate_bps() { return current_rate(); }
+  std::string rate_state() { std::lock_guard lock(sender_mutex_); return rate_.state(); }
   bool failed() const { return failed_; }
   bool software_fallback() const { return mf_hw_fallback_.load(); }
   // Relay startup has an 8 s deadline. Once streaming, keep the same relay during
@@ -559,7 +579,25 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       apply_path_cap(now);
       const int w = frame->width(), h = frame->height();
       const uint32_t target = encoder_rate(now);
-      if (target < 1200000) {
+      std::string rate_state_now;
+      bool rate_provisional;
+      const bool rate_probing_up = [&] {
+        std::lock_guard lock(sender_mutex_);
+        rate_state_now = rate_.state();
+        rate_provisional = rate_.policer_probe_active();
+        return rate_.policer_probe_up();
+      }();
+      const bool low_rate_floor = target < 2000000u && (w * int64_t(h) > 900000);
+      // Ordinary probes must settle before rebuilding the encoder. At the 10 FPS
+      // bitrate floor, a large source already needs emergency scaling to drain.
+      if ((!rate_provisional && rate_state_now == "policer_cap") ||
+          (low_rate_floor && (!rate_provisional || target < 800000))) {
+        if (!policer_scale_since_us_) policer_scale_since_us_ = now;
+      } else {
+        policer_scale_since_us_ = 0;
+      }
+      const bool policer_scale_active = policer_scale_since_us_ && now - policer_scale_since_us_ >= 400000;
+      if (target < 1200000 && !rate_provisional) {
         dip_min_rate_bps_ = dip_min_rate_bps_ ? std::min(dip_min_rate_bps_, target) : target;
       }
       if (target < 800000 && (!last_low_rate_log_us_ || now - last_low_rate_log_us_ >= 5000000)) {
@@ -569,6 +607,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       // Clarity-first degradation: lower FPS before starving per-frame bits into mosaic.
       const double clarity_bpp = (negotiated_.hevc && nvenc_ && nvenc_->is_hevc()) ? 0.017 : 0.028;
       int max_fps = use_nvenc_ ? fps_ : std::min(fps_, mf_hw_fallback_.load() ? 30 : 60);
+      if (policer_scale_active) max_fps = std::min(max_fps, 30);
       if (mf_ && mf_->is_software()) max_fps = std::min(max_fps, mf_->recommended_fps_cap());
       int enc_w = w, enc_h = h;
       if (mf_hw_fallback_.load() && (enc_w > 1280 || enc_h > 720)) {
@@ -603,7 +642,14 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       // Keeping the source resolution here makes each IDR too large for a weak path
       // to assemble before the receiver deadline and adds more frames behind it.
       const double resolution_bpp = rdpt_host_detail::clarity_bpp_for_queue(clarity_bpp, queue_ms_.load());
-      const auto budget_size = rdpt_host_detail::adapt_resolution(enc_w, enc_h, target, eff_fps, resolution_bpp, min_resolution_);
+      const auto emergency_floor = policer_scale_active
+          ? rdpt_host_detail::ResolutionFloor{640, 400} : min_resolution_;
+      auto budget_size = rdpt_host_detail::adapt_resolution(enc_w, enc_h, target, eff_fps, resolution_bpp, emergency_floor);
+      if (policer_scale_active) {
+        const auto quantized = rdpt_host_detail::quantize_emergency_resolution(budget_size.first, budget_size.second, enc_w, enc_h);
+        budget_size.first = quantized.first; budget_size.second = quantized.second;
+        budget_size.at_floor = budget_size.first == budget_size.floor_width && budget_size.second == budget_size.floor_height;
+      }
       floor_width_ = budget_size.floor_width;
       floor_height_ = budget_size.floor_height;
       const bool source_changed = source_width_ != enc_w || source_height_ != enc_h;
@@ -611,18 +657,27 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       if (!source_changed && width_ > 0 && height_ > 0 && (budget_size.first != width_ || budget_size.second != height_)) {
         const double budget_pixels = double(target) / (resolution_bpp * eff_fps);
         const double applied_pixels = double(width_) * height_;
-        const bool reducing = double(budget_size.first) * budget_size.second < applied_pixels;
+        const double target_pixels = double(budget_size.first) * budget_size.second;
+        const bool reducing = target_pixels < applied_pixels;
         const bool sustained = reducing ? budget_pixels <= applied_pixels * 0.85
-                                        : budget_pixels >= applied_pixels * 1.35 ||
-                                          (budget_size.first == enc_w && budget_size.second == enc_h);
+                                        : !rate_provisional && !rate_probing_up && queue_ms_.load() < 25 &&
+                                          (budget_pixels >= applied_pixels * 1.35 ||
+                                           (budget_size.first == enc_w && budget_size.second == enc_h));
         auto& since = reducing ? resolution_pressure_since_us_ : resolution_recovery_since_us_;
         (reducing ? resolution_recovery_since_us_ : resolution_pressure_since_us_) = 0;
         if (sustained) {
           if (!since) since = now;
           const bool severe = reducing && budget_pixels < applied_pixels * 0.45 && queue_ms_.load() >= 120;
-          const int64_t hold_us = rdpt_host_detail::resolution_hold_us(severe, reducing, queue_ms_.load());
+          const int64_t hold_us = policer_scale_active && reducing ? 0 :
+              rdpt_host_detail::resolution_hold_us(severe, reducing, queue_ms_.load());
           // Keep pressure latched across pacing skips until the encoder has actually resized.
-          if (now - since >= hold_us) { enc_w = budget_size.first; enc_h = budget_size.second; }
+          const bool tiny_wobble = std::abs(double(budget_size.first) * budget_size.second - applied_pixels) < applied_pixels * 0.10 &&
+                                   !(budget_size.first == enc_w && budget_size.second == enc_h);
+          // Cooldown blocks another resize; it must never bypass the pressure
+          // and recovery guards. Emergency downscaling still reacts immediately.
+          const bool resize_ready = !last_resize_us_ || now - last_resize_us_ >= 2000000;
+          const bool emergency_reduce = policer_scale_active && reducing;
+          if ((resize_ready || emergency_reduce) && now - since >= hold_us && !tiny_wobble) { enc_w = budget_size.first; enc_h = budget_size.second; }
           else { enc_w = width_; enc_h = height_; }
         } else {
           since = 0; enc_w = width_; enc_h = height_;
@@ -658,6 +713,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         rdpt_host_detail::write_local_log("ANOMALY_CONGESTION_FLUSH debt_ms=" + std::to_string(debt / 1000));
       }
       if (!encoder_ || enc_w != width_ || enc_h != height_) {
+        const bool resizing_existing_encoder = encoder_ && width_ > 0 && height_ > 0;
         nvenc_ = nullptr;
         mf_ = nullptr;
         encoder_.reset();
@@ -708,13 +764,14 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         }
         encoder_->RegisterEncodeCompleteCallback(this);
         width_ = enc_w; height_ = enc_h; applied_ = 0; applied_fps_ = 0; force_key_ = true;
+        if (resizing_existing_encoder) last_resize_us_ = now;
         resolution_pressure_since_us_ = resolution_recovery_since_us_ = 0;
       }
       resolution_floor_hit_ = budget_size.at_floor && width_ == budget_size.first && height_ == budget_size.second;
       resolution_floor_pressure_ = budget_size.at_floor;
-      const bool rate_changed = target > applied_ / 100 * 108 || target < applied_ / 100 * 92;
+      const bool rate_changed = uint64_t(target) * 100 > uint64_t(applied_) * 108 || uint64_t(target) * 100 < uint64_t(applied_) * 92;
       if (!applied_ || eff_fps != applied_fps_ ||
-          (rate_changed && (target < applied_ * 0.75 || now - last_rate_update_us_ >= 250000))) {
+          (rate_state_now == "policer_cap" || (rate_changed && (target < applied_ * 0.75 || now - last_rate_update_us_ >= 250000)))) {
         webrtc::VideoBitrateAllocation allocation; allocation.SetBitrate(0, 0, target);
         encoder_->SetRates(webrtc::VideoEncoder::RateControlParameters(allocation, double(eff_fps)));
         applied_ = target;
@@ -863,6 +920,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
     refine_until_us_ = 0;
     refine_frame_.reset();
     resolution_pressure_since_us_ = resolution_recovery_since_us_ = 0;
+    last_resize_us_ = 0;
     dip_min_rate_bps_ = 0;
     {
       std::lock_guard lock(sender_mutex_);
@@ -939,6 +997,8 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
   uint64_t idle_skips_ = 0, backpressure_skips_ = 0;
   int source_width_ = 0, source_height_ = 0;
   int64_t resolution_pressure_since_us_ = 0, resolution_recovery_since_us_ = 0;
+  int64_t last_resize_us_ = 0;
+  int64_t policer_scale_since_us_ = 0;
   uint32_t dip_min_rate_bps_ = 0;
   int64_t last_clarity_refresh_us_ = 0;
   int64_t last_low_rate_log_us_ = 0, last_high_loss_log_us_ = 0, last_queue_spike_log_us_ = 0;

@@ -10,6 +10,8 @@ import dev.rdpplus.client.rdpt.RdptControl
 import dev.rdpplus.client.rdpt.RdptPolicy
 import dev.rdpplus.client.rdpt.RdptVideo
 
+internal fun shouldExpireIceTimeout(graceExpired: Boolean, rdptHealthy: Boolean): Boolean = graceExpired && !rdptHealthy
+
 class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
                     private val status: (String) -> Unit, private val receive: (Wire.Message) -> Unit,
                     private val disconnected: (String) -> Unit, private val diagnostics: ConnectionDiagnostics,
@@ -87,11 +89,15 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         connectionClock.stop();failure(ConnectionErrors.exception(error,stage))
     }
     /** 3 s on fixed links, 15 s on cellular: a crowded cell stalls for seconds and then recovers. */
-    private var iceGraceMs = 3_000L
+    private var iceGraceMs = 12_000L
     private var iceGrace = ConnectionGrace(iceGraceMs)
-    private val iceTimeout = Runnable {
+    private var lastIceDegradedLogMs = 0L
+    private val iceTimeout: Runnable = Runnable {
         val now = android.os.SystemClock.elapsedRealtime()
-        if (!closed.get() && iceGrace.expired(now)) {
+        if (!closed.get() && iceGrace.expired(now) && rdpt?.isHealthy(now) == true) {
+            if (now - lastIceDegradedLogMs >= 10_000L) { diagnostics.event("ICE_DEGRADED_RDPT_ALIVE"); lastIceDegradedLogMs = now }
+            main.postDelayed(iceTimeout, 3_000L)
+        } else if (!closed.get() && shouldExpireIceTimeout(iceGrace.expired(now), rdpt?.isHealthy(now) == true)) {
             diagnostics.event("END_REASON ICE_RECOVERY_TIMEOUT")
             failure("网络通道未恢复，请重新连接")
         }
@@ -443,7 +449,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
     fun connect(link: String, quality: String = QualityTiers.DEFAULT, cellular: Boolean = false, startedAt: Long = android.os.SystemClock.elapsedRealtime(), reconnectAttempt: Int = 0) {
         checkMainThread()
         check(peer == null)
-        require(quality in QualityTiers.supportedValues);this.quality=quality;this.cellular=cellular;iceGraceMs=if(cellular)15_000L else 3_000L;iceGrace=ConnectionGrace(iceGraceMs)
+        require(quality in QualityTiers.supportedValues);this.quality=quality;this.cellular=cellular;iceGraceMs=if(cellular)15_000L else 12_000L;iceGrace=ConnectionGrace(iceGraceMs)
         if (cellular) diagnostics.event("NETWORK_CAP cellular 4Mbps/60fps")
         connectionClock.begin(startedAt); main.post(connectionTick)
         val client = Pairing(link,diagnostics)
