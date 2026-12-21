@@ -236,6 +236,15 @@ int main() {
     CHECK(decode(encode(Type::touch, 42, 10, std::vector<uint8_t>(121, 0))));
     CHECK(encode(Type::touch, 42, 10, std::vector<uint8_t>(122, 0)).empty());
   }
+  {
+    // Relative mouse: raw counts plus an explicit absolute/relative switch.
+    std::vector<uint8_t> relative; put(relative, 40, 4); put(relative, 25, 4);
+    auto message = decode(encode(Type::relative_move, 42, 11, relative));
+    CHECK(message && get(message->payload, 0, 4) == 40 && get(message->payload, 4, 4) == 25);
+    CHECK(encode(Type::relative_move, 42, 11, std::vector<uint8_t>(7, 0)).empty());
+    CHECK(decode(encode(Type::mouse_mode, 42, 11, std::vector<uint8_t>{1})));
+    CHECK(encode(Type::mouse_mode, 42, 11, std::vector<uint8_t>{1, 0}).empty());
+  }
 #ifdef _WIN32
   {
     DisplayGeometry g{1920, 1080, 0, 0, 3840, 2160};
@@ -262,6 +271,30 @@ int main() {
     CHECK(f1.size() == 1 && inj.active_count() == 1);
     CHECK((f1[0].pointerInfo.pointerFlags & POINTER_FLAG_DOWN) != 0);
     CHECK(f1[0].pointerInfo.ptPixelLocation.x == g.native_x(100));
+    // Win32 requires a lift at the last injected point; a real digitizer does
+    // the same, so an UP that carries a newer client coordinate still injects
+    // at the previous frame's position.
+    TouchInjector lift;
+    lift.build_frame({{7, kTouchDown, 100, 200}}, g);
+    auto lifted = lift.build_frame({{7, kTouchUp, 500, 600}}, g);
+    CHECK(lifted.size() == 1 && lift.active_count() == 0);
+    CHECK((lifted[0].pointerInfo.pointerFlags & POINTER_FLAG_UP) != 0);
+    CHECK(lifted[0].pointerInfo.ptPixelLocation.x == g.native_x(100));
+    CHECK(lifted[0].pointerInfo.ptPixelLocation.y == g.native_y(200));
+    // A finger contact area stays on the digitizer even at the outer pixel.
+    TouchInjector edge_test;
+    auto edge = edge_test.build_frame({{3, kTouchDown, 0, 0}}, g);
+    CHECK(edge.size() == 1 && edge[0].rcContact.left >= g.origin_x && edge[0].rcContact.top >= g.origin_y);
+    CHECK(edge[0].rcContact.right <= g.origin_x + g.native_width - 1);
+    CHECK(edge[0].rcContact.bottom <= g.origin_y + g.native_height - 1);
+    CHECK(edge[0].rcContact.right > edge[0].rcContact.left);
+    // The primary contact is reported first, as real hardware does.
+    TouchInjector ordered;
+    ordered.build_frame({{7, kTouchDown, 100, 200}}, g);
+    auto pair = ordered.build_frame({{9, kTouchDown, 300, 400}, {7, kTouchUpdate, 110, 210}}, g);
+    CHECK(pair.size() == 2 && (pair[0].pointerInfo.pointerFlags & POINTER_FLAG_PRIMARY) != 0 &&
+          (pair[0].pointerInfo.pointerFlags & POINTER_FLAG_UPDATE) != 0);
+    ordered.build_cancel_all();
 
     // Second finger down with first finger omitted still emits both (first as UPDATE).
     auto f2 = inj.build_frame({{9, kTouchDown, 300, 400}}, g);

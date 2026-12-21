@@ -17,6 +17,11 @@ enum class Type : uint8_t {
   pointer = 13,
   // Capability 128: native Windows multi-touch contacts (1..10 contacts).
   touch = 14,
+  // Capability 512: a captured pointer sends raw deltas instead of screen
+  // positions, so games that lock the cursor see real relative motion.
+  relative_move = 15,  // dx, dy in mouse counts
+  // Capability 512: 0 returns to absolute positioning, 1 selects relative input.
+  mouse_mode = 16,
 };
 inline constexpr size_t header_size = 24;
 inline constexpr size_t max_payload = 4096;
@@ -43,6 +48,8 @@ inline size_t payload_size(Type type) {
     case Type::cursor_image: return max_payload + 1; // variable chunk, see cursor_image.hpp
     case Type::cursor_subscribe: return 0;
     case Type::touch: return max_payload + 1; // variable: 1 + count * 12 (count 1..10)
+    case Type::relative_move: return 8; // dx, dy
+    case Type::mouse_mode: return 1; // 0 absolute, 1 relative
   }
   return max_payload + 1;
 }

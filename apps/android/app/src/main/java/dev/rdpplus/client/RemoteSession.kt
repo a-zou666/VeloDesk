@@ -642,14 +642,17 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
     }
     private fun checkMainThread() { check(Looper.myLooper() === Looper.getMainLooper()) { "WebRTC ownership must stay on main" } }
     private fun disposePeer(pc: PeerConnection) {
-        // Detach the peer on main before calling here. Native close/dispose may wait
-        // for WebRTC worker threads, so serialize final release on the session IO executor.
-        io.execute {
-            diagnostics.event("PEER_DISPOSE_BEGIN thread=${Thread.currentThread().name}")
-            try { pc.close() } catch (_: Exception) {}
-            try { pc.dispose() } catch (_: Exception) {}
-            diagnostics.event("PEER_DISPOSE_END thread=${Thread.currentThread().name}")
-        }
+        // Detach the peer on main before calling here. Native close/dispose may wait for
+        // WebRTC worker threads, so it runs off main, but the caller must not release the
+        // factory before it returns: the audio device module lives in the factory and its
+        // playout thread would keep calling nativeGetPlayoutData on released native state.
+        val release = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "peer-release") }
+        try {
+            val finished = SessionTeardown.releasePeer(release,
+                close = { diagnostics.event("PEER_DISPOSE_BEGIN thread=${Thread.currentThread().name}"); pc.close() },
+                dispose = { pc.dispose(); diagnostics.event("PEER_DISPOSE_END thread=${Thread.currentThread().name}") })
+            if (!finished) diagnostics.event("PEER_DISPOSE_TIMEOUT ms=${SessionTeardown.PEER_TIMEOUT_MS}")
+        } finally { release.shutdown() }
     }
     private fun scheduleOfferProbe() {
         if (closed.get() || offerSent.get()) return
@@ -910,11 +913,14 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         rdptChannel?.unregisterObserver();rdptChannel?.close();rdptChannel?.dispose();rdptChannel=null
         pointer?.unregisterObserver();pointer?.close();pointer?.dispose();pointer=null
         track?.removeSink(renderSink); track=null
-        audioTrack?.setEnabled(false); audioTrack=null
+        try { audioTrack?.setEnabled(false); audioTrack?.dispose() } catch (_: Exception) {}
+        audioTrack=null
         clipboard?.unregisterObserver();clipboard?.close();clipboard?.dispose();clipboard=null
         channel?.unregisterObserver(); channel?.close()
         channel?.dispose();channel=null
         val primary=peer;peer=null
+        // disposePeer waits for the native close/dispose, so the factory (and the audio
+        // device module it owns) is only released once the peer's streams have stopped.
         if(primary != null)disposePeer(primary)
         factory.dispose(); renderer.release(); egl.release()
         detachDiagnosticUpload?.invoke(); detachDiagnosticUpload = null

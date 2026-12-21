@@ -6,7 +6,7 @@ import android.view.Gravity
 import android.view.View
 import android.widget.*
 
-/** Pure geometry helpers for the edge-docked handle and side control drawer. */
+/** Pure geometry helpers for the edge-docked handle and the floating control center. */
 object EdgeDockMath {
     fun snapRight(centerX: Float, containerWidth: Int): Boolean =
         centerX >= containerWidth / 2f
@@ -27,8 +27,9 @@ object EdgeDockMath {
 internal interface SessionChrome {
     fun isSideDrawer(): Boolean
     fun statusInset(panel: LinearLayout, bottom: Int)
-    fun tools(controls: FrameLayout, panel: LinearLayout, header: LinearLayout, dockRight: Boolean)
-    /** Structured 2-column sections inside the drawer, followed by a pinned footer container. */
+    /** Places the control center: a floating card on tablets, a sheet on phones. */
+    fun tools(controls: FrameLayout, panel: LinearLayout, header: LinearLayout, dockRight: Boolean, topInset: Int)
+    /** Structured 2-column sections inside the panel, followed by a pinned footer container. */
     fun toolbar(
         host: FrameLayout,
         sections: List<Pair<String, List<Button>>>,
@@ -39,12 +40,23 @@ internal interface SessionChrome {
 
 private fun Activity.chromeDp(n: Int) = UiTheme.dp(this, n)
 
-private fun Activity.drawerSectionTitle(text: String) = TextView(this).apply {
-    this.text = text
-    textSize = 11f
-    setTextColor(UiTheme.hudMuted)
-    includeFontPadding = false
-    setPadding(chromeDp(2), chromeDp(12), 0, chromeDp(6))
+private fun Activity.drawerSectionTitle(text: String): LinearLayout {
+    val host = this
+    return LinearLayout(host).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(chromeDp(2), chromeDp(13), 0, chromeDp(7))
+        addView(View(host).apply {
+            background = UiTheme.shape(host, UiTheme.brand, 2)
+        }, LinearLayout.LayoutParams(chromeDp(3), chromeDp(11)).apply { rightMargin = chromeDp(7) })
+        addView(TextView(host).apply {
+            this.text = text
+            textSize = 10.5f
+            setTextColor(UiTheme.muted)
+            includeFontPadding = false
+            letterSpacing = .1f
+        })
+    }
 }
 
 private fun Activity.buildDrawerSections(
@@ -53,15 +65,15 @@ private fun Activity.buildDrawerSections(
 ): LinearLayout {
     val column = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(chromeDp(14), 0, chromeDp(14), chromeDp(10))
+        setPadding(chromeDp(16), 0, chromeDp(16), chromeDp(12))
     }
     val gap = chromeDp(8)
     sections.forEachIndexed { sectionIndex, (title, buttons) ->
         val visible = buttons.filter { it.visibility != View.GONE }
         if (visible.isEmpty()) return@forEachIndexed
         if (sectionIndex > 0) {
-            column.addView(View(this).apply { setBackgroundColor(UiTheme.hudLine) },
-                LinearLayout.LayoutParams(-1, maxOf(1, chromeDp(1))).apply { topMargin = chromeDp(10) })
+            column.addView(View(this).apply { setBackgroundColor(UiTheme.line) },
+                LinearLayout.LayoutParams(-1, maxOf(1, chromeDp(1))).apply { topMargin = chromeDp(12) })
         }
         column.addView(drawerSectionTitle(title))
 
@@ -89,7 +101,7 @@ private fun Activity.buildDrawerSections(
         }
 
         for (extra in extras) {
-            column.addView(extra, LinearLayout.LayoutParams(-1, chromeDp(40)).apply {
+            column.addView(extra, LinearLayout.LayoutParams(-1, chromeDp(42)).apply {
                 topMargin = gap
             })
         }
@@ -97,27 +109,24 @@ private fun Activity.buildDrawerSections(
     return column
 }
 
-internal class PhoneSessionChrome(private val activity: Activity) : SessionChrome {
-    private fun isLandscape(): Boolean =
-        activity.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+private fun Activity.sectionScroll(maxHeight: Int): ScrollView {
+    val scroll = object : ScrollView(this) {
+        override fun onMeasure(w: Int, h: Int) =
+            super.onMeasure(w, View.MeasureSpec.makeMeasureSpec(maxHeight, View.MeasureSpec.AT_MOST))
+    }
+    scroll.isVerticalScrollBarEnabled = false
+    return scroll
+}
 
-    override fun isSideDrawer(): Boolean = isLandscape()
+internal class PhoneSessionChrome(private val activity: Activity) : SessionChrome {
+    override fun isSideDrawer(): Boolean = false
 
     override fun statusInset(panel: LinearLayout, bottom: Int) { }
 
-    override fun tools(controls: FrameLayout, panel: LinearLayout, header: LinearLayout, dockRight: Boolean) = with(activity) {
+    override fun tools(controls: FrameLayout, panel: LinearLayout, header: LinearLayout, dockRight: Boolean, topInset: Int) = with(activity) {
         header.orientation = LinearLayout.HORIZONTAL
-        if (isLandscape()) {
-            val screenWidthDp = (resources.displayMetrics.widthPixels / resources.displayMetrics.density).toInt()
-            val width = chromeDp(EdgeDockMath.drawerWidthDp(screenWidthDp, isTablet = false, isLandscape = true))
-            val gravity = Gravity.TOP or (if (dockRight) Gravity.END else Gravity.START)
-            panel.layoutParams = FrameLayout.LayoutParams(width, FrameLayout.LayoutParams.MATCH_PARENT, gravity).apply {
-                setMargins(chromeDp(8), chromeDp(8), chromeDp(8), chromeDp(8))
-            }
-        } else {
-            panel.layoutParams = FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
-                setMargins(chromeDp(8), 0, chromeDp(8), chromeDp(8))
-            }
+        panel.layoutParams = FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
+            setMargins(chromeDp(10), 0, chromeDp(10), chromeDp(10))
         }
     }
 
@@ -126,21 +135,9 @@ internal class PhoneSessionChrome(private val activity: Activity) : SessionChrom
         sections: List<Pair<String, List<Button>>>,
         fullWidthExtras: Set<Button>
     ) = with(activity) {
-        host.layoutParams = if (isLandscape()) {
-            LinearLayout.LayoutParams(-1, 0, 1f)
-        } else {
-            LinearLayout.LayoutParams(-1, -2)
-        }
-        val scroll = if (isLandscape()) {
-            ScrollView(activity)
-        } else {
-            val maxHeight = (resources.displayMetrics.heightPixels * 0.56f).toInt()
-            object : ScrollView(activity) {
-                override fun onMeasure(w: Int, h: Int) =
-                    super.onMeasure(w, View.MeasureSpec.makeMeasureSpec(maxHeight, View.MeasureSpec.AT_MOST))
-            }
-        }
-        scroll.isVerticalScrollBarEnabled = false
+        host.layoutParams = LinearLayout.LayoutParams(-1, -2)
+        val maxHeight = (resources.displayMetrics.heightPixels * 0.52f).toInt()
+        val scroll = sectionScroll(maxHeight)
         scroll.addView(buildDrawerSections(sections, fullWidthExtras))
         host.addView(scroll, FrameLayout.LayoutParams(-1, -2))
     }
@@ -157,14 +154,14 @@ internal class TabletSessionChrome(private val activity: Activity) : SessionChro
 
     override fun statusInset(panel: LinearLayout, bottom: Int) { }
 
-    override fun tools(controls: FrameLayout, panel: LinearLayout, header: LinearLayout, dockRight: Boolean) = with(activity) {
+    override fun tools(controls: FrameLayout, panel: LinearLayout, header: LinearLayout, dockRight: Boolean, topInset: Int) = with(activity) {
         header.orientation = LinearLayout.HORIZONTAL
         val screenWidthDp = (resources.displayMetrics.widthPixels / resources.displayMetrics.density).toInt()
         val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val width = chromeDp(EdgeDockMath.drawerWidthDp(screenWidthDp, isTablet = true, isLandscape = isLandscape))
         val gravity = Gravity.TOP or (if (dockRight) Gravity.END else Gravity.START)
-        panel.layoutParams = FrameLayout.LayoutParams(width, FrameLayout.LayoutParams.MATCH_PARENT, gravity).apply {
-            setMargins(chromeDp(10), chromeDp(10), chromeDp(10), chromeDp(10))
+        panel.layoutParams = FrameLayout.LayoutParams(width, -2, gravity).apply {
+            setMargins(chromeDp(12), maxOf(topInset, chromeDp(12)), chromeDp(12), chromeDp(12))
         }
     }
 
@@ -173,10 +170,11 @@ internal class TabletSessionChrome(private val activity: Activity) : SessionChro
         sections: List<Pair<String, List<Button>>>,
         fullWidthExtras: Set<Button>
     ) = with(activity) {
-        host.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
-        val scroll = ScrollView(activity).apply { isVerticalScrollBarEnabled = false }
+        host.layoutParams = LinearLayout.LayoutParams(-1, -2)
+        val maxHeight = (resources.displayMetrics.heightPixels * 0.56f).toInt()
+        val scroll = sectionScroll(maxHeight)
         scroll.addView(buildDrawerSections(sections, fullWidthExtras))
-        host.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+        host.addView(scroll, FrameLayout.LayoutParams(-1, -2))
     }
 
     override fun keyboard(controls: FrameLayout, dock: LinearLayout, shown: Boolean, imeHeight: Int): Int = with(activity) {

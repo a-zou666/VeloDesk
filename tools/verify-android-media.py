@@ -104,14 +104,19 @@ def main():
             assert actual==[f'TEST_KEY {scan} {down}' for scan,down in expected],actual
             clicks=[line for line in events.splitlines() if line.startswith('TEST_INPUT 3 ') and line.split()[-2]=='0']
             assert len(clicks)==2 and clicks[0].endswith(' 0 1') and clicks[1].endswith(' 0 0'),clicks
-            origin=tuple(map(int,clicks[-1].split()[2:4]))
-            moves=[tuple(map(int,line.split()[2:4])) for line in events.splitlines() if line.startswith('TEST_INPUT 2 ')]
             targets=re.search(r'releasedTargets=([0-9,;]+)',output)
             assert targets,output
             released=[tuple(map(int,value.split(','))) for value in targets[1].strip(';').split(';')]
             assert len(released)==3,released
-            assert moves==[(origin[0]+4,origin[1]-3),origin]+released,moves
-            print("PASS: distribution APK over public TURN; exact keys and balanced click, captured deltas, three release/recapture cycles; 50 idle and 150 hover-exit events sent no movement.",flush=True)
+            # A captured pointer must travel as raw deltas, never as screen
+            # positions: an absolute warp is what makes locked game cameras spin.
+            relative=[tuple(map(int,line.split()[1:3])) for line in events.splitlines() if line.startswith('TEST_RELATIVE ')]
+            assert relative,'captured pointer sent no relative motion'
+            assert sum(x for x,_ in relative)==0 and sum(y for _,y in relative)==0,relative
+            assert 'TEST_MOUSE_MODE 1' in events and 'TEST_MOUSE_MODE 0' in events,'relative mouse mode was not negotiated'
+            moves=[tuple(map(int,line.split()[2:4])) for line in events.splitlines() if line.startswith('TEST_INPUT 2 ')]
+            assert moves==released,moves
+            print("PASS: distribution APK over public TURN; exact keys and balanced click, relative captured deltas, three release/recapture cycles; 50 idle and 150 hover-exit events sent no movement.",flush=True)
             return
         for name in ("fullscreen", "mouse", "keyboard", "phone-keyboard", "portrait", "tools"):
             filename = "android-013-" + name + ".png"

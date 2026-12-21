@@ -9,11 +9,14 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
-/** Pure math & positioning helpers for the floating virtual mouse dock (UU-remote style). */
+/** Pure math & positioning helpers for the floating virtual mouse dock (kuku-style mouse shell). */
 object FloatingMouseMath {
-    const val BASE_WIDTH_DP = 154
-    const val BASE_HEIGHT_DP = 100
-    const val HANDLE_HEIGHT_DP = 24
+    const val BASE_WIDTH_DP = 112
+    const val BASE_HEIGHT_DP = 128
+    const val BODY_WIDTH_DP = 104
+    const val BODY_HEIGHT_DP = 120
+    const val BODY_INSET_DP = 4
+    const val HANDLE_HEIGHT_DP = 60
     const val WINDOWS_WHEEL_DELTA = 120
     const val DEFAULT_PX_PER_NOTCH_DP = 18f
 
@@ -76,9 +79,9 @@ class WheelAccumulator(private val pxPerNotch: Float) {
 }
 
 /**
- * UU-Remote style compact floating virtual mouse:
- * [ Left Button ] [ Tactile Scroll Wheel / Middle ] [ Right Button ]
- * [                     Draggable Grip Bar                        ]
+ * kuku-style floating virtual mouse: one light ergonomic mouse shell where the top halves are the
+ * left/right buttons, the top-centre pill keeps VeloDesk's tactile scroll wheel, and the palm area
+ * drags the widget. Pointer movement stays on the remote picture itself.
  */
 class FloatingMousePad(private val activity: Activity) : FrameLayout(activity) {
     var onLeftButtonChanged: ((Boolean) -> Unit)? = null
@@ -97,6 +100,7 @@ class FloatingMousePad(private val activity: Activity) : FrameLayout(activity) {
     private val wheelAcc = WheelAccumulator(dpF(FloatingMouseMath.DEFAULT_PX_PER_NOTCH_DP))
     private val touchSlop = ViewConfiguration.get(activity).scaledTouchSlop
 
+    private val body = MouseBodyView()
     private val leftZone = MouseButtonZone("左", isRight = false)
     private val wheelZone = MouseWheelZone()
     private val rightZone = MouseButtonZone("右", isRight = true)
@@ -104,43 +108,31 @@ class FloatingMousePad(private val activity: Activity) : FrameLayout(activity) {
 
     private val fadeRunnable = Runnable {
         if (!leftPressed && !rightPressed && !wheelPressed && visibility == VISIBLE) {
-            animate().alpha(0.56f).setDuration(280).start()
+            animate().alpha(0.68f).setDuration(280).start()
         }
     }
 
     init {
-        val bgRadius = dpF(16f)
-        background = UiTheme.shape(activity, UiTheme.hudBg, 16, UiTheme.hudLine, 1)
-        elevation = dp(10).toFloat()
-        clipToOutline = true
-        outlineProvider = object : ViewOutlineProvider() {
-            override fun getOutline(view: View, outline: Outline) {
-                outline.setRoundRect(0, 0, view.width, view.height, bgRadius)
-            }
-        }
-        alpha = 0.94f
+        alpha = 0.96f
 
-        val container = android.widget.LinearLayout(activity).apply {
-            orientation = android.widget.LinearLayout.VERTICAL
-        }
+        addView(body, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
-        val topRow = android.widget.LinearLayout(activity).apply {
-            orientation = android.widget.LinearLayout.HORIZONTAL
-            setPadding(dp(5), dp(5), dp(5), dp(3))
-        }
-        val wheelGap = dp(4)
-        topRow.addView(leftZone, android.widget.LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f).apply {
-            rightMargin = wheelGap
+        val pad = dp(FloatingMouseMath.BODY_INSET_DP)
+        val bodyW = dp(FloatingMouseMath.BODY_WIDTH_DP)
+        val bodyH = dp(FloatingMouseMath.BODY_HEIGHT_DP)
+        addView(leftZone, LayoutParams(bodyW / 2, bodyH / 2).apply {
+            leftMargin = pad; topMargin = pad
         })
-        topRow.addView(wheelZone, android.widget.LinearLayout.LayoutParams(dp(34), LayoutParams.MATCH_PARENT).apply {
-            rightMargin = wheelGap
+        addView(rightZone, LayoutParams(bodyW - bodyW / 2, bodyH / 2).apply {
+            leftMargin = pad + bodyW / 2; topMargin = pad
         })
-        topRow.addView(rightZone, android.widget.LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
-
-        container.addView(topRow, android.widget.LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
-        container.addView(gripZone, android.widget.LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(FloatingMouseMath.HANDLE_HEIGHT_DP)))
-
-        addView(container, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(gripZone, LayoutParams(bodyW, bodyH - bodyH / 2).apply {
+            leftMargin = pad; topMargin = pad + bodyH / 2
+        })
+        // The wheel keeps VeloDesk's own tactile roller design, floating on the shell's top centre.
+        addView(wheelZone, LayoutParams(dp(30), dp(40)).apply {
+            leftMargin = pad + (bodyW - dp(30)) / 2; topMargin = pad + dp(4)
+        })
         setupTouchHandlers()
     }
 
@@ -387,13 +379,74 @@ class FloatingMousePad(private val activity: Activity) : FrameLayout(activity) {
         return true
     }
 
+    private inner class MouseBodyView : View(activity) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val shell = Path()
+        private val gray = Color.rgb(163, 163, 163)
+        private val outline = Color.rgb(115, 115, 115)
+
+        init {
+            setLayerType(LAYER_TYPE_SOFTWARE, null)
+            isClickable = false
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val pad = dpF(FloatingMouseMath.BODY_INSET_DP.toFloat())
+            val sx = (width - pad * 2f) / 104f
+            val sy = (height - pad * 2f) / 120f
+            if (sx <= 0f || sy <= 0f) return
+            canvas.save()
+            canvas.translate(pad, pad)
+            canvas.scale(sx, sy)
+
+            shell.reset()
+            shell.moveTo(46f, 1f)
+            shell.lineTo(58f, 1f)
+            shell.cubicTo(82.8f, 1f, 103f, 21.2f, 103f, 46f)
+            shell.lineTo(103f, 88f)
+            shell.cubicTo(103f, 105.1f, 89.1f, 119f, 72f, 119f)
+            shell.lineTo(32f, 119f)
+            shell.cubicTo(14.9f, 119f, 1f, 105.1f, 1f, 88f)
+            shell.lineTo(1f, 46f)
+            shell.cubicTo(1f, 21.2f, 21.2f, 1f, 46f, 1f)
+            shell.close()
+
+            // Light glass shell with a soft drop shadow so it reads on any remote desktop.
+            paint.style = Paint.Style.FILL
+            paint.color = Color.argb(246, 245, 247, 246)
+            paint.setShadowLayer(dpF(10f) / minOf(sx, sy), 0f, dpF(2.5f) / sy, Color.argb(86, 0, 0, 0))
+            canvas.drawPath(shell, paint)
+            paint.clearShadowLayer()
+
+            // The pressed button halves tint like kuku's mouse shell.
+            canvas.save()
+            canvas.clipPath(shell)
+            paint.style = Paint.Style.FILL
+            paint.color = gray
+            if (leftPressed) canvas.drawRect(0f, 0f, 52f, 60f, paint)
+            if (rightPressed) canvas.drawRect(52f, 0f, 104f, 60f, paint)
+            canvas.restore()
+
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 1.4f / minOf(sx, sy)
+            paint.color = Color.argb(190, 115, 115, 115)
+            canvas.drawLine(52f, 1.5f, 52f, 60f, paint)
+            canvas.drawLine(1.5f, 60f, 102.5f, 60f, paint)
+
+            paint.strokeWidth = 1.9f / minOf(sx, sy)
+            paint.color = outline
+            canvas.drawPath(shell, paint)
+            canvas.restore()
+        }
+    }
+
     private inner class MouseButtonZone(
         private val labelText: String,
         private val isRight: Boolean
     ) : View(activity) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val rect = RectF()
-        private val corner = dpF(11f)
 
         init {
             contentDescription = if (isRight) "鼠标右键（支持按住不放或点击）" else "鼠标左键（支持按住拖动或点击）"
@@ -406,31 +459,20 @@ class FloatingMousePad(private val activity: Activity) : FrameLayout(activity) {
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
-            rect.set(0.5f, 0.5f, w - 0.5f, h - 0.5f)
 
             paint.style = Paint.Style.FILL
-            paint.color = if (pressed) UiTheme.hudTileActive else UiTheme.hudCard
-            canvas.drawRoundRect(rect, corner, corner, paint)
-
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dpF(1f)
-            paint.color = if (pressed) UiTheme.hudTileActiveStroke else UiTheme.hudLine
-            canvas.drawRoundRect(rect, corner, corner, paint)
-
-            // Draw subtle L/R mouse silhouette accent + clear Chinese label
-            paint.style = Paint.Style.FILL
-            paint.color = if (pressed) Color.WHITE else UiTheme.hudInk
-            paint.textSize = dpF(14f)
+            paint.color = if (pressed) Color.rgb(38, 38, 38) else Color.argb(210, 115, 115, 115)
+            paint.textSize = dpF(12.5f)
             paint.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             paint.textAlign = Paint.Align.CENTER
             val fm = paint.fontMetrics
-            val textY = h * 0.48f - (fm.ascent + fm.descent) * 0.5f
+            val textY = h * 0.66f - (fm.ascent + fm.descent) * 0.5f
             canvas.drawText(labelText, w * 0.5f, textY, paint)
 
-            paint.color = if (pressed) Color.argb(215, 255, 255, 255) else UiTheme.hudMuted
-            paint.textSize = dpF(9.5f)
+            paint.color = if (pressed) Color.argb(220, 38, 38, 38) else Color.argb(170, 115, 115, 115)
+            paint.textSize = dpF(8.5f)
             paint.typeface = Typeface.DEFAULT
-            canvas.drawText(if (isRight) "R" else "L", w * 0.5f, h * 0.80f, paint)
+            canvas.drawText(if (isRight) "R" else "L", w * 0.5f, h * 0.88f, paint)
         }
     }
 
@@ -541,15 +583,15 @@ class FloatingMousePad(private val activity: Activity) : FrameLayout(activity) {
             if (w <= 0f || h <= 0f) return
 
             paint.style = Paint.Style.FILL
-            paint.color = if (active) Color.argb(60, 86, 184, 168) else Color.argb(18, 255, 255, 255)
+            paint.color = if (active) Color.argb(34, 17, 120, 105) else Color.TRANSPARENT
             canvas.drawRect(0f, 0f, w, h, paint)
 
             val pillW = dpF(36f)
-            val pillH = dpF(3.5f)
+            val pillH = dpF(4f)
             val cx = w * 0.5f
             val cy = h * 0.5f
             pillRect.set(cx - pillW * 0.5f, cy - pillH * 0.5f, cx + pillW * 0.5f, cy + pillH * 0.5f)
-            paint.color = if (active) UiTheme.hudTileActiveStroke else UiTheme.hudMuted
+            paint.color = if (active) UiTheme.brand else Color.argb(150, 115, 115, 115)
             canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, paint)
         }
     }

@@ -43,10 +43,46 @@ class PointerMovesTest {
         moves.flush(force=true);assertEquals(2,attempts)
     }
     @Test fun hostFeedbackCannotMoveAnOwnedOrUnsentLocalPointer() {
-        assertFalse(PointerRouting.acceptPosition(100,100,false,localMouse=true))
-        assertFalse(PointerRouting.acceptPosition(100,100,false,pendingMove=true))
-        assertFalse(PointerRouting.acceptPosition(99,100,false))
-        assertTrue(PointerRouting.acceptPosition(100,100,false))
+        assertFalse(PointerRouting.acceptPosition(100,100,localMouse=true))
+        assertFalse(PointerRouting.acceptPosition(100,100,pendingMove=true))
+        assertFalse(PointerRouting.acceptPosition(99,100))
+        assertTrue(PointerRouting.acceptPosition(100,100))
         assertEquals(PointerRouting.Mode.IGNORE,PointerRouting.mode(android.view.InputDevice.SOURCE_TOUCHPAD,false,false))
+    }
+    @Test fun relativeMouseSumsDeltasAndKeepsCountsAcrossTicks() {
+        var now=0L
+        val output=mutableListOf<Pair<Int,Int>>()
+        val moves=RelativeMoves({now},{0}) { x,y -> output.add(x to y);true }
+        // 125 Hz device: several samples inside one tick merge into one report.
+        moves.offer(1f,0f);now=1;moves.offer(2f,-1f);now=2;moves.offer(0f,0f)
+        now=10;assertTrue(moves.flush())
+        assertEquals(listOf(3 to -1),output)
+        // Fractions survive the integer report instead of being truncated.
+        now=20;moves.offer(0.4f,0.6f)
+        assertEquals(0 to 1,output.last())
+        now=30;moves.offer(0.6f,0.4f)
+        assertEquals(listOf(3 to -1,0 to 1,1 to 0),output)
+        assertFalse(moves.hasPending)
+        // Rounding residue alone must never schedule another tick.
+        repeat(5) { now+=10;moves.flush() }
+        assertEquals(3,output.size)
+    }
+    @Test fun relativeMouseDropsALateBacklogInsteadOfReplayingTheCamera() {
+        var now=0L;var buffered=0L
+        val output=mutableListOf<Pair<Int,Int>>()
+        val moves=RelativeMoves({now},{buffered}) { x,y -> output.add(x to y);true }
+        now=1;moves.offer(5f,-4f)
+        buffered=1024;now=8;moves.offer(30f,30f)
+        assertTrue(output.isEmpty())
+        moves.flush(force=true)
+        assertTrue(output.isEmpty());assertFalse(moves.hasPending)
+        buffered=0;now=10;moves.offer(2f,2f)
+        assertEquals(listOf(2 to 2),output)
+    }
+    @Test fun zeroRelativeDeltaNeverCostsAFrame() {
+        var now=0L;var sent=0
+        val moves=RelativeMoves({now},{0}) { _,_ -> sent++;true }
+        repeat(50) { now=it.toLong();assertTrue(moves.offer(0f,0f)) }
+        assertEquals(0,sent)
     }
 }

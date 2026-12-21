@@ -34,9 +34,9 @@ class InputTest {
         assertEquals(PointerRouting.Mode.RELATIVE_XY,PointerRouting.mode(relative,true,true))
         assertEquals(PointerRouting.Mode.RELATIVE_AXES,PointerRouting.mode(mouse,true,true))
         assertEquals(PointerRouting.Mode.ABSOLUTE,PointerRouting.mode(mouse,false,false))
-        assertFalse(PointerRouting.acceptPosition(120,120,true))
-        assertFalse(PointerRouting.acceptPosition(119,120,false))
-        assertTrue(PointerRouting.acceptPosition(120,120,false))
+        assertFalse(PointerRouting.acceptPosition(120,120,localMouse=true))
+        assertFalse(PointerRouting.acceptPosition(119,120))
+        assertTrue(PointerRouting.acceptPosition(120,120))
     }
     @Test fun hardwareUsesActualDownUpAndDoesNotInheritVirtualWin() {
         val keys=HeldKeys()
@@ -121,6 +121,18 @@ class InputTest {
         assertTrue(keys.physical(0x1e,true,true).isEmpty())
         assertTrue(keys.physical(0x1e,false,false).isEmpty())
         assertEquals(listOf(HeldKeys.Event(0x1e,true)), keys.physical(0x1e,true,false))
+    }
+    @Test fun relativeMouseWireCarriesRawCountsAndAModeSwitch() {
+        val payload = Wire.payload(8).putInt(-4).putInt(3).array()
+        val encoded = Wire.encode(Wire.RELATIVE_MOVE,42,2,payload)
+        val bytes = ByteArray(encoded.remaining()); encoded.get(bytes)
+        val decoded = Wire.decode(ByteBuffer.wrap(bytes))!!
+        assertEquals(-4,decoded.payload.int); assertEquals(3,decoded.payload.int)
+        assertNotNull(Wire.decode(Wire.encode(Wire.MOUSE_MODE,42,2,byteArrayOf(1))))
+        try { Wire.encode(Wire.MOUSE_MODE,42,2,ByteArray(2)); fail("Invalid mode size accepted") }
+        catch (_: IllegalArgumentException) {}
+        try { Wire.encode(Wire.RELATIVE_MOVE,42,2,ByteArray(7)); fail("Truncated delta accepted") }
+        catch (_: IllegalArgumentException) {}
     }
     @Test fun wireMatchesNativeLayoutAndRejectsTruncation() {
         val payload = Wire.payload(8).putInt(1919).putInt(1079).array()

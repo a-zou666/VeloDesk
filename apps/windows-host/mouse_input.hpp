@@ -12,3 +12,14 @@ inline std::optional<INPUT> absolute_mouse_input(int x,int y,int left,int top,in
   in.mi.dwFlags=MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK;
   return in;
 }
+
+// Raw pointer counts, exactly like a local mouse: games that read raw input
+// (Minecraft, FPS titles) see a relative delta instead of a cursor warp.
+inline std::optional<INPUT> relative_mouse_input(int dx,int dy) {
+  if(dx<-32767||dx>32767||dy<-32767||dy>32767)return {};
+  if(!dx&&!dy)return {};
+  INPUT in{};in.type=INPUT_MOUSE;
+  in.mi.dx=dx;in.mi.dy=dy;
+  in.mi.dwFlags=MOUSEEVENTF_MOVE;
+  return in;
+}

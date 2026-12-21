@@ -3,7 +3,6 @@ package dev.rdpplus.client
 import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
-import android.graphics.Typeface
 import android.os.Bundle
 import android.text.InputType
 import android.view.Gravity
@@ -34,6 +33,7 @@ class DashboardActivity : Activity() {
     private lateinit var quality: Spinner
     private lateinit var progress: ProgressBar
     private val tabs = mutableListOf<Button>()
+    private val tabGlyphs = listOf(Glyph.DEVICE, Glyph.USER)
     private val pages = mutableListOf<LinearLayout>()
     private var currentPage = 0
     private var pending = 0
@@ -129,44 +129,87 @@ class DashboardActivity : Activity() {
             text = value
             textSize = size
             setTextColor(color)
-            if (bold) setTypeface(null, Typeface.BOLD)
+            typeface = UiTheme.sans(bold)
+            includeFontPadding = false
         }
 
     private fun text(value: String, size: Float = 14f, color: Int = UiTheme.ink) =
         label(value, size, color).apply { setPadding(0, dp(5), 0, dp(5)) }
 
+    /** Serif display face for card titles: the one strong typographic voice of the dashboard. */
+    private fun display(value: String, size: Float = 17f, color: Int = UiTheme.ink) =
+        label(value, size, color).apply { typeface = UiTheme.serif() }
+
     private fun stack() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+    private fun hairline(inset: Int = 0) = View(this).apply {
+        setBackgroundColor(UiTheme.line)
+        layoutParams = LinearLayout.LayoutParams(-1, maxOf(1, dp(1))).apply {
+            leftMargin = dp(inset); rightMargin = dp(inset)
+        }
+    }
+
+    private fun pill(value: String, ink: Int, bg: Int, border: Int? = null) = label(value, 11.5f, ink, true).apply {
+        setPadding(dp(9), dp(4), dp(9), dp(4))
+        background = UiTheme.shape(this@DashboardActivity, bg, 9, border)
+    }
 
     private fun button(value: String, primary: Boolean = false, action: () -> Unit) = Button(this).apply {
         text = value
         isAllCaps = false
-        textSize = 14f
+        textSize = 15f
+        typeface = UiTheme.sans(bold = true)
+        letterSpacing = 0.02f
         minWidth = 0
         minimumWidth = 0
         minHeight = 0
         minimumHeight = 0
         stateListAnimator = null
-        setPadding(dp(14), 0, dp(14), 0)
+        elevation = 0f
+        setPadding(dp(16), 0, dp(16), 0)
         background = UiTheme.buttonBackground(this@DashboardActivity, primary)
         setTextColor(UiTheme.buttonText(primary))
-        setOnClickListener { if (isEnabled) { actionSource=this;feedbackAt(this);action() } }
-        layoutParams = LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(9) }
+        setOnClickListener { if (isEnabled) { actionSource = this; feedbackAt(this); action() } }
+        layoutParams = LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(10) }
+    }
+
+    private fun secondaryButton(value: String, glyph: Glyph, action: () -> Unit) = Button(this).apply {
+        text = value
+        isAllCaps = false
+        textSize = 13f
+        typeface = UiTheme.sans(bold = true)
+        gravity = Gravity.CENTER
+        minWidth = 0
+        minimumWidth = 0
+        minHeight = 0
+        minimumHeight = 0
+        stateListAnimator = null
+        elevation = 0f
+        setPadding(dp(10), 0, dp(12), 0)
+        setCompoundDrawablesRelativeWithIntrinsicBounds(GlyphDrawable(this@DashboardActivity, glyph, UiTheme.brand, 16), null, null, null)
+        compoundDrawablePadding = dp(6)
+        background = UiTheme.pressable(this@DashboardActivity, UiTheme.softer, UiTheme.soft, UiTheme.RADIUS_CHIP, UiTheme.line)
+        setTextColor(UiTheme.brandDeep)
+        setOnClickListener { if (isEnabled) { actionSource = this; feedbackAt(this); action() } }
+        layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f)
     }
 
     private fun compactButton(value: String, action: () -> Unit) = Button(this).apply {
         text = value
         isAllCaps = false
         textSize = 12.5f
+        typeface = UiTheme.sans(bold = true)
         minWidth = 0
         minimumWidth = 0
         minHeight = 0
         minimumHeight = 0
-        layoutParams = LinearLayout.LayoutParams(-2, dp(48))
         stateListAnimator = null
-        setPadding(dp(14), 0, dp(14), 0)
-        background = UiTheme.shape(this@DashboardActivity, UiTheme.soft, 10)
-        setTextColor(UiTheme.brand)
-        setOnClickListener { if (isEnabled) { actionSource=this;feedbackAt(this);action() } }
+        elevation = 0f
+        setPadding(dp(13), 0, dp(13), 0)
+        background = UiTheme.pressable(this@DashboardActivity, UiTheme.softer, UiTheme.soft, 10, UiTheme.line)
+        setTextColor(UiTheme.brandDeep)
+        setOnClickListener { if (isEnabled) { actionSource = this; feedbackAt(this); action() } }
+        layoutParams = LinearLayout.LayoutParams(-2, dp(42))
     }
 
     private fun input(hint: String, password: Boolean = false) = EditText(this).apply {
@@ -176,16 +219,21 @@ class DashboardActivity : Activity() {
         setTextColor(UiTheme.ink)
         setHintTextColor(UiTheme.muted)
         setPadding(dp(14), dp(9), dp(14), dp(9))
-        background = UiTheme.shape(this@DashboardActivity, UiTheme.surfaceSoft, 12, UiTheme.line)
+        background = UiTheme.pressable(this@DashboardActivity, UiTheme.surfaceSoft, UiTheme.brandWash, UiTheme.RADIUS_FIELD, UiTheme.line, Color.argb(16, 17, 120, 105))
         inputType = if (password) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         else InputType.TYPE_CLASS_TEXT
         isSaveEnabled = false
         importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-        layoutParams = LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(9); bottomMargin = dp(6) }
+        layoutParams = LinearLayout.LayoutParams(-1, dp(54)).apply { topMargin = dp(7); bottomMargin = dp(4) }
+    }
+
+    private fun field(key: String, view: View) = stack().apply {
+        addView(label(key, 11.5f, UiTheme.muted, true).apply { letterSpacing = 0.06f })
+        addView(view, LinearLayout.LayoutParams(-1, dp(54)).apply { topMargin = dp(5) })
     }
 
     private fun spinner(items: Array<String>) = Spinner(this).apply {
-        minimumHeight = dp(48)
+        minimumHeight = dp(46)
         // The collapsed view and the dropdown list both use the shared light palette.
         adapter = object : ArrayAdapter<String>(this@DashboardActivity, android.R.layout.simple_spinner_dropdown_item, items) {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
@@ -193,10 +241,10 @@ class DashboardActivity : Activity() {
             override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View =
                 themedSpinnerItem(super.getDropDownView(position, convertView, parent))
         }
-        background = UiTheme.shape(this@DashboardActivity, UiTheme.surfaceSoft, 12, UiTheme.line)
-        setPopupBackgroundDrawable(UiTheme.shape(this@DashboardActivity, UiTheme.surface, 12, UiTheme.line))
-        setPadding(dp(10), dp(6), dp(10), dp(6))
-        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
+        background = UiTheme.pressable(this@DashboardActivity, UiTheme.surfaceSoft, UiTheme.surfaceMuted, UiTheme.RADIUS_CHIP, UiTheme.line)
+        setPopupBackgroundDrawable(UiTheme.shape(this@DashboardActivity, UiTheme.surface, UiTheme.RADIUS_FIELD, UiTheme.line))
+        setPadding(dp(12), dp(4), dp(8), dp(4))
+        layoutParams = LinearLayout.LayoutParams(-1, -2)
     }
 
     private fun themedSpinnerItem(view: View): View {
@@ -204,60 +252,86 @@ class DashboardActivity : Activity() {
             minimumHeight=dp(48)
             setTextColor(UiTheme.ink)
             setHintTextColor(UiTheme.muted)
-            textSize = 13f
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            textSize = 13.5f
+            setPadding(dp(12), dp(8), dp(12), dp(8))
         }
         return view
     }
 
-    private fun heading(value: String, actionLabel: String? = null, action: () -> Unit = {}) =
-        LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(22), 0, dp(8))
-            addView(View(this@DashboardActivity).apply {
-                background = UiTheme.shape(this@DashboardActivity, UiTheme.brand, 2)
-            }, LinearLayout.LayoutParams(dp(4), dp(17)).apply { rightMargin = dp(10) })
-            addView(label(value, 16.5f, UiTheme.ink, true).apply { typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD) }, LinearLayout.LayoutParams(0, -2, 1f))
-            if (actionLabel != null) addView(compactButton(actionLabel, action))
+    /** Card title row: glyph tile + serif title + optional count pill and trailing action. */
+    private fun heading(
+        value: String,
+        actionLabel: String? = null,
+        glyph: Glyph? = null,
+        count: String? = null,
+        action: () -> Unit = {}
+    ) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, 0, 0, dp(10))
+        if (glyph != null) {
+            addView(glyphTile(this@DashboardActivity, glyph, UiTheme.brandDeep, UiTheme.soft, 32, 17),
+                LinearLayout.LayoutParams(dp(32), dp(32)).apply { rightMargin = dp(10) })
         }
+        addView(display(value, 17f), LinearLayout.LayoutParams(-2, -2))
+        if (count != null) addView(pill(count, UiTheme.brandDeep, UiTheme.soft), LinearLayout.LayoutParams(-2, -2).apply {
+            leftMargin = dp(8)
+        })
+        addView(View(this@DashboardActivity), LinearLayout.LayoutParams(0, 1, 1f))
+        if (actionLabel != null) addView(compactButton(actionLabel, action))
+    }
 
     private fun card() = stack().apply {
-        setPadding(dp(20), dp(18), dp(20), dp(18))
+        setPadding(dp(20), dp(17), dp(20), dp(18))
         background = UiTheme.card(this@DashboardActivity)
         tag = text("",12.5f).apply { visibility=View.GONE }
-        elevation = dp(2).toFloat()
+        elevation = dp(3).toFloat()
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16) }
     }
 
-    private fun empty(value: String) = label(value, 13f, UiTheme.muted).apply {
+    private fun empty(value: String) = label(value, 12.5f, UiTheme.muted).apply {
         gravity = Gravity.CENTER
-        setPadding(dp(14), dp(22), dp(14), dp(22))
-        background = UiTheme.shape(this@DashboardActivity, UiTheme.surfaceSoft, 14, UiTheme.line)
+        setLineSpacing(dp(2).toFloat(), 1f)
+        setPadding(dp(18), dp(24), dp(18), dp(24))
+        background = UiTheme.shape(this@DashboardActivity, UiTheme.softer, 16, UiTheme.line)
         layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
     }
 
+    /** Device row: monitor tile with an online dot, name, status line and trailing actions. */
     private fun rowCard(name: String, detail: String, detailColor: Int) = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(14), dp(12), dp(10), dp(12))
-        background = UiTheme.shape(this@DashboardActivity, UiTheme.surfaceSoft, 14, UiTheme.line)
+        setPadding(dp(12), dp(11), dp(8), dp(11))
+        background = UiTheme.pressable(this@DashboardActivity, UiTheme.surface, UiTheme.surfaceSoft, UiTheme.RADIUS_TILE, UiTheme.line)
         tag = text("",12.5f).apply { visibility=View.GONE }
-        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(9) }
         val onlineBadge = detailColor == UiTheme.success
         addView(FrameLayout(this@DashboardActivity).apply {
-            background = UiTheme.shape(this@DashboardActivity, if (onlineBadge) UiTheme.soft else UiTheme.surface, 11, if (onlineBadge) null else UiTheme.line)
+            background = UiTheme.shape(
+                this@DashboardActivity,
+                if (onlineBadge) UiTheme.soft else UiTheme.surfaceSoft,
+                UiTheme.RADIUS_CHIP + 1,
+                if (onlineBadge) UiTheme.softBorder else UiTheme.line
+            )
+            addView(IconView(this@DashboardActivity, Glyph.DEVICE, if (onlineBadge) UiTheme.brandDeep else UiTheme.muted, 21),
+                FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER))
             addView(View(this@DashboardActivity).apply {
-                background = UiTheme.shape(this@DashboardActivity, if (onlineBadge) UiTheme.success else UiTheme.muted, 5)
-            }, FrameLayout.LayoutParams(dp(10), dp(10), Gravity.CENTER))
-        }, LinearLayout.LayoutParams(dp(38), dp(38)).apply { rightMargin = dp(12) })
+                background = UiTheme.dot(this@DashboardActivity, if (onlineBadge) UiTheme.success else UiTheme.muted, 9, UiTheme.surface)
+            }, FrameLayout.LayoutParams(dp(10), dp(10), Gravity.BOTTOM or Gravity.END).apply {
+                setMargins(0, 0, dp(1), dp(1))
+            })
+        }, LinearLayout.LayoutParams(dp(43), dp(43)).apply { rightMargin = dp(12) })
         addView(stack().apply {
-            addView(label(name, 15.5f, UiTheme.ink, true).apply {
+            addView(label(name, 15f, UiTheme.ink, true).apply {
                 setSingleLine()
                 ellipsize = android.text.TextUtils.TruncateAt.END
                 tooltipText = name
             })
-            addView(label(detail, 12f, detailColor).apply { setPadding(0, dp(3), 0, 0) })
+            addView(label(detail, 12f, detailColor).apply {
+                setPadding(0, dp(3), 0, 0)
+                setSingleLine()
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            })
         }, LinearLayout.LayoutParams(0, -2, 1f))
     }
 
@@ -265,50 +339,104 @@ class DashboardActivity : Activity() {
         text = value
         isAllCaps = false
         textSize = 12.5f
+        typeface = UiTheme.sans(bold = primary)
         minWidth = 0
         minimumWidth = 0
-        minHeight = 0
-        minimumHeight = 0
+        minHeight = dp(44)
+        minimumHeight = dp(44)
         stateListAnimator = null
+        elevation = 0f
         setPadding(dp(14), 0, dp(14), 0)
         background = UiTheme.buttonBackground(this@DashboardActivity, primary)
         setTextColor(UiTheme.buttonText(primary))
         setOnClickListener { if (isEnabled) { actionSource=this;feedbackAt(this);action() } }
-        layoutParams = LinearLayout.LayoutParams(-2, dp(42)).apply { leftMargin = dp(6) }
+        layoutParams = LinearLayout.LayoutParams(-2, dp(44)).apply { leftMargin = dp(6) }
+    }
+
+    /** Setting row inside a card: glyph tile, title/subtitle and a trailing chevron. */
+    private fun listRow(glyph: Glyph, title: String, subtitle: String? = null, action: () -> Unit) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(6), dp(10), dp(4), dp(10))
+        background = UiTheme.pressable(this@DashboardActivity, Color.TRANSPARENT, UiTheme.surfaceSoft, UiTheme.RADIUS_CHIP, null)
+        isClickable = true
+        isFocusable = true
+        minimumHeight = dp(56)
+        addView(glyphTile(this@DashboardActivity, glyph, UiTheme.brandDeep, UiTheme.soft, 36, 18),
+            LinearLayout.LayoutParams(dp(36), dp(36)).apply { rightMargin = dp(12) })
+        addView(stack().apply {
+            addView(label(title, 14f, UiTheme.ink, true))
+            if (subtitle != null) addView(label(subtitle, 11.5f, UiTheme.muted).apply { setPadding(0, dp(3), 0, 0) })
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        addView(IconView(this@DashboardActivity, Glyph.CHEVRON, UiTheme.lineStrong, 16),
+            LinearLayout.LayoutParams(dp(16), dp(16)).apply { leftMargin = dp(8) })
+        setOnClickListener { if (isEnabled) { actionSource = this; feedbackAt(this); action() } }
+        layoutParams = LinearLayout.LayoutParams(-1, -2)
     }
 
     private fun pageContainer() = stack().apply {
-        setPadding(dp(20), dp(8), dp(20), dp(20))
+        setPadding(dp(18), dp(2), dp(18), dp(26))
         layoutParams = LinearLayout.LayoutParams(-1, -2)
     }
 
     private fun tipCard(title: String, body: String) = stack().apply {
-        setPadding(dp(16), dp(14), dp(16), dp(14))
-        background = UiTheme.shape(this@DashboardActivity, UiTheme.softer, 14, UiTheme.line)
-        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) }
-        addView(label(title, 13.5f, UiTheme.brandDeep, true))
-        addView(label(body, 11.5f, UiTheme.muted).apply { setPadding(0, dp(6), 0, 0) })
+        setPadding(dp(15), dp(13), dp(15), dp(13))
+        background = UiTheme.shape(this@DashboardActivity, UiTheme.softer, UiTheme.RADIUS_CHIP + 2, UiTheme.line)
+        layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12); bottomMargin = dp(4) }
+        addView(LinearLayout(this@DashboardActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(IconView(this@DashboardActivity, Glyph.INFO, UiTheme.brandDeep, 15),
+                LinearLayout.LayoutParams(dp(15), dp(15)).apply { rightMargin = dp(7) })
+            addView(label(title, 13f, UiTheme.brandDeep, true), LinearLayout.LayoutParams(0, -2, 1f))
+        })
+        addView(label(body, 11.5f, UiTheme.muted).apply {
+            setPadding(0, dp(6), 0, 0)
+            setLineSpacing(dp(2).toFloat(), 1f)
+        })
+    }
+
+    private fun heroBand(title: String, subtitle: String) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(16), dp(15), dp(16), dp(15))
+        background = UiTheme.gradient(this@DashboardActivity, Color.rgb(30, 140, 121), UiTheme.brandDeep, 18)
+        addView(FrameLayout(this@DashboardActivity).apply {
+            background = UiTheme.shape(this@DashboardActivity, Color.argb(46, 255, 255, 255), UiTheme.RADIUS_CHIP)
+            addView(IconView(this@DashboardActivity, Glyph.BOLT, Color.WHITE, 21),
+                FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER))
+        }, LinearLayout.LayoutParams(dp(38), dp(38)).apply { rightMargin = dp(12) })
+        addView(stack().apply {
+            addView(label(title, 16.5f, Color.WHITE, true).apply { typeface = UiTheme.serif() })
+            addView(label(subtitle, 11.5f, Color.argb(220, 255, 255, 255)).apply { setPadding(0, dp(3), 0, 0) })
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        addView(IconView(this@DashboardActivity, Glyph.SHIELD, Color.argb(170, 255, 255, 255), 20),
+            LinearLayout.LayoutParams(dp(20), dp(20)))
+    }.also {
+        it.layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) }
     }
 
     // ---------- Pages ----------
     // Two pages only: device management and the account/preferences page.
     private fun computersCard(): LinearLayout = card().apply {
-        addView(heading("我的设备", "刷新") { refreshDevices(true) })
-        lastUpdated = label("正在读取设备状态…", 11.5f, UiTheme.muted).apply {
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            background = UiTheme.shape(this@DashboardActivity, UiTheme.surfaceSoft, 10, UiTheme.line)
+        addView(heading("我的设备", "刷新", Glyph.DEVICE) { refreshDevices(true) })
+        lastUpdated = label("正在读取设备状态…", 11.5f, UiTheme.muted, true).apply {
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = UiTheme.shape(this@DashboardActivity, UiTheme.surfaceSoft, 9, UiTheme.line)
         }
-        addView(lastUpdated, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(2); bottomMargin = dp(4) })
+        addView(lastUpdated, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(2) })
         devices = stack(); addView(devices)
         saved = stack(); addView(saved)
     }
 
     private fun codeCard(): LinearLayout = card().apply {
-        addView(heading("快速连接"))
-        addView(label("输入对方电脑上显示的 9 位设备码和 6 位验证码", 12.5f, UiTheme.muted).apply { setPadding(0, dp(2), 0, 0) })
-        device = input("设备码（9 位）").apply {
+        addView(heroBand("快速连接", "用 9 位设备码连接另一台电脑"))
+        device = input("9 位数字").apply {
             inputType = InputType.TYPE_CLASS_NUMBER
             keyListener=android.text.method.DigitsKeyListener.getInstance("0123456789 -")
+            textSize = 17f
+            letterSpacing = 0.08f
+            typeface = android.graphics.Typeface.MONOSPACE
             var changing=false
             addTextChangedListener(object:android.text.TextWatcher {
                 override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int) {}
@@ -323,30 +451,56 @@ class DashboardActivity : Activity() {
                 }
             })
         }
-        code = input("验证码（6 位）", true).apply {
+        code = input("6 位数字", true).apply {
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            textSize = 17f
+            letterSpacing = 0.12f
+            typeface = android.graphics.Typeface.MONOSPACE
         }
-        val fields = LinearLayout(this@DashboardActivity).apply { orientation = LinearLayout.HORIZONTAL }
-        fields.addView(device, LinearLayout.LayoutParams(0, dp(50), 1.3f).apply { topMargin = dp(12); rightMargin = dp(6) })
-        fields.addView(code, LinearLayout.LayoutParams(0, dp(50), 1f).apply { topMargin = dp(12); leftMargin = dp(6) })
+        val fields = LinearLayout(this@DashboardActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            isBaselineAligned = false
+        }
+        fields.addView(field("设备码", device), LinearLayout.LayoutParams(0, -2, 1.35f).apply { rightMargin = dp(7) })
+        fields.addView(field("验证码", code), LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(7) })
         addView(fields)
         connectButton = button("立即连接", true) { resolve(device.text.toString().trim(), code.text.toString().trim()) }
-        connectButton.layoutParams = LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(10) }
+        connectButton.layoutParams = LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(12) }
         addView(connectButton)
         device.setOnFocusChangeListener { _, focused -> if (!focused && device.text.isNotEmpty() && DeviceCode.clean(device.text.toString()).length != 9) device.error = "请输入 9 位设备码" }
         code.setOnEditorActionListener { _, _, _ -> connectButton.performClick(); true }
+        val actions = LinearLayout(this@DashboardActivity).apply { orientation = LinearLayout.HORIZONTAL }
+        actions.addView(secondaryButton("扫码连接", Glyph.QR) { startActivityForResult(Intent(this@DashboardActivity, ScanActivity::class.java), 41) },
+            LinearLayout.LayoutParams(0, dp(46), 1f).apply { topMargin = dp(9); rightMargin = dp(5) })
+        actions.addView(secondaryButton("粘贴链接", Glyph.COPY) { paste() },
+            LinearLayout.LayoutParams(0, dp(46), 1f).apply { topMargin = dp(9); leftMargin = dp(5) })
+        addView(actions)
         remember = CheckBox(this@DashboardActivity).apply {
-            minHeight=dp(46); isChecked = true
-            text = "记住这台电脑，下次一键连接"; setTextColor(UiTheme.inkSoft); textSize = 13f
+            minHeight=dp(46)
+            isChecked = true
+            text = "记住这台电脑，下次一键连接"
+            setTextColor(UiTheme.inkSoft)
+            textSize = 12.5f
+            typeface = UiTheme.sans()
             buttonTintList = android.content.res.ColorStateList.valueOf(UiTheme.brand)
+            setPadding(dp(2), 0, 0, 0)
         }
-        addView(remember, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        addView(remember, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
         // Quality is chosen before connecting, so it sits here, not behind a collapsed panel.
-        val qualityRow = LinearLayout(this@DashboardActivity).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        qualityRow.addView(label("画质", 13f, UiTheme.inkSoft), LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(12) })
+        val qualityRow = LinearLayout(this@DashboardActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        qualityRow.addView(LinearLayout(this@DashboardActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(IconView(this@DashboardActivity, Glyph.SLIDERS, UiTheme.muted, 15),
+                LinearLayout.LayoutParams(dp(15), dp(15)).apply { rightMargin = dp(7) })
+            addView(label("画质", 12.5f, UiTheme.inkSoft, true))
+        }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(12) })
         quality = spinner(QualityTiers.dashboardLabels)
-        qualityRow.addView(quality, LinearLayout.LayoutParams(0, -2, 1f))
-        addView(qualityRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+        qualityRow.addView(quality, LinearLayout.LayoutParams(0, dp(46), 1f))
+        addView(qualityRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         quality.setSelection(QualityTiers.index(savedQuality()))
         quality.onItemSelectedListener=object:AdapterView.OnItemSelectedListener {
             override fun onNothingSelected(parent:AdapterView<*>?) {}
@@ -354,14 +508,7 @@ class DashboardActivity : Activity() {
                 getSharedPreferences("connection",MODE_PRIVATE).edit().putString("qualityValue",qualityValues[position]).apply()
             }
         }
-        addView(View(this@DashboardActivity).apply { setBackgroundColor(UiTheme.line) },
-            LinearLayout.LayoutParams(-1, maxOf(1, dp(1))).apply { topMargin = dp(12) })
-        val actions = LinearLayout(this@DashboardActivity).apply { orientation = LinearLayout.HORIZONTAL }
-        actions.addView(button("扫码连接") { startActivityForResult(Intent(this@DashboardActivity, ScanActivity::class.java), 41) },
-            LinearLayout.LayoutParams(0, dp(46), 1f).apply { topMargin = dp(12); rightMargin = dp(5) })
-        actions.addView(button("粘贴链接") { paste() },
-            LinearLayout.LayoutParams(0, dp(46), 1f).apply { topMargin = dp(12); leftMargin = dp(5) })
-        addView(actions)
+        addView(hairline(), LinearLayout.LayoutParams(-1, maxOf(1, dp(1))).apply { topMargin = dp(14) })
         recent = stack()
         addView(recent)
         renderRecent()
@@ -374,7 +521,7 @@ class DashboardActivity : Activity() {
     }
 
     private fun preferenceSpinner(title: String, items: Array<String>, key: String, note: String? = null, defaultIndex: Int = 0) = stack().apply {
-        addView(label(title, 12.5f, UiTheme.inkSoft, true).apply { setPadding(0, dp(12), 0, 0) })
+        addView(label(title, 12.5f, UiTheme.inkSoft, true).apply { setPadding(0, dp(12), 0, dp(6)) })
         addView(spinner(items).apply {
             setSelection(getSharedPreferences("connection", MODE_PRIVATE).getInt(key, defaultIndex).coerceIn(0, items.size - 1))
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
@@ -384,39 +531,52 @@ class DashboardActivity : Activity() {
                 }
             }
         })
-        if (note != null) addView(label(note, 11.5f, UiTheme.muted).apply { setPadding(0, dp(4), 0, 0) })
+        if (note != null) addView(label(note, 11.5f, UiTheme.muted).apply {
+            setPadding(0, dp(5), 0, dp(2))
+            setLineSpacing(dp(2).toFloat(), 1f)
+        })
     }
 
     private fun managePage(): LinearLayout {
         val page = pageContainer()
         val local = card().apply {
-            addView(heading("账号"))
-            addView(FrameLayout(this@DashboardActivity).apply {
-                background = UiTheme.shape(this@DashboardActivity, UiTheme.brand, 22)
-                addView(label("V", 18f, Color.WHITE, true).apply { gravity = Gravity.CENTER },
-                    FrameLayout.LayoutParams(dp(44), dp(44)))
-            }, LinearLayout.LayoutParams(dp(44), dp(44)).apply { bottomMargin = dp(6) })
-            localInfo = text("")
-            addView(localInfo)
+            addView(heading("账号", glyph = Glyph.USER))
+            addView(LinearLayout(this@DashboardActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(FrameLayout(this@DashboardActivity).apply {
+                    background = UiTheme.gradient(this@DashboardActivity, Color.rgb(32, 144, 124), UiTheme.brandDeep, 26)
+                    addView(IconView(this@DashboardActivity, Glyph.USER, Color.WHITE, 22),
+                        FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+                }, LinearLayout.LayoutParams(dp(52), dp(52)).apply { rightMargin = dp(14) })
+                localInfo = label("", 12f, UiTheme.muted).apply {
+                    setLineSpacing(dp(3).toFloat(), 1f)
+                }
+                addView(localInfo, LinearLayout.LayoutParams(0, -2, 1f))
+            })
             accountAction = button(if (profile.optString("token").isNotEmpty()) "退出登录" else "登录 / 注册") { showAccount() }
             addView(accountAction)
         }
         trusted=stack().apply { visibility=View.GONE };local.addView(trusted)
         val preferences = card().apply {
-            addView(heading("操控与显示"))
+            addView(heading("操控与显示", glyph = Glyph.SLIDERS))
             addView(tipCard("Surface 直触模式", "在会话工具栏切换直触，适合触屏设备直接点按窗口。"))
             addView(preferenceSpinner("Win 键替代", WinSubstitute.labels, "winSubstitute", WinSubstitute.explanation))
             addView(preferenceSpinner("触控滚动方式", TouchpadScroll.Mode.values().map { it.label }.toTypedArray(), "scrollModeV2", defaultIndex = TouchpadScroll.Mode.SMOOTH.ordinal))
-            addView(button("会话显示设置（全屏、旋转、画面铺满）") { SessionDisplaySettings.show(this@DashboardActivity) })
+            addView(button("会话显示设置") { SessionDisplaySettings.show(this@DashboardActivity) })
+            addView(label("全屏、旋转与画面铺满", 11f, UiTheme.muted).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, dp(6), 0, 0)
+            })
         }
         val about = card().apply {
-            addView(heading("服务与支持"))
-            addView(button("服务器设置") { settings() })
-            addView(button("上传日志") { uploadDiagnostics() })
-            addView(button("使用帮助") {
+            addView(heading("服务与支持", glyph = Glyph.SHIELD))
+            addView(listRow(Glyph.SLIDERS, "服务器设置", "切换中转服务器与证书指纹") { settings() })
+            addView(listRow(Glyph.UPLOAD, "上传日志", "把本次运行诊断发送给维护者") { uploadDiagnostics() })
+            addView(listRow(Glyph.INFO, "使用帮助", "连接、手势与外设说明") {
                 ThemedDialogs.showMessage(this@DashboardActivity, ThemedDialogs.Style.XUAN_PAPER, "使用帮助", ExperienceMessages.HELP, "知道了")
             })
-            addView(button("许可证") {
+            addView(listRow(Glyph.LOCK, "开源许可证", "内置组件与许可文本") {
                 ThemedDialogs.showMessage(
                     this@DashboardActivity,
                     ThemedDialogs.Style.XUAN_PAPER,
@@ -426,7 +586,10 @@ class DashboardActivity : Activity() {
                     monospace = true
                 )
             })
-            addView(text("版本 ${packageManager.getPackageInfo(packageName, 0).versionName}", 12f, UiTheme.muted))
+            addView(text("VeloDesk ${packageManager.getPackageInfo(packageName, 0).versionName} · 青绿远控", 11f, UiTheme.muted).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, dp(10), 0, 0)
+            })
         }
         page.addView(homeLayout.settings(listOf("账号" to local, "操控与显示" to preferences, "服务与支持" to about)))
         return page
@@ -456,9 +619,13 @@ class DashboardActivity : Activity() {
         val isTablet = homeLayout is TabletHomeLayout
         tabs.forEachIndexed { i, tab ->
             val active = i == index
+            val ink = if (active) UiTheme.brandDeep else if (isTablet) UiTheme.inkSoft else UiTheme.muted
             tab.background = UiTheme.navItemBackground(this, active)
-            tab.setTextColor(if (active) UiTheme.brand else if (isTablet) UiTheme.inkSoft else UiTheme.muted)
-            tab.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+            tab.setTextColor(ink)
+            tab.setTypeface(UiTheme.sans(bold = active))
+            tab.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                GlyphDrawable(this, tabGlyphs.getOrElse(i) { Glyph.DEVICE }, ink, 18), null, null, null
+            )
         }
     }
 
@@ -503,41 +670,55 @@ class DashboardActivity : Activity() {
         val brand = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(VeloDeskLogo(this@DashboardActivity, if (isTablet) 38 else 34),
+            addView(VeloDeskLogo(this@DashboardActivity, if (isTablet) 40 else 36),
                 LinearLayout.LayoutParams(-2, -2))
             addView(stack().apply {
-                addView(label("VeloDesk", 17f, UiTheme.ink, true).apply { typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD) })
-                addView(label(if (isTablet) "设备管理" else "远程协助", 11f, UiTheme.muted))
+                addView(display("VeloDesk", if (isTablet) 18f else 17f))
+                addView(label(if (isTablet) "设备管理 · 远程协助" else "青绿远控", 10.5f, UiTheme.muted).apply {
+                    letterSpacing = 0.08f
+                    setPadding(0, dp(3), 0, 0)
+                })
             }, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(10) })
         }
 
-        account = if (isTablet) {
-            Button(this).apply {
-                text = "登录 / 注册"; isAllCaps = false; textSize = 13f
-                minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
-                stateListAnimator = null; gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                setPadding(dp(14), 0, dp(14), 0)
-                background = UiTheme.shape(this@DashboardActivity, UiTheme.surfaceSoft, 12, UiTheme.line)
-                setTextColor(UiTheme.inkSoft)
-                setOnClickListener { if (isEnabled) { actionSource=this;feedbackAt(this);showAccount() } }
-            }
-        } else {
-            compactButton("登录 / 注册") { showAccount() }
+        account = Button(this).apply {
+            text = "登录 / 注册"
+            isAllCaps = false
+            textSize = if (isTablet) 12.5f else 12f
+            typeface = UiTheme.sans(bold = true)
+            minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
+            stateListAnimator = null
+            elevation = 0f
+            gravity = (if (isTablet) Gravity.START else Gravity.CENTER) or Gravity.CENTER_VERTICAL
+            setPadding(dp(12), 0, dp(14), 0)
+            setCompoundDrawablesRelativeWithIntrinsicBounds(
+                GlyphDrawable(this@DashboardActivity, Glyph.USER, UiTheme.brandDeep, 15), null, null, null
+            )
+            compoundDrawablePadding = dp(6)
+            background = UiTheme.pressable(this@DashboardActivity, UiTheme.surface, UiTheme.soft, UiTheme.RADIUS_CHIP, UiTheme.line)
+            setTextColor(UiTheme.inkSoft)
+            setOnClickListener { if (isEnabled) { actionSource=this;feedbackAt(this);showAccount() } }
         }
 
-        // UU-style two-tab navigation: devices first, account/preferences second.
+        // Two-tab navigation: devices first, account/preferences second.
         listOf("设备", "我的").forEachIndexed { i, name ->
             val tab = Button(this).apply {
                 text = name
                 isAllCaps = false
-                textSize = if (isTablet) 14.5f else 13.5f
-                gravity = if (isTablet) Gravity.START or Gravity.CENTER_VERTICAL else Gravity.CENTER
-                if (isTablet) setPadding(dp(16), 0, dp(16), 0)
+                textSize = if (isTablet) 14f else 13f
+                typeface = UiTheme.sans(bold = true)
+                gravity = (if (isTablet) Gravity.START else Gravity.CENTER) or Gravity.CENTER_VERTICAL
+                setPadding(if (isTablet) dp(16) else dp(10), 0, if (isTablet) dp(16) else dp(10), 0)
+                setCompoundDrawablesRelativeWithIntrinsicBounds(
+                    GlyphDrawable(this@DashboardActivity, tabGlyphs[i], UiTheme.muted, 18), null, null, null
+                )
+                compoundDrawablePadding = dp(8)
                 minWidth = 0
                 minimumWidth = 0
                 minHeight = 0
                 minimumHeight = 0
                 stateListAnimator = null
+                elevation = 0f
                 setOnClickListener { showPage(i) }
             }
             tabs.add(tab)
@@ -547,20 +728,21 @@ class DashboardActivity : Activity() {
             visibility = View.GONE
             indeterminateTintList = android.content.res.ColorStateList.valueOf(UiTheme.brand)
         }
-        column.addView(progress, LinearLayout.LayoutParams(dp(28), dp(28)).apply {
+        column.addView(progress, LinearLayout.LayoutParams(dp(26), dp(26)).apply {
             gravity = Gravity.CENTER_HORIZONTAL
+            topMargin = dp(10)
         })
 
         pages.add(connectPage()); pages.add(managePage())
         pages.forEach { column.addView(it) }
 
-        status = text("", 12.5f, UiTheme.danger).apply {
+        status = text("", 12f, UiTheme.muted).apply {
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.VISIBLE
             text = "设备状态 · 正在读取"
-            setTextColor(UiTheme.muted)
-            background = UiTheme.shape(this@DashboardActivity, UiTheme.surface, 12, UiTheme.line)
-            setPadding(dp(12), dp(7), dp(12), dp(7))
+            typeface = UiTheme.sans(bold = true)
+            background = UiTheme.shape(this@DashboardActivity, UiTheme.surface, 11, UiTheme.line)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
             setOnClickListener { refreshDevices(true) }
         }
         // HomeLayout keeps the banner parameter for source compatibility; the new shell is banner-free.

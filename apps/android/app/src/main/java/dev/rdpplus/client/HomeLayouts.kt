@@ -19,8 +19,10 @@ private fun Activity.stack() = LinearLayout(this).apply { orientation = LinearLa
 private fun Activity.scrolling(child: View) = ScrollView(this).apply {
     isFillViewport = false
     isVerticalScrollBarEnabled = false
+    clipToPadding = false
     addView(child)
 }
+private fun Activity.hairline() = View(this).apply { setBackgroundColor(UiTheme.line) }
 
 private fun Activity.bounded(child: View, max: Int) = FrameLayout(this).apply {
     addView(child, FrameLayout.LayoutParams(-1, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
@@ -36,25 +38,33 @@ internal class PhoneHomeLayout(private val activity: Activity) : HomeLayout {
     override fun shell(brand: View, account: View, tabs: List<Button>, status: View, banner: View, content: LinearLayout): View = with(activity) {
         stack().apply {
             setBackgroundColor(UiTheme.bg)
+            // App bar: wordmark on the left, account chip on the right.
             addView(LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setBackgroundColor(UiTheme.railBg)
-                setPadding(dp(16), dp(10), dp(16), dp(10))
+                setPadding(dp(18), dp(12), dp(14), dp(12))
                 addView(brand, LinearLayout.LayoutParams(0, -2, 1f))
-                addView(account, LinearLayout.LayoutParams(-2, dp(38)))
+                addView(account, LinearLayout.LayoutParams(-2, dp(44)))
             }, LinearLayout.LayoutParams(-1, -2))
-            addView(View(activity).apply { setBackgroundColor(UiTheme.line) }, LinearLayout.LayoutParams(-1, maxOf(1, dp(1))))
-            addView(status, LinearLayout.LayoutParams(-1, -2).apply { setMargins(dp(16), dp(8), dp(16), 0) })
-            addView(scrolling(bounded(content, 580)), LinearLayout.LayoutParams(-1, 0, 1f))
-            addView(View(activity).apply { setBackgroundColor(UiTheme.line) }, LinearLayout.LayoutParams(-1, maxOf(1, dp(1))))
+            addView(hairline(), LinearLayout.LayoutParams(-1, maxOf(1, dp(1))))
+            addView(status, LinearLayout.LayoutParams(-2, -2).apply { setMargins(dp(18), dp(10), dp(18), dp(2)) })
+            addView(scrolling(bounded(content, 560)), LinearLayout.LayoutParams(-1, 0, 1f))
+            // Bottom navigation: two equal segments inside a quiet rail.
+            addView(hairline(), LinearLayout.LayoutParams(-1, maxOf(1, dp(1))))
             addView(LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(12), dp(8), dp(12), dp(8))
+                setPadding(dp(12), dp(7), dp(12), dp(7))
                 setBackgroundColor(UiTheme.railBg)
-                tabs.forEach { tab ->
-                    addView(tab, LinearLayout.LayoutParams(0, dp(46), 1f).apply { setMargins(dp(4), 0, dp(4), 0) })
+                tabs.forEachIndexed { index, tab ->
+                    addView(tab, LinearLayout.LayoutParams(0, dp(52), 1f).apply {
+                        setMargins(dp(3), 0, dp(3), 0)
+                    })
+                    if (index != tabs.lastIndex) {
+                        addView(View(activity).apply { setBackgroundColor(UiTheme.line) },
+                            LinearLayout.LayoutParams(maxOf(1, dp(1)), dp(24)))
+                    }
                 }
             }, LinearLayout.LayoutParams(-1, -2))
         }
@@ -76,39 +86,37 @@ internal class PhoneHomeLayout(private val activity: Activity) : HomeLayout {
 internal class TabletHomeLayout(private val activity: Activity) : HomeLayout {
     override fun shell(brand: View, account: View, tabs: List<Button>, status: View, banner: View, content: LinearLayout): View = with(activity) {
         val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        val railWidth = dp(if (isLandscape) 220 else 184)
+        val railWidth = dp(if (isLandscape) 228 else 196)
         LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(UiTheme.bg)
-            // Left Silk Navigation Rail
+            // Left navigation rail: wordmark, page list, account pinned to the bottom.
             addView(LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
                 setBackgroundColor(UiTheme.railBg)
                 addView(FrameLayout(activity).apply {
-                    setPadding(dp(16), dp(18), dp(16), dp(14))
+                    setPadding(dp(18), dp(20), dp(16), dp(16))
                     addView(brand)
                 }, LinearLayout.LayoutParams(-1, -2))
-                addView(View(activity).apply { setBackgroundColor(UiTheme.line) },
-                    LinearLayout.LayoutParams(-1, maxOf(1, dp(1))).apply { setMargins(dp(14), 0, dp(14), dp(8)) })
+                addView(hairline(), LinearLayout.LayoutParams(-1, maxOf(1, dp(1))).apply { setMargins(dp(16), 0, dp(16), dp(8)) })
                 addView(LinearLayout(activity).apply {
                     orientation = LinearLayout.VERTICAL
-                    setPadding(dp(12), dp(4), dp(12), dp(8))
+                    setPadding(dp(10), dp(4), dp(10), dp(8))
                     tabs.forEach { tab ->
-                        addView(tab, LinearLayout.LayoutParams(-1, dp(46)).apply { bottomMargin = dp(6) })
+                        addView(tab, LinearLayout.LayoutParams(-1, dp(50)).apply { bottomMargin = dp(4) })
                     }
                 }, LinearLayout.LayoutParams(-1, 0, 1f))
-                addView(View(activity).apply { setBackgroundColor(UiTheme.line) },
-                    LinearLayout.LayoutParams(-1, maxOf(1, dp(1))).apply { setMargins(dp(14), 0, dp(14), dp(8)) })
+                addView(hairline(), LinearLayout.LayoutParams(-1, maxOf(1, dp(1))).apply { setMargins(dp(16), 0, dp(16), dp(10)) })
                 addView(FrameLayout(activity).apply {
-                    setPadding(dp(12), dp(2), dp(12), dp(14))
-                    addView(account, FrameLayout.LayoutParams(-1, dp(44)))
+                    setPadding(dp(12), 0, dp(12), dp(14))
+                    addView(account, FrameLayout.LayoutParams(-1, dp(46)))
                 }, LinearLayout.LayoutParams(-1, -2))
             }, LinearLayout.LayoutParams(railWidth, -1))
-            addView(View(activity).apply { setBackgroundColor(UiTheme.line) }, LinearLayout.LayoutParams(maxOf(1, dp(1)), -1))
-            // Right Xuan Paper Main Canvas
+            addView(hairline(), LinearLayout.LayoutParams(maxOf(1, dp(1)), -1))
+            // Main canvas: status strip above the scrollable page.
             addView(stack().apply {
-                addView(status, LinearLayout.LayoutParams(-1, -2))
-                addView(scrolling(bounded(content, 1240)), LinearLayout.LayoutParams(-1, 0, 1f))
+                addView(status, LinearLayout.LayoutParams(-2, -2).apply { setMargins(dp(18), dp(12), dp(24), dp(2)) })
+                addView(scrolling(bounded(content, 1180)), LinearLayout.LayoutParams(-1, 0, 1f))
             }, LinearLayout.LayoutParams(0, -1, 1f))
         }
     }
@@ -116,7 +124,7 @@ internal class TabletHomeLayout(private val activity: Activity) : HomeLayout {
     private fun columns(left: View, right: View, leftWeight: Float = 1f): LinearLayout = with(activity) {
         LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
-            addView(left, LinearLayout.LayoutParams(0, -2, leftWeight).apply { rightMargin = dp(20) })
+            addView(left, LinearLayout.LayoutParams(0, -2, leftWeight).apply { rightMargin = dp(22) })
             addView(right, LinearLayout.LayoutParams(0, -2, 1f))
         }
     }

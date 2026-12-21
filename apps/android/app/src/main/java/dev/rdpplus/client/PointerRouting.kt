@@ -26,7 +26,12 @@ object PointerRouting {
         // positioned the system pointer. Raw pad coordinates are not screen pixels.
         return if(mouse) Mode.ABSOLUTE else Mode.IGNORE
     }
-    fun acceptPosition(ack: Long, latestMove: Long, captured: Boolean,
+    /**
+     * A host position may only replace the local one when every locally sent
+     * movement has already been applied. In relative mode Windows owns the
+     * cursor, so an acknowledged position is the truth (edge clamping included).
+     */
+    fun acceptPosition(ack: Long, latestMove: Long,
                        localMouse: Boolean = false, pendingMove: Boolean = false): Boolean =
-        !captured && !localMouse && !pendingMove && ack>=latestMove
+        !localMouse && !pendingMove && ack>=latestMove
 }

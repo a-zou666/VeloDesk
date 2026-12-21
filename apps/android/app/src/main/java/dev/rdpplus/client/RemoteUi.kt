@@ -52,6 +52,21 @@ class RemoteUi(private val activity: Activity) {
     val menu = remoteButton("工具栏")
     val hideTools = remoteButton("✕")
 
+    // kuku-style stage chrome: a light, auto-hiding toolbar pinned to the top edge.
+    private val stageBar = LinearLayout(activity)
+    private val stageActions = LinearLayout(activity)
+    private val stageKeyboard = stagePill("键盘")
+    private val stageMouse = stagePill("触控板")
+    private val stageFull = stagePill("全屏")
+    private val stageCenter = stagePill("控制中心", primary = true)
+    private val stageHide = FrameLayout(activity)
+    private val stageHideIcon = IconView(activity, Glyph.CHEVRON, UiTheme.stageMuted, 16)
+    private val panelTitle = label("控制中心", 15f, UiTheme.stageInk, true).apply { typeface = UiTheme.serif() }
+    private var stageVisible = false
+    private val hideStage = Runnable {
+        if (connected && !drawerOpen && !keyboardShown() && !mouseShown() && !statusShown()) setStageVisible(false)
+    }
+
     private val footerRow = LinearLayout(activity).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
@@ -67,10 +82,10 @@ class RemoteUi(private val activity: Activity) {
     }
     private val keyboardDock = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
     val mousePad = FrameLayout(activity)
-    val mouseLeft = remoteButton("左键")
-    val mouseRight = remoteButton("右键")
-    val mouseDrag = remoteButton("拖动")
-    val mouseClose = remoteButton("收起")
+    val mouseLeft = dockButton("左键")
+    val mouseRight = dockButton("右键")
+    val mouseDrag = dockButton("拖动")
+    val mouseClose = dockButton("收起")
     val mouseDock = LinearLayout(activity)
     private val home = ScrollView(activity)
     private val remote = FrameLayout(activity)
@@ -110,14 +125,15 @@ class RemoteUi(private val activity: Activity) {
         }
     }
 
-    private val reconnectText = label("重连中", 11.5f, UiTheme.hudInk)
+    private val reconnectText = label("重连中", 11.5f, UiTheme.stageInk)
     private val reconnectSpin = ProgressBar(activity, null, android.R.attr.progressBarStyleSmall).apply {
-        indeterminateTintList = ColorStateList.valueOf(UiTheme.hudTileActiveStroke)
+        indeterminateTintList = ColorStateList.valueOf(UiTheme.brand)
     }
     private val reconnectIndicator = LinearLayout(activity).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        background = UiTheme.shape(activity, UiTheme.hudBg, 16, UiTheme.hudLine)
+        background = UiTheme.shape(activity, UiTheme.stageBar, 14, UiTheme.line)
+        elevation = dp(4).toFloat()
         setPadding(dp(10), 0, dp(12), 0)
         addView(reconnectSpin, LinearLayout.LayoutParams(dp(16), dp(16)))
         addView(reconnectText, LinearLayout.LayoutParams(-2, -2).apply { leftMargin = dp(6) })
@@ -150,9 +166,9 @@ class RemoteUi(private val activity: Activity) {
         home.addView(center, FrameLayout.LayoutParams(-1, -1))
         homeContent.orientation = LinearLayout.VERTICAL
         homeContent.gravity = Gravity.CENTER_HORIZONTAL
-        homeContent.background = UiTheme.shape(activity, UiTheme.surface, 20, UiTheme.line)
-        homeContent.elevation = dp(4).toFloat()
-        homeContent.setPadding(dp(24), dp(22), dp(24), dp(24))
+        homeContent.background = UiTheme.card(activity)
+        homeContent.elevation = dp(8).toFloat()
+        homeContent.setPadding(dp(22), dp(20), dp(22), dp(22))
         center.addView(homeContent, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
         center.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             val avail = (center.width - dp(32)).coerceAtLeast(dp(260))
@@ -161,24 +177,50 @@ class RemoteUi(private val activity: Activity) {
                 homeContent.layoutParams = (homeContent.layoutParams as FrameLayout.LayoutParams).apply { this.width = width }
             }
         }
-        homeContent.addView(QingluLandscapeView(activity, showMoon = true, cornerRadiusDp = 14),
-            LinearLayout.LayoutParams(-1, dp(74)).apply { bottomMargin = dp(16) })
-        homeContent.addView(VeloDeskLogo(activity, 48),
-            LinearLayout.LayoutParams(dp(48), dp(48)).apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(12) })
-        homeContent.addView(TextView(activity).apply {
-            text = "VeloDesk · 青绿远控"; textSize = 22f; setTextColor(UiTheme.ink)
-            typeface = Typeface.create(Typeface.SERIF, Typeface.BOLD)
-            gravity = Gravity.CENTER
-            includeFontPadding = false
-        }, spaced(2))
-        homeContent.addView(status.apply { gravity = Gravity.CENTER }, spaced(10))
+        homeContent.addView(QingluLandscapeView(activity, showMoon = true, cornerRadiusDp = 18),
+            LinearLayout.LayoutParams(-1, dp(92)).apply { bottomMargin = dp(18) })
+        homeContent.addView(LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(VeloDeskLogo(activity, 44), LinearLayout.LayoutParams(dp(44), dp(44)).apply { rightMargin = dp(12) })
+            addView(LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(TextView(activity).apply {
+                    text = "VeloDesk"; textSize = 23f; setTextColor(UiTheme.ink)
+                    typeface = UiTheme.serif()
+                    includeFontPadding = false
+                })
+                addView(TextView(activity).apply {
+                    text = "青绿远控 · 端到端加密"; textSize = 11f; setTextColor(UiTheme.muted)
+                    includeFontPadding = false
+                    letterSpacing = .08f
+                    setPadding(0, dp(4), 0, 0)
+                })
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(16) })
+        // Route / security chips, the same language the session toolbar uses.
+        homeContent.addView(LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            listOf("端到端加密" to UiTheme.brandDeep, "自动择优线路" to UiTheme.brandDeep, "断线重连" to UiTheme.brandDeep)
+                .forEachIndexed { index, (chipText, ink) ->
+                    addView(label(chipText, 10.5f, ink, true).apply {
+                        setPadding(dp(10), dp(4), dp(10), dp(4))
+                        background = UiTheme.stageChip(activity, if (index == 0) UiTheme.soft else UiTheme.surfaceSoft, UiTheme.softBorder)
+                    }, LinearLayout.LayoutParams(-2, -2).apply { if (index > 0) leftMargin = dp(6) })
+                }
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
+        status.gravity = Gravity.CENTER
+        status.background = UiTheme.shape(activity, UiTheme.softer, 12, UiTheme.line)
+        status.setPadding(dp(14), dp(8), dp(14), dp(8))
+        homeContent.addView(status, LinearLayout.LayoutParams(-1, -2))
         progress.indeterminateTintList = ColorStateList.valueOf(UiTheme.brand)
-        homeContent.addView(progress, LinearLayout.LayoutParams(dp(34), dp(34)).apply {
-            gravity = Gravity.CENTER_HORIZONTAL; topMargin = dp(20); bottomMargin = dp(4)
+        homeContent.addView(progress, LinearLayout.LayoutParams(dp(32), dp(32)).apply {
+            gravity = Gravity.CENTER_HORIZONTAL; topMargin = dp(20); bottomMargin = dp(2)
         })
-        homeContent.addView(cancel, spaced(18, 48))
-        homeContent.addView(connect, spaced(10, 48)); connect.visibility = View.GONE
-        homeContent.addView(diagnostics, spaced(10, 48))
+        homeContent.addView(cancel, spaced(18, 50))
+        homeContent.addView(connect, spaced(10, 52)); connect.visibility = View.GONE
+        homeContent.addView(diagnostics, spaced(10, 46))
         diagnostics.visibility = View.GONE
 
         remote.setBackgroundColor(Color.BLACK)
@@ -188,14 +230,17 @@ class RemoteUi(private val activity: Activity) {
         remote.addView(viewport, FrameLayout.LayoutParams(-1, -1))
         remote.addView(controls, FrameLayout.LayoutParams(-1, -1))
 
-        // Status pill (only shown when explicitly opened)
+        // Status popover (only shown when explicitly opened)
+        remoteStatus.setTextColor(UiTheme.stageInk)
+        metrics.setTextColor(UiTheme.stageMuted)
+        capabilityHint.setTextColor(UiTheme.stageMuted)
         controls.addView(statusCard.apply {
             orientation = LinearLayout.VERTICAL
-            background = UiTheme.shape(activity, UiTheme.hudBg, 14, UiTheme.hudLine)
-            elevation = dp(6).toFloat()
-            setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = UiTheme.shape(activity, UiTheme.surface, 16, UiTheme.line)
+            elevation = dp(10).toFloat()
+            setPadding(dp(15), dp(10), dp(15), dp(10))
             addView(remoteStatus); addView(metrics); addView(capabilityHint)
-        }, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply { setMargins(dp(12), dp(12), dp(56), 0) })
+        }, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply { setMargins(dp(12), dp(112), dp(56), 0) })
         statusCard.visibility = View.GONE
 
         // Scrim behind open drawer: tapping anywhere outside closes drawer
@@ -224,74 +269,123 @@ class RemoteUi(private val activity: Activity) {
                 .apply()
         }
 
-        // Dark frosted control drawer
+        // Light floating control center (kuku-style), anchored below the stage toolbar.
         toolPanel.orientation = LinearLayout.VERTICAL
-        toolPanel.background = UiTheme.shape(activity, UiTheme.hudBg, 18, UiTheme.hudLine)
-        toolPanel.elevation = dp(12).toFloat()
+        toolPanel.background = UiTheme.shape(activity, UiTheme.surface, 22, UiTheme.line)
+        toolPanel.elevation = dp(14).toFloat()
         toolPanel.isClickable = true
-        controls.addView(toolPanel, FrameLayout.LayoutParams(dp(324), -1, Gravity.TOP or Gravity.END).apply {
-            setMargins(dp(10), dp(10), dp(10), dp(10))
+        controls.addView(toolPanel, FrameLayout.LayoutParams(dp(340), -2, Gravity.TOP or Gravity.END).apply {
+            setMargins(dp(10), dp(110), dp(10), dp(10))
         })
 
         remoteHeader.gravity = Gravity.CENTER_VERTICAL
-        remoteHeader.setPadding(dp(14), dp(12), dp(12), dp(10))
-        headerDot.background = UiTheme.shape(activity, UiTheme.success, 4)
-        val statusTitleRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(headerDot, LinearLayout.LayoutParams(dp(8), dp(8)).apply { rightMargin = dp(8) })
-            addView(headerStatus, LinearLayout.LayoutParams(0, -2, 1f))
-        }
-        val headerMeta = LinearLayout(activity).apply {
+        remoteHeader.setPadding(dp(16), dp(12), dp(10), dp(8))
+        remoteHeader.addView(LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            addView(statusTitleRow)
-            addView(headerMetrics, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2); leftMargin = dp(16) })
-        }
-        remoteHeader.addView(headerMeta, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(panelTitle)
+            addView(label("会话控制与画面设置", 10.5f, UiTheme.stageMuted).apply { setPadding(0, dp(3), 0, 0) })
+        }, LinearLayout.LayoutParams(0, -2, 1f))
         hideTools.apply {
-            textSize = 15f
-            minWidth = dp(36); minimumWidth = dp(36)
-            minHeight = dp(36); minimumHeight = dp(36)
+            textSize = 13f
+            minWidth = dp(32); minimumWidth = dp(32)
+            minHeight = dp(32); minimumHeight = dp(32)
             setPadding(0, 0, 0, 0)
         }
-        headerButtons.addView(hideTools, LinearLayout.LayoutParams(dp(36), dp(36)))
+        headerButtons.addView(hideTools, LinearLayout.LayoutParams(dp(32), dp(32)))
         remoteHeader.addView(headerButtons, LinearLayout.LayoutParams(-2, -2))
         toolPanel.addView(remoteHeader)
-        toolPanel.addView(View(activity).apply { setBackgroundColor(UiTheme.hudLine) },
+        toolPanel.addView(View(activity).apply { setBackgroundColor(UiTheme.line) },
             LinearLayout.LayoutParams(-1, maxOf(1, dp(1))))
 
         remoteStatus.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         toolPanel.addView(toolbarHost)
 
-        // Pinned drawer footer
-        drawerFooter.addView(View(activity).apply { setBackgroundColor(UiTheme.hudLine) },
+        // Footer: more settings + diagnostics; disconnect lives on the stage toolbar.
+        drawerFooter.addView(View(activity).apply { setBackgroundColor(UiTheme.line) },
             LinearLayout.LayoutParams(-1, maxOf(1, dp(1))))
         footerRow.setPadding(dp(14), dp(10), dp(14), dp(12))
-        footerRow.addView(more, LinearLayout.LayoutParams(0, dp(42), 1f))
-        footerRow.addView(liveDiagnostics, LinearLayout.LayoutParams(dp(64), dp(42)).apply { leftMargin = dp(8) })
-        footerRow.addView(disconnect, LinearLayout.LayoutParams(dp(78), dp(42)).apply { leftMargin = dp(8) })
+        footerRow.addView(more, LinearLayout.LayoutParams(0, dp(44), 1f))
+        footerRow.addView(liveDiagnostics, LinearLayout.LayoutParams(dp(72), dp(44)).apply { leftMargin = dp(8) })
         drawerFooter.addView(footerRow, LinearLayout.LayoutParams(-1, -2))
         toolPanel.addView(drawerFooter, LinearLayout.LayoutParams(-1, -2))
 
         configureToolbar()
 
-        // Slim edge-docked handle replacing the old top-center floating pill
+        // Stage toolbar: connection chips on top, quick pills underneath (auto-hides when idle).
+        stageBar.orientation = LinearLayout.VERTICAL
+        stageBar.background = UiTheme.stageBarBackground(activity)
+        stageBar.elevation = dp(10).toFloat()
+        stageBar.setPadding(dp(12), dp(8), dp(8), dp(8))
+        stageBar.visibility = View.GONE
+        controls.addView(stageBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply {
+            setMargins(dp(10), dp(10), dp(10), 0)
+        })
+        headerDot.background = UiTheme.shape(activity, UiTheme.success, 4)
+        headerStatus.setTextColor(UiTheme.stageInk)
+        headerMetrics.setTextColor(UiTheme.brandDeep)
+        headerMetrics.textSize = 10.5f
+        headerMetrics.setPadding(dp(8), dp(3), dp(8), dp(3))
+        headerMetrics.maxWidth = dp(156)
+        headerMetrics.background = UiTheme.stageChip(activity, UiTheme.soft)
+        stageBar.addView(LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(headerDot, LinearLayout.LayoutParams(dp(9), dp(9)).apply { rightMargin = dp(8) })
+            addView(headerStatus, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(headerMetrics, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(6) })
+            addView(stageHide, LinearLayout.LayoutParams(dp(32), dp(32)))
+        })
+        stageHide.apply {
+            background = UiTheme.pressable(activity, Color.TRANSPARENT, UiTheme.surfaceSoft, 16, null)
+            isClickable = true
+            isFocusable = true
+            contentDescription = "收起工具栏"
+            stageHideIcon.rotation = -90f
+            addView(stageHideIcon, FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
+            setOnClickListener { setStageVisible(false) }
+        }
+        stageActions.orientation = LinearLayout.HORIZONTAL
+        stageActions.gravity = Gravity.CENTER_VERTICAL
+        stageActions.setPadding(dp(2), 0, dp(2), 0)
+        listOf(stageKeyboard, stageMouse, stageFull).forEachIndexed { index, pill ->
+            stageActions.addView(pill, LinearLayout.LayoutParams(-2, dp(38)).apply {
+                if (index > 0) leftMargin = dp(6)
+            })
+        }
+        stageKeyboard.setOnClickListener { keyboard.performClick() }
+        stageMouse.setOnClickListener { mousePanel.performClick() }
+        stageFull.setOnClickListener { fullscreen.performClick() }
+        stageCenter.setOnClickListener { showTools(true) }
+        val actionRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(HorizontalScrollView(activity).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(stageActions)
+            }, LinearLayout.LayoutParams(0, dp(38), 1f))
+            addView(stageCenter, LinearLayout.LayoutParams(-2, dp(38)).apply { leftMargin = dp(8) })
+            addView(disconnect, LinearLayout.LayoutParams(-2, dp(38)).apply { leftMargin = dp(6) })
+        }
+        stageBar.addView(actionRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+
+        // Edge pull-tab: taps reveal the toolbar, dragging re-docks it.
         edgeTab.orientation = LinearLayout.VERTICAL
         edgeTab.gravity = Gravity.CENTER
-        edgeGrip.background = UiTheme.shape(activity, Color.argb(215, 255, 255, 255), 2)
+        edgeGrip.background = UiTheme.shape(activity, Color.argb(228, 255, 255, 255), 2)
         edgeMicDot.background = UiTheme.shape(activity, UiTheme.hudTileActiveStroke, 3)
         edgeMicDot.visibility = View.GONE
         edgeCamDot.background = UiTheme.shape(activity, UiTheme.success, 3)
         edgeCamDot.visibility = View.GONE
         edgeTab.addView(edgeMicDot, LinearLayout.LayoutParams(dp(5), dp(5)).apply { bottomMargin = dp(5) })
-        edgeTab.addView(edgeGrip, LinearLayout.LayoutParams(dp(3), dp(26)))
+        edgeTab.addView(edgeGrip, LinearLayout.LayoutParams(dp(4), dp(22)))
         edgeTab.addView(edgeCamDot, LinearLayout.LayoutParams(dp(5), dp(5)).apply { topMargin = dp(5) })
-        edgeHandle.addView(edgeTab, FrameLayout.LayoutParams(dp(20), dp(74), Gravity.CENTER_VERTICAL or Gravity.END))
-        edgeHandle.contentDescription = "展开远程控制抽屉"
-        controls.addView(edgeHandle, FrameLayout.LayoutParams(dp(34), dp(88), Gravity.TOP or Gravity.START))
+        edgeHandle.addView(edgeTab, FrameLayout.LayoutParams(dp(24), dp(68), Gravity.CENTER_VERTICAL or Gravity.END))
+        edgeHandle.contentDescription = "展开会话工具栏"
+        controls.addView(edgeHandle, FrameLayout.LayoutParams(dp(34), dp(76), Gravity.TOP or Gravity.START))
         applyEdgeHandleAppearance()
         makeEdgeDraggable(edgeHandle)
-        edgeHandle.setOnClickListener { showTools(true) }
+        edgeHandle.setOnClickListener { setStageVisible(true) }
+        edgeHandle.setOnLongClickListener { showTools(true); true }
         menu.setOnClickListener { showTools(true) }
 
         controls.addView(reconnectIndicator, FrameLayout.LayoutParams(-2, dp(32), Gravity.BOTTOM or Gravity.START).apply {
@@ -308,11 +402,20 @@ class RemoteUi(private val activity: Activity) {
 
         // Floating dark frosted virtual trackpad dock
         mouseDock.orientation = LinearLayout.VERTICAL
-        mouseDock.setPadding(dp(10), dp(8), dp(10), dp(10))
-        mouseDock.background = UiTheme.shape(activity, UiTheme.hudBg, 18, UiTheme.hudLine)
+        mouseDock.setPadding(dp(12), dp(8), dp(12), dp(12))
+        mouseDock.background = UiTheme.shape(activity, UiTheme.hudBg, 20, UiTheme.hudLine)
         mouseDock.elevation = dp(10).toFloat()
-        val mouseHeading = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL }
-        val handle = label("⠿  触控板", 12.5f, UiTheme.hudMuted)
+        val mouseHeading = LinearLayout(activity).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), 0, 0, dp(2))
+        }
+        val handle = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(IconView(activity, Glyph.MENU, UiTheme.hudMuted, 14),
+                LinearLayout.LayoutParams(dp(14), dp(14)).apply { rightMargin = dp(8) })
+            addView(label("触控板", 12.5f, UiTheme.hudMuted))
+        }
         mouseHeading.addView(handle, LinearLayout.LayoutParams(0, dp(40), 1f))
         mouseClose.apply {
             minWidth = dp(52); minimumWidth = dp(52)
@@ -320,21 +423,29 @@ class RemoteUi(private val activity: Activity) {
         }
         mouseHeading.addView(mouseClose, LinearLayout.LayoutParams(dp(56), dp(38)))
         mouseDock.addView(mouseHeading)
-        mousePad.background = UiTheme.shape(activity, Color.argb(190, 10, 17, 25), 12, UiTheme.hudLine)
+        mousePad.background = UiTheme.shape(activity, Color.argb(190, 9, 16, 14), 14, UiTheme.hudLine)
         mousePad.contentDescription = "虚拟触控板，滑动移动，轻点左键，长按右键，双指滚动"
-        mousePad.addView(label("⠿", 22f, UiTheme.hudMuted).apply { gravity = Gravity.CENTER }, FrameLayout.LayoutParams(-1, -1))
-        mouseDock.addView(mousePad, LinearLayout.LayoutParams(-1, dp(92)).apply { topMargin = dp(4) })
+        mousePad.addView(LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            addView(IconView(activity, Glyph.MOUSE, Color.argb(150, 235, 228, 214), 26))
+            addView(label("滑动移动 · 轻点左键 · 长按右键", 10.5f, UiTheme.hudMuted).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, dp(6), 0, 0)
+            })
+        }, FrameLayout.LayoutParams(-1, -1))
+        mouseDock.addView(mousePad, LinearLayout.LayoutParams(-1, dp(100)).apply { topMargin = dp(6) })
         val mouseRow = LinearLayout(activity)
         listOf(mouseLeft, mouseRight, mouseDrag).also { buttons ->
             buttons.forEachIndexed { idx, btn ->
-                mouseRow.addView(btn, LinearLayout.LayoutParams(0, dp(42), 1f).apply {
+                mouseRow.addView(btn, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
                     topMargin = dp(8)
                     if (idx > 0) leftMargin = dp(6)
                 })
             }
         }
         mouseDock.addView(mouseRow)
-        controls.addView(mouseDock, FrameLayout.LayoutParams(dp(280), -2, Gravity.BOTTOM or Gravity.END).apply {
+        controls.addView(mouseDock, FrameLayout.LayoutParams(dp(288), -2, Gravity.BOTTOM or Gravity.END).apply {
             bottomMargin = dp(12); rightMargin = dp(12)
         })
         makeDraggable(handle, mouseDock)
@@ -344,13 +455,19 @@ class RemoteUi(private val activity: Activity) {
         mouseDock.visibility = View.GONE
         val keyboardHeading = LinearLayout(activity).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(4), dp(8), dp(4))
+            setPadding(dp(14), dp(6), dp(10), dp(4))
         }
-        val keyboardHandle = label("⠿  电脑键盘", 12.5f, UiTheme.hudMuted)
-        val closeKbd = remoteButton("收起").apply { setOnClickListener { showKeyboard(false) } }
+        val keyboardHandle = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(IconView(activity, Glyph.KEYBOARD, UiTheme.hudMuted, 15),
+                LinearLayout.LayoutParams(dp(15), dp(15)).apply { rightMargin = dp(8) })
+            addView(label("电脑键盘", 12.5f, UiTheme.hudMuted))
+        }
+        val closeKbd = dockButton("收起").apply { setOnClickListener { showKeyboard(false) } }
         keyboardHeading.addView(keyboardHandle, LinearLayout.LayoutParams(0, dp(40), 1f))
         keyboardHeading.addView(closeKbd, LinearLayout.LayoutParams(dp(68), dp(38)))
-        keyboardDock.background = UiTheme.shape(activity, UiTheme.hudBg, 16, UiTheme.hudLine)
+        keyboardDock.background = UiTheme.shape(activity, UiTheme.hudBg, 18, UiTheme.hudLine)
         keyboardDock.elevation = dp(10).toFloat()
         keyboardDock.addView(keyboardHeading)
         keyboardDock.addView(keyboardScroll, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -437,17 +554,20 @@ class RemoteUi(private val activity: Activity) {
         (quickToggles + screenAndControl + touchAndKeys + more + liveDiagnostics + disconnect).forEach {
             it.setOnTouchListener { _, _ -> postponeTools(); false }
         }
-        chrome.tools(controls, toolPanel, remoteHeader, dockRight)
+        chrome.tools(controls, toolPanel, remoteHeader, dockRight, panelTopInset())
         chrome.toolbar(toolbarHost, sections, fullExtras)
         applyDrawerCorners()
+        stageKeyboard.visibility = if (hardwareKeyboard) View.GONE else View.VISIBLE
+        stageMouse.visibility = if (hardwareMouse) View.GONE else View.VISIBLE
+    }
+
+    private fun panelTopInset(): Int {
+        val barHeight = if (stageBar.height > 0) stageBar.height else dp(84)
+        return dp(10) + barHeight + dp(8)
     }
 
     private fun applyDrawerCorners() {
-        if (!chrome.isSideDrawer()) {
-            toolPanel.background = UiTheme.shapeCorners(activity, UiTheme.hudBg, 20, 20, 14, 14, UiTheme.hudLine)
-        } else {
-            toolPanel.background = UiTheme.shape(activity, UiTheme.hudBg, 18, UiTheme.hudLine)
-        }
+        toolPanel.background = UiTheme.shape(activity, UiTheme.surface, 22, UiTheme.line)
     }
 
     /** Physical mouse / keyboard attached or removed: rebuild only when the answer changes. */
@@ -464,6 +584,12 @@ class RemoteUi(private val activity: Activity) {
     fun message(text: String, error: Boolean = false) {
         status.text = text
         status.setTextColor(if (error) UiTheme.danger else UiTheme.muted)
+        status.background = UiTheme.shape(
+            activity,
+            if (error) UiTheme.dangerSoft else UiTheme.softer,
+            12,
+            if (error) UiTheme.dangerBorder else UiTheme.line
+        )
         sessionMessage = text
         updateSessionStatus()
     }
@@ -497,6 +623,7 @@ class RemoteUi(private val activity: Activity) {
     fun setReconnecting(active: Boolean, text: String = "重连中") {
         if (reconnectText.text.toString() != text) reconnectText.text = text
         reconnectIndicator.visibility = if (connected && active) View.VISIBLE else View.GONE
+        if (connected && active) setStageVisible(true)
     }
 
     fun showGestureHelp() {
@@ -563,15 +690,62 @@ class RemoteUi(private val activity: Activity) {
         if (connected) {
             positionEdgeHandle()
             wakeEdgeHandle()
+            setStageVisible(true)
         } else {
             root.removeCallbacks(fadeHandle)
+            root.removeCallbacks(hideStage)
+            stageVisible = false
+            stageBar.visibility = View.GONE
             setBusy(false)
             keyboardPanel.clearModifiers()
         }
     }
 
-    fun setFullscreen(full: Boolean) { fullscreen.text = if (full) "退出全屏" else "全屏" }
+    fun setFullscreen(full: Boolean) {
+        fullscreen.text = if (full) "退出全屏" else "全屏"
+        stageFull.text = if (full) "退出全屏" else "全屏"
+        selected(stageFull, full)
+    }
+
     fun setLandscape(landscape: Boolean) { rotate.text = if (landscape) "切换竖屏" else "切换横屏" }
+
+    /** Reveals or folds the top toolbar; it auto-folds again when the session is left untouched. */
+    fun setStageVisible(show: Boolean) {
+        if (!connected) {
+            stageVisible = false
+            stageBar.visibility = View.GONE
+            return
+        }
+        if (stageVisible == show) return
+        stageVisible = show
+        stageBar.animate().cancel()
+        root.removeCallbacks(hideStage)
+        if (show) {
+            stageBar.visibility = View.VISIBLE
+            stageBar.alpha = 0f
+            stageBar.translationY = -dp(16).toFloat()
+            stageBar.animate().alpha(1f).translationY(0f).setDuration(180)
+                .setInterpolator(DecelerateInterpolator()).start()
+            edgeHandle.visibility = if (drawerOpen) View.GONE else View.VISIBLE
+            scheduleStageHide()
+        } else {
+            stageBar.animate().alpha(0f).translationY(-dp(16).toFloat()).setDuration(150).withEndAction {
+                if (!stageVisible) stageBar.visibility = View.GONE
+            }.start()
+            if (connected && !drawerOpen) {
+                edgeHandle.visibility = View.VISIBLE
+                wakeEdgeHandle()
+            }
+        }
+        if (drawerOpen) chrome.tools(controls, toolPanel, remoteHeader, dockRight, panelTopInset())
+    }
+
+    fun stageBarShown() = stageVisible
+
+    private fun scheduleStageHide() {
+        root.removeCallbacks(hideStage)
+        if (connected && stageVisible && !drawerOpen) root.postDelayed(hideStage, 8000)
+    }
 
     fun showTools(show: Boolean) {
         drawerOpen = show
@@ -581,7 +755,9 @@ class RemoteUi(private val activity: Activity) {
         root.removeCallbacks(autoHide)
         if (show) {
             updateSessionStatus()
-            chrome.tools(controls, toolPanel, remoteHeader, dockRight)
+            setStageVisible(true)
+            root.removeCallbacks(hideStage)
+            chrome.tools(controls, toolPanel, remoteHeader, dockRight, panelTopInset())
             applyDrawerCorners()
             overlays.show(SessionOverlays.Kind.TOOLS, android.os.SystemClock.elapsedRealtime())
             edgeHandle.visibility = View.GONE
@@ -592,13 +768,13 @@ class RemoteUi(private val activity: Activity) {
             toolPanel.visibility = View.VISIBLE
             toolPanel.alpha = 1f
             if (chrome.isSideDrawer()) {
-                val shift = (toolPanel.layoutParams.width.takeIf { it > 0 } ?: dp(324)).toFloat()
+                val shift = (toolPanel.layoutParams.width.takeIf { it > 0 } ?: dp(340)).toFloat()
                 toolPanel.translationY = 0f
                 toolPanel.translationX = if (dockRight) shift else -shift
                 toolPanel.animate().translationX(0f).setDuration(180).setInterpolator(DecelerateInterpolator()).start()
             } else {
                 toolPanel.translationX = 0f
-                toolPanel.translationY = dp(48).toFloat()
+                toolPanel.translationY = dp(40).toFloat()
                 toolPanel.alpha = 0f
                 toolPanel.animate().translationY(0f).alpha(1f).setDuration(180).setInterpolator(DecelerateInterpolator()).start()
             }
@@ -613,6 +789,7 @@ class RemoteUi(private val activity: Activity) {
             if (connected) {
                 positionEdgeHandle()
                 wakeEdgeHandle()
+                scheduleStageHide()
             }
         }
     }
@@ -629,7 +806,9 @@ class RemoteUi(private val activity: Activity) {
         keyboardPanel.visibility = if (show) View.VISIBLE else View.GONE
         keyboardScroll.visibility = keyboardPanel.visibility
         keyboardDock.visibility = keyboardPanel.visibility
-        if (show) { showMouse(false); showTools(false) } else keyboardPanel.clearModifiers()
+        selected(stageKeyboard, show)
+        if (show) { showMouse(false); showTools(false); setStageVisible(true) } else keyboardPanel.clearModifiers()
+        if (!show) scheduleStageHide()
         updateKeyboardSpace()
     }
 
@@ -637,7 +816,9 @@ class RemoteUi(private val activity: Activity) {
         if (show) overlays.show(SessionOverlays.Kind.MOUSE, android.os.SystemClock.elapsedRealtime())
         else overlays.close(SessionOverlays.Kind.MOUSE)
         mouseDock.visibility = if (show) View.VISIBLE else View.GONE
+        selected(stageMouse, show)
         if (show) { showKeyboard(false); showTools(false) }
+        if (!show) scheduleStageHide()
     }
 
     fun keyboardShown() = keyboardPanel.visibility == View.VISIBLE
@@ -673,10 +854,11 @@ class RemoteUi(private val activity: Activity) {
 
     private fun applyEdgeHandleAppearance() {
         edgeTab.background = if (dockRight) {
-            UiTheme.shapeCorners(activity, UiTheme.hudHandleBg, 13, 0, 0, 13, UiTheme.hudHandleStroke)
+            UiTheme.shapeCorners(activity, UiTheme.stageBar, 12, 0, 0, 12, UiTheme.lineStrong)
         } else {
-            UiTheme.shapeCorners(activity, UiTheme.hudHandleBg, 0, 13, 13, 0, UiTheme.hudHandleStroke)
+            UiTheme.shapeCorners(activity, UiTheme.stageBar, 0, 12, 12, 0, UiTheme.lineStrong)
         }
+        edgeGrip.setBackgroundColor(UiTheme.stageMuted)
         val lp = edgeTab.layoutParams as FrameLayout.LayoutParams
         lp.gravity = Gravity.CENTER_VERTICAL or (if (dockRight) Gravity.END else Gravity.START)
         edgeTab.layoutParams = lp
@@ -688,8 +870,8 @@ class RemoteUi(private val activity: Activity) {
         if (availW <= 0 || availH <= 0) return
         val lp = edgeHandle.layoutParams as FrameLayout.LayoutParams
         val handleW = lp.width.takeIf { it > 0 } ?: dp(34)
-        val handleH = lp.height.takeIf { it > 0 } ?: dp(88)
-        val topMin = dp(44)
+        val handleH = lp.height.takeIf { it > 0 } ?: dp(76)
+        val topMin = dp(96)
         val bottomMax = (availH - dp(44)).coerceAtLeast(topMin + handleH)
         val span = (bottomMax - handleH - topMin).coerceAtLeast(0)
         val targetTop = EdgeDockMath.clampY(topMin + dockRatioY * span, topMin, bottomMax, handleH).toInt()
@@ -756,7 +938,7 @@ class RemoteUi(private val activity: Activity) {
                             .apply()
                         applyEdgeHandleAppearance()
                         positionEdgeHandle()
-                        chrome.tools(controls, toolPanel, remoteHeader, dockRight)
+                        chrome.tools(controls, toolPanel, remoteHeader, dockRight, panelTopInset())
                         wakeEdgeHandle()
                     } else if (event.actionMasked == MotionEvent.ACTION_UP) {
                         v.performClick()
@@ -858,7 +1040,7 @@ class RemoteUi(private val activity: Activity) {
 
     fun selected(button: Button, selected: Boolean) {
         button.isSelected = selected
-        button.setTextColor(UiTheme.hudButtonText(button === disconnect))
+        button.setTextColor(UiTheme.stagePillText(danger = button === disconnect))
         button.contentDescription = "${button.text}，${if (selected) "已开启" else "未开启"}"
         if (button === drag) {
             mouseDrag.isSelected = selected
@@ -875,15 +1057,37 @@ class RemoteUi(private val activity: Activity) {
     }
 
     private fun button(text: String, primary: Boolean = false): Button = Button(activity).apply {
-        this.text = text; textSize = 14f; isAllCaps = false
+        this.text = text; textSize = 15f; isAllCaps = false
+        typeface = UiTheme.sans(bold = true)
+        letterSpacing = .02f
         minWidth = dp(48); minimumWidth = dp(48); minHeight = dp(48); minimumHeight = dp(48)
-        setPadding(dp(12), 0, dp(12), 0); stateListAnimator = null
+        setPadding(dp(14), 0, dp(14), 0); stateListAnimator = null; elevation = 0f
         background = UiTheme.buttonBackground(activity, primary)
         setTextColor(UiTheme.buttonText(primary))
         contentDescription = text
     }
 
-    private fun remoteButton(text: String, danger: Boolean = false) = Button(activity).apply {
+    /** Light pill used by the stage toolbar and the control center (kuku-style). */
+    private fun stagePill(text: String, primary: Boolean = false, danger: Boolean = false) = Button(activity).apply {
+        this.text = text
+        textSize = 12.5f
+        isAllCaps = false
+        setSingleLine()
+        ellipsize = TextUtils.TruncateAt.END
+        minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
+        setPadding(dp(13), 0, dp(13), 0)
+        stateListAnimator = null
+        elevation = 0f
+        background = UiTheme.stagePillBackground(activity, primary, danger)
+        setTextColor(UiTheme.stagePillText(primary, danger))
+        contentDescription = text
+        isFocusable = false
+    }
+
+    private fun remoteButton(text: String, danger: Boolean = false) = stagePill(text, danger = danger)
+
+    /** Dark pill used by the floating trackpad and keyboard docks over the picture. */
+    private fun dockButton(text: String, danger: Boolean = false) = Button(activity).apply {
         this.text = text
         textSize = 12.5f
         isAllCaps = false
@@ -892,6 +1096,7 @@ class RemoteUi(private val activity: Activity) {
         minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
         setPadding(dp(10), 0, dp(10), 0)
         stateListAnimator = null
+        elevation = 0f
         background = UiTheme.hudButtonBackground(activity, danger)
         setTextColor(UiTheme.hudButtonText(danger))
         contentDescription = text

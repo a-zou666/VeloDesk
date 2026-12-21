@@ -113,7 +113,7 @@ object ThemedDialogs {
         val maxW = min(dp(activity, wideDp), (dm.widthPixels * 0.92f).toInt())
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            background = UiTheme.shape(activity, p.bg, 18, p.border)
+            background = UiTheme.shape(activity, p.bg, 22, p.border)
             elevation = dp(activity, 12).toFloat()
             val pad = dp(activity, 18)
             setPadding(pad, dp(activity, 16), pad, dp(activity, 14))
@@ -153,7 +153,7 @@ object ThemedDialogs {
             textSize = 13.5f
             gravity = Gravity.CENTER
             setTextColor(p.muted)
-            background = pressable(activity, p.card, p.cardPressed, 15, p.border)
+            background = pressable(activity, p.card, p.cardPressed, 16, p.border)
             setOnClickListener { if (cancelable) dialog.dismiss() }
         }
         header.addView(closeBtn, LinearLayout.LayoutParams(dp(activity, 30), dp(activity, 30)).apply {
@@ -234,7 +234,7 @@ object ThemedDialogs {
                 else -> p.ink
             }
         )
-        background = pressable(context, normalBg, pressedBg, 11, stroke)
+        background = pressable(context, normalBg, pressedBg, 12, stroke)
         minHeight = dp(context, 38)
         minimumHeight = dp(context, 38)
         setPadding(dp(context, 16), dp(context, 6), dp(context, 16), dp(context, 6))

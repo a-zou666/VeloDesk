@@ -133,7 +133,7 @@ public class ReleaseMediaInstrumentation extends Instrumentation {
                 for(int i=0;i<30&&!captured.get();i++){runOnMainSync(()->captured.set(remoteSurface.hasPointerCapture()));SystemClock.sleep(50);}
                 if(!captured.get())throw new Exception("Recapture failed");
             }
-            Bundle result=new Bundle();result.putString("stream","PASS: rendered="+frames.get()+", non-debug R8 APK: real video, Android-dispatched plain typing, Ctrl+C, Esc, left click, captured dedicated deltas, 50 idle samples, batched movement and 3 release/recapture cycles. releasedTargets="+targets+" "+metrics);finish(Activity.RESULT_OK,result);
+            Bundle result=new Bundle();result.putString("stream","PASS: rendered="+frames.get()+", non-debug R8 APK: real video, Android-dispatched plain typing, Ctrl+C, Esc, left click, captured raw relative deltas, 50 idle samples, batched movement and 3 release/recapture cycles. releasedTargets="+targets+" "+metrics);finish(Activity.RESULT_OK,result);
         }catch(Throwable error){StringWriter trace=new StringWriter();error.printStackTrace(new PrintWriter(trace));Bundle result=new Bundle();result.putString("stream","FAIL: "+trace);finish(Activity.RESULT_CANCELED,result);}
         finally{file.delete();if(app!=null){Activity activity=app;runOnMainSync(activity::finish);}}
     }

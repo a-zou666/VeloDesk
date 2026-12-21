@@ -8,8 +8,8 @@
 #include <cstdint>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <span>
-#include <unordered_map>
 #include <vector>
 #include "rdpplus/display.hpp"
 #include "rdpplus/protocol.hpp"
@@ -65,12 +65,13 @@ class TouchInjector {
   }
 
   std::vector<POINTER_TOUCH_INFO> build_frame(const std::vector<TouchContact>& contacts,
-                                              const rp::DisplayGeometry& g,
-                                              std::vector<uint16_t>* newly_added = nullptr) {
+                                              const rp::DisplayGeometry& g) {
     std::vector<POINTER_TOUCH_INFO> frame;
     std::vector<uint16_t> mentioned;
     std::vector<uint16_t> to_remove;
     mentioned.reserve(contacts.size());
+    update_bounds(g);
+    const int radius = contact_radius();
 
     auto already_mentioned = [&](uint16_t id) {
       return std::find(mentioned.begin(), mentioned.end(), id) != mentioned.end();
@@ -87,21 +88,23 @@ class TouchInjector {
         if (it != active_.end()) {
           it->second.px = px;
           it->second.py = py;
-          frame.push_back(make_touch(it->second.win_id, px, py,
-              touch_flags(c.id, POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT)));
+          frame.push_back(bounded_touch(it->second.win_id, px, py,
+              touch_flags(c.id, POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT), radius));
         } else if (auto win_id = alloc_id()) {
           const bool starts_sequence = active_.empty();
           active_[c.id] = Slot{*win_id, px, py};
           if (!primary_id_ && starts_sequence) primary_id_ = c.id;
-          if (newly_added) newly_added->push_back(c.id);
-          frame.push_back(make_touch(*win_id, px, py,
-              touch_flags(c.id, POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT)));
+          frame.push_back(bounded_touch(*win_id, px, py,
+              touch_flags(c.id, POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT), radius));
         }
       } else {
         if (it != active_.end()) {
           POINTER_FLAGS flags = touch_flags(c.id, POINTER_FLAG_UP);
           if (c.state == kTouchCancel) flags |= POINTER_FLAG_CANCELED;
-          frame.push_back(make_touch(it->second.win_id, px, py, flags));
+          // Win32 rejects an UP whose point differs from the last injected
+          // UPDATE and then cancels every active contact. Surface-class
+          // hardware lifts at the last reported point, so do the same.
+          frame.push_back(bounded_touch(it->second.win_id, it->second.px, it->second.py, flags, radius));
           to_remove.push_back(c.id);
         }
       }
@@ -109,9 +112,18 @@ class TouchInjector {
 
     for (const auto& [id, slot] : active_) {
       if (!already_mentioned(id)) {
-        frame.push_back(make_touch(slot.win_id, slot.px, slot.py,
-            touch_flags(id, POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT)));
+        frame.push_back(bounded_touch(slot.win_id, slot.px, slot.py,
+            touch_flags(id, POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT), radius));
       }
+    }
+
+    // Keep the primary contact first, as a real digitizer reports it.
+    if (primary_id_) {
+      auto primary = active_.find(*primary_id_);
+      auto slot = std::find_if(frame.begin(), frame.end(), [&](const POINTER_TOUCH_INFO& info) {
+        return primary != active_.end() && info.pointerInfo.pointerId == primary->second.win_id;
+      });
+      if (slot != frame.end() && slot != frame.begin()) std::rotate(frame.begin(), slot, slot + 1);
     }
 
     for (uint16_t id : to_remove) {
@@ -130,8 +142,8 @@ class TouchInjector {
     std::vector<POINTER_TOUCH_INFO> frame;
     frame.reserve(active_.size());
     for (const auto& [id, slot] : active_) {
-      frame.push_back(make_touch(slot.win_id, slot.px, slot.py,
-          POINTER_FLAG_UP | POINTER_FLAG_CANCELED));
+      frame.push_back(bounded_touch(slot.win_id, slot.px, slot.py,
+          POINTER_FLAG_UP | POINTER_FLAG_CANCELED, contact_radius()));
     }
     clear_slots();
     return frame;
@@ -152,21 +164,30 @@ class TouchInjector {
     std::vector<POINTER_TOUCH_INFO> frame;
     frame.reserve(active_.size());
     for (const auto& [id, slot] : active_) {
-      frame.push_back(make_touch(slot.win_id, slot.px, slot.py,
-          POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT));
+      frame.push_back(bounded_touch(slot.win_id, slot.px, slot.py,
+          POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, contact_radius()));
     }
     return frame;
   }
 
+  /** Injects one surface-style contact frame; a rejected frame is fully forgotten. */
   bool inject(const std::vector<TouchContact>& contacts, const rp::DisplayGeometry& g,
               bool system_host, const std::function<bool()>& follow_desktop, int64_t now_ms = 0) {
-    std::vector<uint16_t> newly_added;
-    auto frame = build_frame(contacts, g, &newly_added);
+    auto frame = build_frame(contacts, g);
     if (frame.empty()) return true;
     if (!initialized_) {
+      // Touch injection can be unavailable (e.g. a session without a touch
+      // digitizer); retry rarely instead of on every contact frame.
+      if (now_ms && now_ms < retry_init_ms_) { clear_slots(); return false; }
       initialized_ = InitializeTouchInjection(UINT32(kMaxTouchContacts), TOUCH_FEEDBACK_NONE) != FALSE;
+      if (!initialized_) {
+        retry_init_ms_ = now_ms + 5000;
+        log_failure("TOUCH_INIT_FAILED", 0, now_ms);
+        clear_slots();
+        return false;
+      }
     }
-    if (initialized_ && InjectTouchInput(UINT32(frame.size()), frame.data())) {
+    if (InjectTouchInput(UINT32(frame.size()), frame.data())) {
       last_inject_ms_ = now_ms;
       return true;
     }
@@ -177,12 +198,11 @@ class TouchInjector {
         return true;
       }
     }
-    const DWORD err = GetLastError();
-    std::cerr << "TOUCH_INJECT_FAILED win32=" << err << '\n';
-    auto cancel = build_cancel_except(newly_added);
-    if (!cancel.empty() && initialized_) {
-      InjectTouchInput(UINT32(cancel.size()), cancel.data());
-    }
+    // Win32 cancels every active contact when a frame is rejected. Drop all
+    // local slots so the next contact frame starts a valid fresh sequence
+    // instead of updating pointers Windows has already forgotten.
+    log_failure("TOUCH_INJECT_FAILED", GetLastError(), now_ms);
+    clear_slots();
     return false;
   }
 
@@ -201,10 +221,8 @@ class TouchInjector {
         return;
       }
     }
-    const DWORD err = GetLastError();
-    std::cerr << "TOUCH_KEEPALIVE_FAILED win32=" << err << '\n';
-    auto cancel = build_cancel_all();
-    if (!cancel.empty()) InjectTouchInput(UINT32(cancel.size()), cancel.data());
+    log_failure("TOUCH_KEEPALIVE_FAILED", GetLastError(), now_ms);
+    clear_slots();
   }
 
   void cancel_all(bool system_host, const std::function<bool()>& follow_desktop) {
@@ -244,12 +262,28 @@ class TouchInjector {
     last_inject_ms_ = 0;
   }
 
+  /** Finger-sized contact area for the current desktop geometry. */
+  static int contact_radius(const rp::DisplayGeometry& g) {
+    const int short_side = std::min(g.native_width, g.native_height);
+    return std::clamp(short_side / 64, 6, 48);
+  }
+  int contact_radius() const { return radius_; }
+
+  void update_bounds(const rp::DisplayGeometry& g) {
+    native_left_ = g.origin_x;
+    native_top_ = g.origin_y;
+    native_right_ = g.origin_x + std::max(0, g.native_width) - 1;
+    native_bottom_ = g.origin_y + std::max(0, g.native_height) - 1;
+    radius_ = contact_radius(g);
+  }
+
   POINTER_FLAGS touch_flags(uint16_t id, POINTER_FLAGS flags) const {
     if (primary_id_ && *primary_id_ == id) flags |= POINTER_FLAG_PRIMARY;
     return flags;
   }
 
-  static POINTER_TOUCH_INFO make_touch(uint32_t win_id, int32_t px, int32_t py, POINTER_FLAGS flags) {
+  static POINTER_TOUCH_INFO make_touch(uint32_t win_id, int32_t px, int32_t py,
+                                       POINTER_FLAGS flags, int radius) {
     POINTER_TOUCH_INFO info{};
     info.pointerInfo.pointerType = PT_TOUCH;
     info.pointerInfo.pointerId = win_id;
@@ -258,15 +292,38 @@ class TouchInjector {
     info.pointerInfo.ptPixelLocation.y = py;
     info.touchFlags = TOUCH_FLAG_NONE;
     info.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
-    info.rcContact = RECT{px - 10, py - 10, px + 10, py + 10};
+    info.rcContact = RECT{px - radius, py - radius, px + radius, py + radius};
     info.orientation = 90;
     info.pressure = 32000;
     return info;
   }
 
-  std::unordered_map<uint16_t, Slot> active_;
+  /** Keep the contact rect on the digitizer; a Surface never reports past its bezel. */
+  POINTER_TOUCH_INFO bounded_touch(uint32_t win_id, int32_t px, int32_t py,
+                                   POINTER_FLAGS flags, int radius) const {
+    auto info = make_touch(win_id, px, py, flags, radius);
+    info.rcContact.left = std::max<LONG>(info.rcContact.left, native_left_);
+    info.rcContact.top = std::max<LONG>(info.rcContact.top, native_top_);
+    info.rcContact.right = std::min<LONG>(info.rcContact.right, native_right_);
+    info.rcContact.bottom = std::min<LONG>(info.rcContact.bottom, native_bottom_);
+    if (info.rcContact.right < info.rcContact.left) info.rcContact.right = info.rcContact.left;
+    if (info.rcContact.bottom < info.rcContact.top) info.rcContact.bottom = info.rcContact.top;
+    return info;
+  }
+
+  void log_failure(const char* what, DWORD error, int64_t now_ms) {
+    if (now_ms && now_ms - last_log_ms_ < 2000) return;
+    last_log_ms_ = now_ms;
+    std::cerr << what;
+    if (error) std::cerr << " win32=" << error;
+    std::cerr << '\n';
+  }
+
+  std::map<uint16_t, Slot> active_;
   std::array<bool, kMaxTouchContacts> used_ids_{};
   std::optional<uint16_t> primary_id_;
   bool initialized_ = false;
-  int64_t last_inject_ms_ = 0;
+  int64_t last_inject_ms_ = 0, retry_init_ms_ = 0, last_log_ms_ = -2000;
+  int32_t native_left_ = 0, native_top_ = 0, native_right_ = INT32_MAX, native_bottom_ = INT32_MAX;
+  int radius_ = 10;
 };
