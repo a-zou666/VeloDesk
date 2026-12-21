@@ -22,6 +22,9 @@ enum class Type : uint8_t {
   relative_move = 15,  // dx, dy in mouse counts
   // Capability 512: 0 returns to absolute positioning, 1 selects relative input.
   mouse_mode = 16,
+  // Capability 1024: the client asks once which host build it is talking to.
+  host_info_request = 17,
+  host_info = 18,  // UTF-8 version/build string
 };
 inline constexpr size_t header_size = 24;
 inline constexpr size_t max_payload = 4096;
@@ -50,6 +53,8 @@ inline size_t payload_size(Type type) {
     case Type::touch: return max_payload + 1; // variable: 1 + count * 12 (count 1..10)
     case Type::relative_move: return 8; // dx, dy
     case Type::mouse_mode: return 1; // 0 absolute, 1 relative
+    case Type::host_info_request: return 0;
+    case Type::host_info: return max_payload + 1; // variable UTF-8, see valid_payload_size
   }
   return max_payload + 1;
 }
@@ -57,6 +62,7 @@ inline bool valid_payload_size(Type type, size_t size) {
   if(type==Type::text)return size>=2 && size<=max_payload && size%2==0;
   if(type==Type::cursor_image)return size>=18 && size<=max_payload;
   if(type==Type::touch)return size>=13 && size<=121 && (size-1)%12==0;
+  if(type==Type::host_info)return size>=1 && size<=196;
   return size<=max_payload && size==payload_size(type);
 }
 struct Message {

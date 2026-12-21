@@ -20,6 +20,9 @@ object Wire {
     const val RELATIVE_MOVE = 15
     /** 0 = absolute positioning, 1 = relative input. */
     const val MOUSE_MODE = 16
+    /** Ask a capable host which build is serving this session. */
+    const val HOST_INFO_REQUEST = 17
+    const val HOST_INFO = 18
     const val CAPABILITY_POINTER = 16
     /** Video over RDPT, the host's own UDP transport (rdpt/RdptVideo.kt). */
     const val CAPABILITY_RDPT = 64
@@ -28,7 +31,9 @@ object Wire {
     const val CAPABILITY_TEXT_EDITABLE = 256
     /** The host accepts RELATIVE_MOVE / MOUSE_MODE. */
     const val CAPABILITY_RELATIVE_MOUSE = 512
-    private val sizes = mapOf(1 to 8, 2 to 8, 3 to 10, 4 to 16, 5 to 4, 6 to 0, 7 to 20, 8 to 8, 9 to 8, 12 to 0, 13 to 16, 15 to 8, 16 to 1)
+    /** The host answers HOST_INFO_REQUEST with its build string. */
+    const val CAPABILITY_HOST_INFO = 1024
+    private val sizes = mapOf(1 to 8, 2 to 8, 3 to 10, 4 to 16, 5 to 4, 6 to 0, 7 to 20, 8 to 8, 9 to 8, 12 to 0, 13 to 16, 15 to 8, 16 to 1, 17 to 0)
     fun payload(size: Int) = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
     fun encode(type: Int, epoch: Long, seq: Long, payload: ByteArray): ByteBuffer {
         require(validSize(type, payload.size))
@@ -50,6 +55,7 @@ object Wire {
         TEXT -> size in 2..4096 && size % 2 == 0
         CURSOR_IMAGE -> size in CursorImages.HEADER..4096
         TOUCH -> size in 13..121 && (size - 1) % 12 == 0
+        HOST_INFO -> size in 1..196
         else -> size == sizes[type]
     }
     fun textPayloads(text: String): List<ByteArray> {

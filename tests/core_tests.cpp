@@ -244,6 +244,12 @@ int main() {
     CHECK(encode(Type::relative_move, 42, 11, std::vector<uint8_t>(7, 0)).empty());
     CHECK(decode(encode(Type::mouse_mode, 42, 11, std::vector<uint8_t>{1})));
     CHECK(encode(Type::mouse_mode, 42, 11, std::vector<uint8_t>{1, 0}).empty());
+    // Host identity handshake: the client can only learn the build if it asked.
+    CHECK(decode(encode(Type::host_info_request, 42, 11, {})));
+    CHECK(encode(Type::host_info_request, 42, 11, std::vector<uint8_t>{0}).empty());
+    CHECK(decode(encode(Type::host_info, 42, 11, std::vector<uint8_t>{'0'})));
+    CHECK(encode(Type::host_info, 42, 11, {}).empty());
+    CHECK(encode(Type::host_info, 42, 11, std::vector<uint8_t>(197, 'a')).empty());
   }
 #ifdef _WIN32
   {

@@ -85,4 +85,13 @@ class PointerMovesTest {
         repeat(50) { now=it.toLong();assertTrue(moves.offer(0f,0f)) }
         assertEquals(0,sent)
     }
+    @Test fun aCorruptAxisSampleCannotSpinTheGame() {
+        var now=100L
+        val output=mutableListOf<Pair<Int,Int>>()
+        val moves=RelativeMoves({now},{0}) { x,y -> output.add(x to y);true }
+        moves.offer(90000f,-120000f)
+        assertEquals(listOf(4096 to -4096),output)
+        assertFalse(moves.hasPending)
+        assertTrue(moves.snapshot().contains("clamped=1"))
+    }
 }

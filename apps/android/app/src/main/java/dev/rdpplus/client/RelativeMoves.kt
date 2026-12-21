@@ -16,6 +16,7 @@ class RelativeMoves(private val clock: () -> Long, private val bufferedBytes: ()
     private var sent = 0L
     private var merged = 0L
     private var dropped = 0L
+    private var clamped = 0L
     private var maxBuffered = 0L
     /** Sub-pixel residue must not keep a zero-delta tick alive. */
     val hasPending get() = dx.roundToInt() != 0 || dy.roundToInt() != 0
@@ -29,8 +30,8 @@ class RelativeMoves(private val clock: () -> Long, private val bufferedBytes: ()
     }
 
     fun flush(force: Boolean = false): Boolean {
-        val ix = dx.roundToInt()
-        val iy = dy.roundToInt()
+        var ix = dx.roundToInt()
+        var iy = dy.roundToInt()
         if (ix == 0 && iy == 0) return true
         val now = clock()
         val buffered = bufferedBytes()
@@ -38,14 +39,17 @@ class RelativeMoves(private val clock: () -> Long, private val bufferedBytes: ()
         if (!force && (now - lastSent < 4 || buffered > 512)) return true
         // Reliable input is congested: a late look delta is worse than none.
         if (force && buffered > 512) { dx = 0f; dy = 0f; dropped++; return true }
+        // A broken device axis can report a whole desktop of movement in one
+        // sample; one such sample must not turn into a camera spin.
+        val over = ix < -4096 || ix > 4096 || iy < -4096 || iy > 4096
+        if (over) { ix = ix.coerceIn(-4096, 4096); iy = iy.coerceIn(-4096, 4096) }
         if (!emit(ix, iy)) return false
-        dx -= ix
-        dy -= iy
+        if (over) { dx = 0f; dy = 0f; clamped++ } else { dx -= ix; dy -= iy }
         lastSent = now
         sent++
         return true
     }
 
-    fun reset() { dx = 0f; dy = 0f; lastSent = 0; sent = 0; merged = 0; dropped = 0; maxBuffered = 0 }
-    fun snapshot() = "INPUT relativeSent=$sent merged=$merged dropped=$dropped pending=$hasPending maxBufferedBytes=$maxBuffered"
+    fun reset() { dx = 0f; dy = 0f; lastSent = 0; sent = 0; merged = 0; dropped = 0; clamped = 0; maxBuffered = 0 }
+    fun snapshot() = "INPUT relativeSent=$sent merged=$merged dropped=$dropped clamped=$clamped pending=$hasPending maxBufferedBytes=$maxBuffered"
 }

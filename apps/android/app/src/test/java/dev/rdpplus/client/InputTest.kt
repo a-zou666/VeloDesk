@@ -133,6 +133,10 @@ class InputTest {
         catch (_: IllegalArgumentException) {}
         try { Wire.encode(Wire.RELATIVE_MOVE,42,2,ByteArray(7)); fail("Truncated delta accepted") }
         catch (_: IllegalArgumentException) {}
+        assertNotNull(Wire.decode(Wire.encode(Wire.HOST_INFO_REQUEST,42,2,ByteArray(0))))
+        assertNotNull(Wire.decode(Wire.encode(Wire.HOST_INFO,42,2,"0.5.13-alpha".toByteArray())))
+        try { Wire.encode(Wire.HOST_INFO,42,2,ByteArray(0)); fail("Empty host info accepted") }
+        catch (_: IllegalArgumentException) {}
     }
     @Test fun wireMatchesNativeLayoutAndRejectsTruncation() {
         val payload = Wire.payload(8).putInt(1919).putInt(1079).array()

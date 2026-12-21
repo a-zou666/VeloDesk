@@ -20,6 +20,8 @@ inline std::optional<INPUT> relative_mouse_input(int dx,int dy) {
   if(!dx&&!dy)return {};
   INPUT in{};in.type=INPUT_MOUSE;
   in.mi.dx=dx;in.mi.dy=dy;
-  in.mi.dwFlags=MOUSEEVENTF_MOVE;
+  // Keep every count: coalescing reshapes a fast flick and games that read raw
+  // input then see a different delta than the client sent.
+  in.mi.dwFlags=MOUSEEVENTF_MOVE|MOUSEEVENTF_MOVE_NOCOALESCE;
   return in;
 }

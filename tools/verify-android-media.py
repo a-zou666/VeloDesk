@@ -114,6 +114,7 @@ def main():
             assert relative,'captured pointer sent no relative motion'
             assert sum(x for x,_ in relative)==0 and sum(y for _,y in relative)==0,relative
             assert 'TEST_MOUSE_MODE 1' in events and 'TEST_MOUSE_MODE 0' in events,'relative mouse mode was not negotiated'
+            assert 'TEST_HOST_INFO ' in events,'client never asked which host build is serving the session'
             moves=[tuple(map(int,line.split()[2:4])) for line in events.splitlines() if line.startswith('TEST_INPUT 2 ')]
             assert moves==released,moves
             print("PASS: distribution APK over public TURN; exact keys and balanced click, relative captured deltas, three release/recapture cycles; 50 idle and 150 hover-exit events sent no movement.",flush=True)

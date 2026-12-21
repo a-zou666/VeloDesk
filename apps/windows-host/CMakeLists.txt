@@ -6,6 +6,18 @@ if(NOT EXISTS "${WEBRTC_ROOT}/include/api/peer_connection_interface.h")
   message(FATAL_ERROR "Set WEBRTC_ROOT to the verified dependency directory")
 endif()
 add_executable(rdpplus-host host.cpp)
+# The installer and the tray app share apps/windows-rust/VERSION; the host must
+# report exactly that build so a client can prove which binary answers.
+file(STRINGS "${CMAKE_SOURCE_DIR}/apps/windows-rust/VERSION" RDPPLUS_APP_VERSION LIMIT_COUNT 1)
+string(STRIP "${RDPPLUS_APP_VERSION}" RDPPLUS_APP_VERSION)
+# Stamp the host with the commit it was built from plus the input-generation
+# tag, so a client report proves whether a PC runs a host with relative input.
+execute_process(COMMAND git rev-parse --short HEAD WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+  OUTPUT_VARIABLE RDPPLUS_GIT_COMMIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT RDPPLUS_GIT_COMMIT)
+  set(RDPPLUS_GIT_COMMIT "dev")
+endif()
+set(RDPPLUS_HOST_TAG "${RDPPLUS_APP_VERSION}+${RDPPLUS_GIT_COMMIT}-in2")
 set(host_targets rdpplus-host)
 if(BUILD_TESTING)
   # Dedicated integration fixture; excluded from installers and portable ZIPs.
@@ -38,7 +50,7 @@ foreach(host_target IN LISTS host_targets)
 target_include_directories(${host_target} PRIVATE
   "${WEBRTC_ROOT}/include" "${WEBRTC_ROOT}/include/third_party/abseil-cpp"
   "${WEBRTC_ROOT}/include/third_party/libyuv/include")
-target_compile_definitions(${host_target} PRIVATE WEBRTC_WIN NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+target_compile_definitions(${host_target} PRIVATE WEBRTC_WIN NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS RDPPLUS_HOST_VERSION="${RDPPLUS_HOST_TAG}")
 target_compile_options(${host_target} PRIVATE /bigobj /utf-8 /Zc:__cplusplus)
 target_link_libraries(${host_target} PRIVATE rdpplus_core "${WEBRTC_LIB}"
   winhttp bcrypt crypt32 secur32 ws2_32 iphlpapi winmm dmoguids wmcodecdspuuid

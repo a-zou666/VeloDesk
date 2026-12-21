@@ -141,6 +141,15 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     }
     private var relativeMouseSupported = false
     private var relativeMode = false
+    private var capabilitiesKnown = false
+    private var hostCapabilities = 0
+    private var hostVersion: String? = null
+    private var hostInfoRequested = false
+    private var warnedAbsoluteMouse = false
+    private var relativeNoticeShown = false
+    private val appVersion by lazy {
+        runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "unknown"
+    }
     private val relativeMoves = RelativeMoves({ android.os.SystemClock.uptimeMillis() },
         { session?.inputBufferedBytes() ?: 0 }) { dx, dy ->
         val sent=send(Wire.RELATIVE_MOVE,Wire.payload(8).putInt(dx).putInt(dy).array())
@@ -164,7 +173,9 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     private lateinit var winButton: Button
     private val heldKeys = HeldKeys()
     private var watchdog: MainWatchdog? = null
-    private fun fullReport(diagnostics: ConnectionDiagnostics) = diagnostics.snapshot()+"\n"+pointerDiagnostics.snapshot()+"\n"+pointerMoves.snapshot()+"\n"+relativeMoves.snapshot()+"\n"+keyDiagnostics.snapshot()+"\n"+winSubstitute.snapshot()+"\n"+scrollDiagnostics.snapshot(android.os.SystemClock.uptimeMillis())+"\n"+SessionHistory.report(applicationContext)+"\n"+ExitRecords.tombstoneReport(applicationContext)
+    private fun fullReport(diagnostics: ConnectionDiagnostics) = diagnostics.snapshot()+"\n"+inputSnapshot()+"\n"+pointerDiagnostics.snapshot()+"\n"+pointerMoves.snapshot()+"\n"+relativeMoves.snapshot()+"\n"+keyDiagnostics.snapshot()+"\n"+winSubstitute.snapshot()+"\n"+scrollDiagnostics.snapshot(android.os.SystemClock.uptimeMillis())+"\n"+SessionHistory.report(applicationContext)+"\n"+ExitRecords.tombstoneReport(applicationContext)
+    /** One line that proves which build is on each side and which mouse path is live. */
+    private fun inputSnapshot() = "MOUSE mode=${if(relativeMode) "relative" else "absolute"} supported=${if(relativeMouseSupported) 1 else 0} caps=0x${hostCapabilities.toString(16)} app=${appVersion} host=${hostVersion ?: "unknown"} capture=${if(surfaceCapture()) 1 else 0}"
     private val heartbeat = object : Runnable {
         override fun run() {
             if (session != null && epoch != 0L) {
@@ -962,6 +973,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 systemMouseVisible=!hasCapture;absoluteMouseOwnsPosition=false
                 immersive = hasCapture && epoch != 0L
                 if (hasCapture) enterRelativeMode() else exitRelativeMode()
+                if (hasCapture) warnAbsoluteMouse()
                 if (!hasCapture) { captureRequested = false; releaseKeys() }
                 ui.setCapture(immersive)
                 drawCursor()
@@ -1110,7 +1122,19 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     private fun enterRelativeMode() {
         if (relativeMode || !relativeMouseSupported || epoch == 0L) return
         pointerMoves.reset()
-        if (send(Wire.MOUSE_MODE, Wire.payload(1).put(1).array())) relativeMode = true
+        if (send(Wire.MOUSE_MODE, Wire.payload(1).put(1).array())) {
+            relativeMode = true
+            if (!relativeNoticeShown) {
+                relativeNoticeShown = true
+                Toast.makeText(this, "鼠标相对模式已启用（游戏内转视角正常）", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    /** A host without capability 512 keeps the old absolute path, which games misread. */
+    private fun warnAbsoluteMouse() {
+        if (!capabilitiesKnown || relativeMouseSupported || warnedAbsoluteMouse) return
+        warnedAbsoluteMouse = true
+        Toast.makeText(this, "电脑端未更新：鼠标仍为绝对模式，请升级 PC 端 VeloDesk 后再进游戏", Toast.LENGTH_LONG).show()
     }
     private fun exitRelativeMode() {
         relativeMoves.reset()
@@ -1325,6 +1349,8 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             if (epoch != 0L || message.seq != 1L || w !in 1..16384 || h !in 1..16384 || message.epoch==0L) { connectionFailed("无效的远端显示信息");return }
             epoch=message.epoch;sequence=0;latestMove=0;remoteW=w;remoteH=h;x=w/2f;y=h/2f
             relativeMouseSupported=false;relativeMode=false;relativeMoves.reset()
+            capabilitiesKnown=false;hostCapabilities=0;hostVersion=null;hostInfoRequested=false
+            warnedAbsoluteMouse=false;relativeNoticeShown=false
             cursorSubscribed=false;cursorImages.clear();pointerIconCache=null;setCursorImage(null)
             connectionDiagnostics?.event("HOST_WELCOME ${w}x${h}")
             receivedSequence=message.seq
@@ -1370,10 +1396,19 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                     if(send(Wire.CURSOR_SUBSCRIBE))connectionDiagnostics?.event("CURSOR_SUBSCRIBE")
                     if(epoch==0L)return
                 }
+                capabilitiesKnown=true;hostCapabilities=capabilities and 0xffff
+                if(!hostInfoRequested && capabilities and Wire.CAPABILITY_HOST_INFO != 0) {
+                    hostInfoRequested=true
+                    if(send(Wire.HOST_INFO_REQUEST))connectionDiagnostics?.event("HOST_INFO_REQUEST")
+                    if(epoch==0L)return
+                }
                 val relativeSupported = capabilities and Wire.CAPABILITY_RELATIVE_MOUSE != 0
                 if (relativeSupported != relativeMouseSupported) {
                     relativeMouseSupported = relativeSupported
                     if (relativeSupported && (surfaceCapture() || immersive)) enterRelativeMode()
+                }
+                if(surfaceCapture() || immersive) {
+                    if(relativeSupported) enterRelativeMode() else warnAbsoluteMouse()
                 }
                 if (PointerRouting.acceptPosition(ack,latestMove,
                         absoluteMouseOwnsPosition,pointerMoves.hasPending || relativeMoves.hasPending)) {
@@ -1388,6 +1423,11 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 is CursorImages.Result.Selected -> setCursorImage(result.image)
                 is CursorImages.Result.Invalid -> { connectionDiagnostics?.event("CURSOR_IMAGE_INVALID ${result.reason}"); setCursorImage(null) }
                 CursorImages.Result.Pending -> {}
+            }
+            Wire.HOST_INFO -> {
+                val bytes=ByteArray(message.payload.remaining());message.payload.get(bytes)
+                val text=bytes.toString(Charsets.UTF_8).filter { it.code in 32..126 }.take(120)
+                if(text.isNotBlank()){ hostVersion=text;connectionDiagnostics?.event("HOST_INFO $text") }
             }
         }
     }
