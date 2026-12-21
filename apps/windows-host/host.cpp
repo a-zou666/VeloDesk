@@ -522,14 +522,34 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
           log_session_caps(caps);
           std::vector<uint8_t> p;rp::put(p,input_sequence_.last(),8);rp::put(p,test_x_,4);rp::put(p,test_y_,4);rp::put(p,0,1);rp::put(p,1,1);rp::put(p,caps,2);send_cursor(p);return;
         }
-        CURSORINFO ci{sizeof(ci)};if(GetCursorInfo(&ci)){
+        if(system_host)follow_input_desktop();
+        CURSORINFO ci{sizeof(ci)};
+        if(GetCursorInfo(&ci)){
           uint8_t shape=0;if(ci.hCursor==LoadCursor(nullptr,IDC_IBEAM))shape=1;else if(ci.hCursor==LoadCursor(nullptr,IDC_HAND))shape=2;else if(ci.hCursor==LoadCursor(nullptr,IDC_CROSS))shape=3;
           int x=geometry.remote_x(ci.ptScreenPos.x),y=geometry.remote_y(ci.ptScreenPos.y);
-          bool visible=(ci.flags&CURSOR_SHOWING)&&!desktop_->cursor_embedded;
+          bool showing=(ci.flags&CURSOR_SHOWING)!=0;
+          RECT clip{};
+          const bool clip_valid=GetClipCursor(&clip)!=0;
+          const int vx=GetSystemMetrics(SM_XVIRTUALSCREEN),vy=GetSystemMetrics(SM_YVIRTUALSCREEN);
+          const RECT virtual_rect{vx,vy,vx+GetSystemMetrics(SM_CXVIRTUALSCREEN),vy+GetSystemMetrics(SM_CYVIRTUALSCREEN)};
+          const bool was_locked=cursor_locked_;
+          cursor_locked_=cursor_lock_detector_.update(showing,clip_valid,clip,virtual_rect,ci.ptScreenPos,now_ms());
+          if(cursor_locked_!=was_locked)std::cerr<<"CURSOR_LOCK "<<(cursor_locked_?"on":"off")<<" host="<<kHostVersion<<'\n';
+          bool visible=showing&&!desktop_->cursor_embedded;
           if(cursor_subscribed_&&visible&&ci.hCursor)send_cursor_image(ci.hCursor,geometry);
           auto caps=cursor_capabilities_with_focus(capabilities_,ime_focus_detector_.editable(shape));
+          if(cursor_locked_)caps=uint16_t(caps|rp::kCapabilityCursorLocked);
           log_session_caps(caps);
           std::vector<uint8_t> p;rp::put(p,input_sequence_.last(),8);rp::put(p,uint32_t(x),4);rp::put(p,uint32_t(y),4);rp::put(p,shape,1);rp::put(p,visible?1:0,1);rp::put(p,caps,2);send_cursor(p);
+        }else if(cursor_locked_){
+          // GetCursorInfo may fail across UAC/Winlogon transitions; notify the client so it unlocks too.
+          cursor_locked_=false;
+          cursor_lock_detector_.reset();
+          std::cerr<<"CURSOR_LOCK off source=cursor_info_unavailable host="<<kHostVersion<<'\n';
+          auto caps=cursor_capabilities_with_focus(capabilities_,false);
+          int x=geometry.width/2,y=geometry.height/2;
+          if(cursor_sent_.size()>=16){x=int32_t(rp::get(cursor_sent_,8,4));y=int32_t(rp::get(cursor_sent_,12,4));}
+          std::vector<uint8_t> p;rp::put(p,input_sequence_.last(),8);rp::put(p,uint32_t(x),4);rp::put(p,uint32_t(y),4);rp::put(p,0,1);rp::put(p,0,1);rp::put(p,caps,2);send_cursor(p);
         }
       }
     }
@@ -596,12 +616,13 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
       return input&&inject(1,&*input);
     };
     switch(msg->type){
-      case rp::Type::move:set_relative_mode(false,"absolute_move");if(!position())fail("session_processing_failed");break;
+      case rp::Type::move:if(relative_mode_)break;if(!position())fail("session_processing_failed");break;
       case rp::Type::relative_move:{
         const int32_t dx=int32_t(rp::get(p,0,4)),dy=int32_t(rp::get(p,4,4));
         auto in=relative_mouse_input(dx,dy);
         if(!in){if(dx||dy){fail("session_processing_failed");break;}break;}
-        set_relative_mode(true,"relative_move");
+        // Ignore late relative packets once the client switched back to absolute mode.
+        if(!relative_mode_)break;
         if(!inject(1,&*in))fail("input_injection_rejected");break;
       }
       case rp::Type::mouse_mode:
@@ -686,7 +707,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     // While the client owns a relative pointer, an absolute report is stale
     // (it left the device before the mode switch) and warping for it would be
     // read by a locked game as a huge raw delta.
-    if(relative_mode_)return;
+    if(relative_mode_||(relative_exited_at_&&now_ms()-relative_exited_at_<500))return;
     if(media_test_host){test_x_=x;test_y_=y;std::cout<<"TEST_POINTER seq="<<msg->sequence<<" x="<<x<<" y="<<y<<'\n';}
     else {auto in=absolute_mouse_input(geometry_.native_x(x),geometry_.native_y(y),GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN),GetSystemMetrics(SM_CXVIRTUALSCREEN),GetSystemMetrics(SM_CYVIRTUALSCREEN));if(!in||!inject(1,&*in)){fail("input_injection_rejected");return;}}
     const auto ack=rp::encode(rp::Type::pong,epoch_,msg->sequence,p.subspan(8,8));
@@ -799,6 +820,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   void set_relative_mode(bool on,const char* source){
     if(relative_mode_==on)return;
     relative_mode_=on;
+    relative_exited_at_=on?0:now_ms();
     std::cerr<<"INPUT_MODE "<<(on?"relative":"absolute")<<" source="<<source<<" host="<<kHostVersion<<'\n';
   }
   // Converts a Windows cursor (color, alpha or monochrome/inverting) with
@@ -979,7 +1001,9 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   webrtc::scoped_refptr<webrtc::DataChannelInterface> pointer_;
   std::vector<uint8_t> cursor_sent_;int64_t cursor_sent_at_=0;
   bool cursor_subscribed_=false;HCURSOR cursor_handle_=nullptr;uint32_t cursor_selected_=0;rp::CursorCacheMirror cursor_cache_;
-  bool welcomed_=false,silence_released_=false,relative_mode_=false,buttons_[5]={};std::optional<uint16_t> touch_fallback_id_;rp::DisplayGeometry geometry_;std::set<uint16_t> keys_;int64_t last_received_=0;
+  int64_t relative_exited_at_=0;
+  bool welcomed_=false,silence_released_=false,relative_mode_=false,cursor_locked_=false,buttons_[5]={};std::optional<uint16_t> touch_fallback_id_;rp::DisplayGeometry geometry_;std::set<uint16_t> keys_;int64_t last_received_=0;
+  CursorLockDetector cursor_lock_detector_;
   bool caps_logged_=false,relative_logged_=false;
 };
 

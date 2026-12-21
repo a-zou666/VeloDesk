@@ -13,6 +13,7 @@
 #include "rdpplus/fec_policy.hpp"
 #ifdef _WIN32
 #include "../apps/windows-host/touch_input.hpp"
+#include "../apps/windows-host/mouse_input.hpp"
 #undef near
 #undef far
 #endif
@@ -250,6 +251,10 @@ int main() {
     CHECK(decode(encode(Type::host_info, 42, 11, std::vector<uint8_t>{'0'})));
     CHECK(encode(Type::host_info, 42, 11, {}).empty());
     CHECK(encode(Type::host_info, 42, 11, std::vector<uint8_t>(197, 'a')).empty());
+    // Cursor-lock capability bit must not collide with existing capability bits.
+    constexpr uint16_t known_caps = 1 | 2 | 4 | 16 | 64 | 128 | 256 | 512 | 1024;
+    CHECK(kCapabilityCursorLocked == 2048);
+    CHECK((known_caps & kCapabilityCursorLocked) == 0);
   }
 #ifdef _WIN32
   {
@@ -329,6 +334,50 @@ int main() {
     auto partial_cancel = inj.build_cancel_except({2});
     CHECK(partial_cancel.size() == 1 && partial_cancel[0].pointerInfo.pointerId == 0);
     CHECK(inj.active_count() == 0);
+  }
+  {
+    // CursorLockDetector: normal desktop, hidden cursor, wake-up, clip traps, multi-monitor.
+    CursorLockDetector detector;
+    const RECT desktop{0, 0, 1920, 1080};
+    const POINT center{960, 540};
+    CHECK(!detector.update(true, true, desktop, desktop, center, 100));
+    CHECK(!detector.update(false, true, desktop, desktop, center, 116)); // single hidden tick waits for debounce
+    CHECK(detector.update(false, true, desktop, desktop, center, 270));  // sustained hidden cursor locks
+    CHECK(detector.update(true, true, desktop, desktop, center, 290));   // brief unlock hysteresis
+    CHECK(!detector.update(true, true, desktop, desktop, center, 450));  // sustained wake-up restores desktop
+    CHECK(detector.update(true, true, RECT{960, 540, 961, 541}, desktop, center, 460));  // 1x1 trap locks immediately
+    CHECK(detector.update(true, false, RECT{0, 0, 0, 0}, desktop, center, 500));         // brief hold on GetClipCursor failure
+    CHECK(!detector.update(true, false, RECT{0, 0, 0, 0}, desktop, center, 1550));       // persistent failure releases
+    CHECK(detector.update(true, true, RECT{952, 532, 968, 548}, desktop, center, 1570)); // 16x16 trap
+    CHECK(detector.update(true, true, RECT{952, 532, 969, 549}, desktop, center, 1590)); // 17x17 waits for unlock debounce
+    CHECK(!detector.update(true, true, RECT{952, 532, 969, 549}, desktop, center, 1750));// 17x17 releases after debounce
+    CHECK(!detector.update(true, true, RECT{0, 0, 0, 0}, desktop, center, 1770));        // empty/invalid clip
+    const RECT multi{-1920, 0, 1920, 1080};
+    CHECK(detector.update(true, true, RECT{-960, 540, -959, 541}, multi, POINT{-960, 540}, 1790)); // negative-origin trap
+    detector.reset();
+    CHECK(!detector.update(true, true, RECT{-2000, 0, -1999, 1}, multi, center, 1810));            // outside virtual screen
+    CHECK(!detector.update(true, true, multi, multi, center, 1830));                               // full multi-monitor clip
+
+    // relative_mouse_input validation and flags.
+    CHECK(!relative_mouse_input(0, 0));
+    CHECK(!relative_mouse_input(32768, 0));
+    CHECK(!relative_mouse_input(-32768, 0));
+    CHECK(!relative_mouse_input(0, 32768));
+    CHECK(!relative_mouse_input(0, -32768));
+    auto rel = relative_mouse_input(12, -7);
+    CHECK(rel && rel->type == INPUT_MOUSE && rel->mi.dx == 12 && rel->mi.dy == -7 &&
+          rel->mi.dwFlags == (MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE));
+
+    // absolute_mouse_input validation, virtual-desktop mapping, and flags.
+    CHECK(!absolute_mouse_input(-1921, 0, -1920, 0, 3840, 1080));
+    CHECK(!absolute_mouse_input(1920, 0, -1920, 0, 3840, 1080));
+    auto abs_left = absolute_mouse_input(-1920, 0, -1920, 0, 3840, 1080);
+    CHECK(abs_left && abs_left->type == INPUT_MOUSE &&
+          abs_left->mi.dwFlags == (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK) &&
+          abs_left->mi.dx >= 0 && abs_left->mi.dy >= 0);
+    auto abs_right = absolute_mouse_input(1919, 1079, -1920, 0, 3840, 1080);
+    // Formula aims at pixel center: (3839 * 65536 + 32768) / 3840 = 65527.
+    CHECK(abs_right && abs_right->mi.dx == 65527 && abs_right->mi.dy == 65505);
   }
 #endif
 }

@@ -43,6 +43,7 @@ class PointerMovesTest {
         moves.flush(force=true);assertEquals(2,attempts)
     }
     @Test fun hostFeedbackCannotMoveAnOwnedOrUnsentLocalPointer() {
+        assertFalse(PointerRouting.acceptPosition(100,100,captured=true))
         assertFalse(PointerRouting.acceptPosition(100,100,localMouse=true))
         assertFalse(PointerRouting.acceptPosition(100,100,pendingMove=true))
         assertFalse(PointerRouting.acceptPosition(99,100))

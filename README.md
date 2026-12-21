@@ -22,9 +22,9 @@
 
 | 组件 | 当前版本 | 运行平台 | 形态与关键能力 |
 | :--- | :--- | :--- | :--- |
-| **Windows 客户端 / 被控端** | `0.5.14-alpha` | Windows 10 / 11 (`x64`、`ARM64`) | `Setup.exe`（含 `SYSTEM` 服务，支持锁屏与 UAC 界面操作）及 `portable.zip` 便携包 |
-| **Android 控制端** | `0.4.15` | Android 8.0+ (`arm64-v8a`、`x86_64`) | 原生多点直触、可拖动三键触感滚轮悬浮坞、硬件解码与断网重连闸门 |
-| **自托管服务端** | `0.5.14-alpha` | Linux (`amd64`、`arm64`) | 零依赖静态 Go 可执行文件（约 `9 MB`），合一承载信令、账号自注册、TURN 与 RDPT 转发 |
+| **Windows 客户端 / 被控端** | `0.5.15-alpha` | Windows 10 / 11 (`x64`、`ARM64`) | `Setup.exe`（含 `SYSTEM` 服务，支持锁屏与 UAC 界面操作）及 `portable.zip` 便携包 |
+| **Android 控制端** | `0.4.16` | Android 8.0+ (`arm64-v8a`、`x86_64`) | 原生多点直触、可拖动三键触感滚轮悬浮坞、硬件解码与断网重连闸门 |
+| **自托管服务端** | `0.5.15-alpha` | Linux (`amd64`、`arm64`) | 零依赖静态 Go 可执行文件（约 `9 MB`），合一承载信令、账号自注册、TURN 与 RDPT 转发 |
 
 ---
 
@@ -109,7 +109,7 @@ BIN_PATH=/tmp/velodesk-server-linux-amd64 sudo -E bash deploy/install-server.sh 
 
 ### 3. 配对与日常连接
 
-1. 在电脑上安装 `VeloDesk-Windows-0.5.14-alpha-Setup.exe`，在平板或手机上安装 `VeloDesk-Android-0.4.15.apk`。
+1. 在电脑上安装 `VeloDesk-Windows-0.5.15-alpha-Setup.exe`，在平板或手机上安装 `VeloDesk-Android-0.4.16.apk`。
 2. 打开两端「配置服务器」，填入上方输出的 `server` 地址与 `pin` 证书指纹（客户端强校验该公钥指纹，不依赖公共 CA 也能防中间人劫持）。
 3. 直接在软件界面内**注册你自己的账号**并登录：
    - **同账号设备直连**：在被控 Windows 的「共享 · 被控」页开启远程协助，勾选记住设备后即可在「我的电脑」列表一键重连，也可在设备管理弹窗内随时撤销或移除历史记录。

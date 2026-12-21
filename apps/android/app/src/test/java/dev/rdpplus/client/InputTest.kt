@@ -14,6 +14,7 @@ class InputTest {
         assertEquals(PointerRouting.Mode.IGNORE,PointerRouting.mode(relative,true,true,finger,true))
         assertEquals(PointerRouting.Mode.IGNORE,PointerRouting.mode(android.view.InputDevice.SOURCE_TOUCHSCREEN,true,true,finger,true))
         assertTrue(PointerRouting.isMouseSource(relative))
+        assertTrue(PointerRouting.isMouseSource(relative or android.view.InputDevice.SOURCE_MOUSE))
         assertTrue(PointerRouting.isMouseSource(android.view.InputDevice.SOURCE_TOUCHPAD))
         assertFalse(PointerRouting.isMouseSource(android.view.InputDevice.SOURCE_TOUCHSCREEN))
     }
@@ -34,9 +35,17 @@ class InputTest {
         assertEquals(PointerRouting.Mode.RELATIVE_XY,PointerRouting.mode(relative,true,true))
         assertEquals(PointerRouting.Mode.RELATIVE_AXES,PointerRouting.mode(mouse,true,true))
         assertEquals(PointerRouting.Mode.ABSOLUTE,PointerRouting.mode(mouse,false,false))
+        assertFalse(PointerRouting.acceptPosition(120,120,captured=true))
         assertFalse(PointerRouting.acceptPosition(120,120,localMouse=true))
         assertFalse(PointerRouting.acceptPosition(119,120))
         assertTrue(PointerRouting.acceptPosition(120,120))
+        assertFalse(MouseAxes.useExplicitRelative(true, declared=true, populated=false))
+        assertTrue(MouseAxes.useExplicitRelative(true, declared=true, populated=true))
+        assertTrue(MouseAxes.useExplicitRelative(false, declared=true, populated=false))
+        assertFalse(MouseAxes.useExplicitRelative(false, declared=false, populated=false))
+        val knownCaps = 1 or 2 or 4 or 16 or 64 or 128 or 256 or 512 or 1024
+        assertEquals(2048, Wire.CAPABILITY_CURSOR_LOCKED)
+        assertEquals(0, knownCaps and Wire.CAPABILITY_CURSOR_LOCKED)
     }
     @Test fun hardwareUsesActualDownUpAndDoesNotInheritVirtualWin() {
         val keys=HeldKeys()

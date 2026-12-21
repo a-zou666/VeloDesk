@@ -26,6 +26,7 @@ enum class Type : uint8_t {
   host_info_request = 17,
   host_info = 18,  // UTF-8 version/build string
 };
+inline constexpr uint16_t kCapabilityCursorLocked = 2048;  // 0x0800: host cursor hidden or tightly clipped (game capture).
 inline constexpr size_t header_size = 24;
 inline constexpr size_t max_payload = 4096;
 inline void put(std::vector<uint8_t>& out, uint64_t value, size_t bytes) {

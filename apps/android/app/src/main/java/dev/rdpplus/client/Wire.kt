@@ -33,6 +33,8 @@ object Wire {
     const val CAPABILITY_RELATIVE_MOUSE = 512
     /** The host answers HOST_INFO_REQUEST with its build string. */
     const val CAPABILITY_HOST_INFO = 1024
+    /** The host cursor is locked by a game or another relative-input application. */
+    const val CAPABILITY_CURSOR_LOCKED = 2048
     private val sizes = mapOf(1 to 8, 2 to 8, 3 to 10, 4 to 16, 5 to 4, 6 to 0, 7 to 20, 8 to 8, 9 to 8, 12 to 0, 13 to 16, 15 to 8, 16 to 1, 17 to 0)
     fun payload(size: Int) = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN)
     fun encode(type: Int, epoch: Long, seq: Long, payload: ByteArray): ByteBuffer {

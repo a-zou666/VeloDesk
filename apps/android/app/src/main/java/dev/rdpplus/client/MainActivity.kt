@@ -141,6 +141,8 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     }
     private var relativeMouseSupported = false
     private var relativeMode = false
+    private var hostCursorLocked = false
+    private var unlockResyncSeq: Long? = null
     private var capabilitiesKnown = false
     private var hostCapabilities = 0
     private var hostVersion: String? = null
@@ -175,7 +177,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     private var watchdog: MainWatchdog? = null
     private fun fullReport(diagnostics: ConnectionDiagnostics) = diagnostics.snapshot()+"\n"+inputSnapshot()+"\n"+pointerDiagnostics.snapshot()+"\n"+pointerMoves.snapshot()+"\n"+relativeMoves.snapshot()+"\n"+keyDiagnostics.snapshot()+"\n"+winSubstitute.snapshot()+"\n"+scrollDiagnostics.snapshot(android.os.SystemClock.uptimeMillis())+"\n"+SessionHistory.report(applicationContext)+"\n"+ExitRecords.tombstoneReport(applicationContext)
     /** One line that proves which build is on each side and which mouse path is live. */
-    private fun inputSnapshot() = "MOUSE mode=${if(relativeMode) "relative" else "absolute"} supported=${if(relativeMouseSupported) 1 else 0} caps=0x${hostCapabilities.toString(16)} app=${appVersion} host=${hostVersion ?: "unknown"} capture=${if(surfaceCapture()) 1 else 0}"
+    private fun inputSnapshot() = "MOUSE mode=${if(relativeMode) "relative" else "absolute"} supported=${if(relativeMouseSupported) 1 else 0} locked=${if(hostCursorLocked) 1 else 0} caps=0x${hostCapabilities.toString(16)} app=${appVersion} host=${hostVersion ?: "unknown"} capture=${if(surfaceCapture()) 1 else 0}"
     private val heartbeat = object : Runnable {
         override fun run() {
             if (session != null && epoch != 0L) {
@@ -187,10 +189,11 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                     if (silent > 4500 && !silenceReleased) {
                         silenceReleased = true
                         connectionDiagnostics?.event("HEARTBEAT_STALL release")
+                        // Reset queued moves before RELEASE_ALL so send() does not flush stale deltas.
+                        pointerMoves.reset(); main.removeCallbacks(pointerMoveTick)
+                        relativeMoves.reset(); main.removeCallbacks(relativeMoveTick)
                         send(Wire.RELEASE_ALL)
                         heldKeys.clear(); mouseButtons = 0; touchDragging = false; directTouch.clear(); clearPendingTouchMove(); updateWinButton()
-                        // The host also returns to absolute positioning on RELEASE_ALL.
-                        relativeMode = false; relativeMoves.reset(); main.removeCallbacks(relativeMoveTick)
                     } else if (silent <= 4500) silenceReleased = false
                     send(Wire.PING, Wire.payload(8).putLong(android.os.SystemClock.elapsedRealtime()).array())
                     main.postDelayed(this, 1000)
@@ -972,7 +975,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 mouseAxes.reset();pointerDiagnostics.captureChanged()
                 systemMouseVisible=!hasCapture;absoluteMouseOwnsPosition=false
                 immersive = hasCapture && epoch != 0L
-                if (hasCapture) enterRelativeMode() else exitRelativeMode()
+                syncRelativeMode("capture=$hasCapture")
                 if (hasCapture) warnAbsoluteMouse()
                 if (!hasCapture) { captureRequested = false; releaseKeys() }
                 ui.setCapture(immersive)
@@ -1115,15 +1118,24 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         }, 1000)
     }
     private fun releaseCapture() {
-        releaseKeys();exitRelativeMode();immersive=false;captureRequested=false;ui.setCapture(false)
+        exitRelativeMode("release");releaseKeys();immersive=false;captureRequested=false;ui.setCapture(false)
         if (::surface.isInitialized) surface.releasePointerCapture()
     }
-    /** Captured pointers become raw deltas so a game's locked cursor behaves like a local mouse. */
-    private fun enterRelativeMode() {
-        if (relativeMode || !relativeMouseSupported || epoch == 0L) return
-        pointerMoves.reset()
+    private fun syncRelativeMode(reason: String) {
+        if ((surfaceCapture() || immersive) && relativeMouseSupported && hostCursorLocked)
+            enterRelativeMode(reason)
+        else exitRelativeMode(reason)
+    }
+    /** Only a host-locked captured pointer uses raw deltas; desktops keep pixel movement. */
+    private fun enterRelativeMode(reason: String) {
+        if (relativeMode || !(surfaceCapture() || immersive) || !relativeMouseSupported || !hostCursorLocked || epoch == 0L) return
+        pointerMoves.reset(); main.removeCallbacks(pointerMoveTick)
+        relativeMoves.reset(); main.removeCallbacks(relativeMoveTick)
+        unlockResyncSeq = null
         if (send(Wire.MOUSE_MODE, Wire.payload(1).put(1).array())) {
             relativeMode = true
+            if (::cursor.isInitialized) cursor.visible = false
+            connectionDiagnostics?.event("MOUSE_MODE relative reason=$reason")
             if (!relativeNoticeShown) {
                 relativeNoticeShown = true
                 Toast.makeText(this, "鼠标相对模式已启用（游戏内转视角正常）", Toast.LENGTH_SHORT).show()
@@ -1136,12 +1148,13 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         warnedAbsoluteMouse = true
         Toast.makeText(this, "电脑端未更新：鼠标仍为绝对模式，请升级 PC 端 VeloDesk 后再进游戏", Toast.LENGTH_LONG).show()
     }
-    private fun exitRelativeMode() {
+    private fun exitRelativeMode(reason: String = "unlock") {
         relativeMoves.reset()
         main.removeCallbacks(relativeMoveTick)
         if (!relativeMode) return
         relativeMode = false
-        pointerMoves.reset()
+        pointerMoves.reset(); main.removeCallbacks(pointerMoveTick)
+        connectionDiagnostics?.event("MOUSE_MODE absolute reason=$reason")
         if (epoch != 0L) send(Wire.MOUSE_MODE, Wire.payload(1).put(0).array())
     }
     private fun send(type: Int, data: ByteArray = byteArrayOf()): Boolean {
@@ -1161,9 +1174,10 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         send(Wire.KEY,Wire.payload(4).putShort(scan.toShort()).put(if(down) 1.toByte() else 0).put(if(repeat) 1.toByte() else 0).array())
     private fun releaseKeys() {
         cancelTouchGesture()
+        // Reset queued moves before RELEASE_ALL so send() does not flush stale deltas.
+        pointerMoves.reset();main.removeCallbacks(pointerMoveTick)
+        relativeMoves.reset();main.removeCallbacks(relativeMoveTick)
         if (epoch != 0L) send(Wire.RELEASE_ALL)
-        // The host also drops relative input on RELEASE_ALL.
-        relativeMode=false;relativeMoves.reset();main.removeCallbacks(relativeMoveTick)
         mouseButtons=0;wheelX=0f;wheelY=0f;heldKeys.clear();touchDragging=false;updateWinButton()
         directTouchActive=false
         directTouch.clear()
@@ -1198,6 +1212,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         if (::winButton.isInitialized) { winButton.text = if (heldKeys.winLatched) "Win ✓" else "Win"; ui.selected(winButton,heldKeys.winLatched) }
     }
     private fun move() {
+        if (relativeMode) return
         drawCursor()
         if(epoch!=0L && pointerMoves.offer(x.toInt(),y.toInt()))schedulePointerMove()
     }
@@ -1256,7 +1271,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             // coordinates. Games lock the host cursor, so send counts instead
             // of warping it to a tracked pixel (which the game reads as a huge
             // raw delta and turns into a permanent camera spin).
-            if (relativeMouseSupported && !relativeMode) enterRelativeMode()
+            syncRelativeMode("mouse")
             val ax=if(mode==PointerRouting.Mode.RELATIVE_XY) MotionEvent.AXIS_X else MotionEvent.AXIS_RELATIVE_X
             val ay=if(mode==PointerRouting.Mode.RELATIVE_XY) MotionEvent.AXIS_Y else MotionEvent.AXIS_RELATIVE_Y
             if (event.actionMasked == MotionEvent.ACTION_MOVE || event.actionMasked == MotionEvent.ACTION_HOVER_MOVE) {
@@ -1348,7 +1363,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             val w=message.payload.int;val h=message.payload.int
             if (epoch != 0L || message.seq != 1L || w !in 1..16384 || h !in 1..16384 || message.epoch==0L) { connectionFailed("无效的远端显示信息");return }
             epoch=message.epoch;sequence=0;latestMove=0;remoteW=w;remoteH=h;x=w/2f;y=h/2f
-            relativeMouseSupported=false;relativeMode=false;relativeMoves.reset()
+            relativeMouseSupported=false;relativeMode=false;hostCursorLocked=false;unlockResyncSeq=null;relativeMoves.reset()
             capabilitiesKnown=false;hostCapabilities=0;hostVersion=null;hostInfoRequested=false
             warnedAbsoluteMouse=false;relativeNoticeShown=false
             cursorSubscribed=false;cursorImages.clear();pointerIconCache=null;setCursorImage(null)
@@ -1376,8 +1391,14 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             Wire.CURSOR -> {
                 val ack=message.payload.long;val cx=message.payload.int;val cy=message.payload.int
                 if (ack < 0 || ack > sequence) { connectionFailed("无效的输入确认");return }
-                cursor.shape=message.payload.get().toInt();cursor.visible=message.payload.get().toInt()!=0 && (touchpadMode || ui.hasHardwareMouse())
+                val cursorShape=message.payload.get().toInt();val hostCursorVisible=message.payload.get().toInt()!=0
+                if (::cursor.isInitialized) { cursor.shape=cursorShape;cursor.visible=hostCursorVisible && (touchpadMode || ui.hasHardwareMouse()) }
                 val capabilities=message.payload.short.toInt()
+                val cursorLocked = capabilities and Wire.CAPABILITY_CURSOR_LOCKED != 0
+                if (cursorLocked != hostCursorLocked) {
+                    hostCursorLocked = cursorLocked
+                    connectionDiagnostics?.event("CURSOR_LOCK ${if (cursorLocked) "on" else "off"}")
+                }
                 textSupported = capabilities and 1 != 0
                 touchSupported = capabilities and Wire.CAPABILITY_TOUCH != 0
                 val textEditable = capabilities and Wire.CAPABILITY_TEXT_EDITABLE != 0
@@ -1403,19 +1424,35 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                     if(epoch==0L)return
                 }
                 val relativeSupported = capabilities and Wire.CAPABILITY_RELATIVE_MOUSE != 0
-                if (relativeSupported != relativeMouseSupported) {
-                    relativeMouseSupported = relativeSupported
-                    if (relativeSupported && (surfaceCapture() || immersive)) enterRelativeMode()
+                relativeMouseSupported = relativeSupported
+                val wasRelative = relativeMode
+                syncRelativeMode("cursor")
+                if(epoch==0L)return
+                if (!cursorLocked && wasRelative) {
+                    // Wait until the host acknowledges MOUSE_MODE(0) (and any prior in-flight
+                    // relative deltas) before snapping local coordinates back to the desktop cursor.
+                    unlockResyncSeq=sequence
+                    latestMove=sequence
                 }
-                if(surfaceCapture() || immersive) {
-                    if(relativeSupported) enterRelativeMode() else warnAbsoluteMouse()
+                val pendingUnlock=unlockResyncSeq
+                if (pendingUnlock!=null && !relativeMode && ack>=pendingUnlock) {
+                    x=cx.toFloat().coerceIn(0f,(remoteW-1).toFloat())
+                    y=cy.toFloat().coerceIn(0f,(remoteH-1).toFloat())
+                    latestMove=sequence
+                    unlockResyncSeq=null
                 }
-                if (PointerRouting.acceptPosition(ack,latestMove,
+                if ((surfaceCapture() || immersive) && !relativeSupported) warnAbsoluteMouse()
+                if (pendingUnlock==null && PointerRouting.acceptPosition(ack,latestMove,
+                        surfaceCapture() || immersive,
                         absoluteMouseOwnsPosition,pointerMoves.hasPending || relativeMoves.hasPending)) {
                     if(cx!=x.toInt()||cy!=y.toInt())pointerDiagnostics.hostCorrection()
                     // Keep fractional movement across acknowledgements of integer pixels.
                     x=(cx+(x-x.toInt())).coerceIn(0f,(remoteW-1).toFloat())
                     y=(cy+(y-y.toInt())).coerceIn(0f,(remoteH-1).toFloat())
+                }
+                if (::cursor.isInitialized) {
+                    if (relativeMode) cursor.visible=false
+                    else if (!cursorLocked && wasRelative) cursor.visible=hostCursorVisible && (touchpadMode || ui.hasHardwareMouse())
                 }
                 drawCursor()
             }
@@ -1546,7 +1583,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         cancelTouchGesture()
         main.removeCallbacks(pointerMoveTick);pointerMoves.reset()
         main.removeCallbacks(relativeMoveTick);relativeMoves.reset()
-        relativeMouseSupported=false;relativeMode=false
+        relativeMouseSupported=false;relativeMode=false;hostCursorLocked=false;unlockResyncSeq=null
         absoluteMouseOwnsPosition=false;systemMouseVisible=false
         val old=session
         if (epoch != 0L) old?.send(Wire.RELEASE_ALL,epoch,sequence+1)
