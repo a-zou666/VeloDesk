@@ -316,12 +316,11 @@ int main() {
     CHECK((cancel[0].pointerInfo.pointerFlags & (POINTER_FLAG_UP | POINTER_FLAG_CANCELED)) ==
           (POINTER_FLAG_UP | POINTER_FLAG_CANCELED));
 
-    std::vector<uint16_t> added1, added2;
-    CHECK(inj.build_frame({{1, kTouchDown, 100, 100}}, g, &added1).size() == 1);
-    CHECK(added1.size() == 1 && added1[0] == 1);
-    CHECK(inj.build_frame({{2, kTouchDown, 200, 200}}, g, &added2).size() == 2);
-    CHECK(added2.size() == 1 && added2[0] == 2);
-    auto partial_cancel = inj.build_cancel_except(added2);
+    CHECK(inj.build_frame({{1, kTouchDown, 100, 100}}, g).size() == 1);
+    CHECK(inj.active_count() == 1);
+    CHECK(inj.build_frame({{2, kTouchDown, 200, 200}}, g).size() == 2);
+    CHECK(inj.active_count() == 2);
+    auto partial_cancel = inj.build_cancel_except({2});
     CHECK(partial_cancel.size() == 1 && partial_cancel[0].pointerInfo.pointerId == 0);
     CHECK(inj.active_count() == 0);
   }
