@@ -197,7 +197,7 @@ class DiagnosticUploadTest {
         val requests = AtomicInteger()
         val uploader = DiagnosticUploader(queue, { json -> requests.incrementAndGet(); accepted(json) }, { fail(it) }, intervalMs = 30_000)
         assertTrue(uploader.close(2000).get(3, TimeUnit.SECONDS))
-        assertEquals(1, requests.get())
+        assertEquals(2, requests.get())
         assertEquals(0, queue.size())
     }
 
@@ -301,5 +301,24 @@ class DiagnosticUploadTest {
         assertTrue(observed.any { it.contains("path=offer") })
         detach(); diagnostics.event("CLOSE")
         assertEquals(5, observed.size)
+    }
+
+    @Test fun batchAndManualUploadRespectServerMaxEventsLimit() {
+        val queue = queue()
+        repeat(250) { queue.offer("NET line=$it", it.toLong()) }
+        val batch = queue.batch()!!
+        assertEquals(120, batch.events.size)
+
+        val directory = temporary.newFolder()
+        val snapshot = (1..250).joinToString("\n") { "NET snap=$it" }
+        val batchSizes = mutableListOf<Int>()
+        val result = ManualDiagnosticUpload.upload(directory, "https://example.test", "a".repeat(64), null, null, "token", device, "Android", snapshot) { json, _, _, _ ->
+            batchSizes += json.split("\"seq\":").size - 1
+            accepted(json)
+        }
+        assertTrue(result.ok)
+        assertEquals(250, result.uploadedCount)
+        assertTrue(batchSizes.all { it in 1..120 })
+        assertEquals(listOf(120, 120, 10), batchSizes)
     }
 }

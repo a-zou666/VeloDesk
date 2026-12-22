@@ -91,7 +91,7 @@ internal class DiagnosticUploadQueue(
         changed()
         return true
     }
-    @Synchronized fun batch(maxEvents: Int = 200): DiagnosticBatch? {
+    @Synchronized fun batch(maxEvents: Int = MAX_BATCH_EVENTS): DiagnosticBatch? {
         if (pending.isEmpty() && dropped == 0L) return null
         val selected = ArrayList<DiagnosticEvent>()
         var json = ""
@@ -184,6 +184,7 @@ internal class DiagnosticUploadQueue(
         append('\"')
     }
     companion object {
+    internal const val MAX_BATCH_EVENTS = 120
     private val WRITER = Executors.newSingleThreadScheduledExecutor { task -> Thread(task, "diagnostics-store").apply { isDaemon = true } }
         internal fun awaitPersistence(timeoutMs: Long = 5000L) { WRITER.submit {}.get(timeoutMs, TimeUnit.MILLISECONDS) }
         internal fun restore(file: File, failure: (String) -> Unit): DiagnosticUploadQueue {
@@ -411,7 +412,7 @@ object ManualDiagnosticUpload {
                 currentSnapshot.orEmpty().lineSequence().take(10000).forEach { snapshotQueue.offer(it, System.currentTimeMillis()) }
                 if (snapshotQueue.size() > 0) queues.add(snapshotQueue)
                 for (queue in queues) while (queue.size() > 0) {
-                    val batch = queue.batch(200) ?: break
+                    val batch = queue.batch(DiagnosticUploadQueue.MAX_BATCH_EVENTS) ?: break
                     var (status, body) = if (!roomToken.isNullOrBlank() && !room.isNullOrBlank()) sendWithRetry(batch.json, roomToken, room, serverUrl, send) else 401 to ""
                     if (status == 401 || status == 403) {
                         if (token.isNullOrBlank()) return@synchronized ManualUploadResult(false, count, "请先登录账号或连接服务器")

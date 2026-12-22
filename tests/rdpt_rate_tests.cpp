@@ -1057,6 +1057,36 @@ void active_policer_up_probe_preserves_state_until_completion() {
 }
 }  // namespace
 
+void app_limited_traffic_does_not_clear_policer_cap() {
+  RateController rc(12'000'000, 250'000, 12'000'000);
+  rc.on_rtt(83);
+  // Latch policer_cap near ~1 Mbps using a real 1 Mbps token-bucket policer.
+  for (int64_t now = 0; now <= 2'000'000; now += 50'000) {
+    const uint32_t sent = rc.rate();
+    const uint32_t delivered = std::min(sent, 1'000'000u);
+    const double loss = sent > delivered ? 1.0 - double(delivered) / sent : 0.0;
+    rc.on_feedback(now, 2, loss, loss, true, delivered, sent);
+  }
+  CHECK(rc.policer_cap() > 0 && rc.policer_cap() <= 1'500'000);
+
+  // Feed 60 seconds of quiet/app-limited Douyin traffic (400-650 kbps) with 0% loss.
+  // Blind up-probes must not clear policer_cap or jump back to 12 Mbps.
+  for (int64_t now = 2'050'000; now <= 62'000'000; now += 50'000) {
+    const uint32_t sent = 400'000u + uint32_t(((now / 50'000) % 6) * 50'000u);
+    rc.on_feedback(now, 2, 0.0, 0.0, true, sent, sent);
+    CHECK(rc.policer_cap() > 0);
+    CHECK(rc.rate() <= 1'500'000);
+  }
+
+  // Once active traffic actually tests and succeeds above the cap, recovery still works.
+  for (int64_t now = 62'050'000; now <= 70'000'000; now += 50'000) {
+    const uint32_t sent = rc.rate();
+    rc.on_feedback(now, 2, 0.0, 0.0, true, sent, sent);
+  }
+  CHECK(rc.policer_cap() == 0);
+  CHECK(rc.rate() > 3'000'000);
+}
+
 int main() {
   {
     RateController fast(10'000'000, 250'000, 24'000'000);
@@ -1123,5 +1153,6 @@ int main() {
   moderate_loss_draining_ends_pending_on_expiry();
   conflicting_ceiling_evidence_does_not_restore_pre_cut_rate();
   active_policer_up_probe_preserves_state_until_completion();
+  app_limited_traffic_does_not_clear_policer_cap();
   std::puts("rdpt_rate_tests passed");
 }

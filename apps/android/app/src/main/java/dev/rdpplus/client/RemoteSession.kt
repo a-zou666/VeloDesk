@@ -913,7 +913,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         rdptChannel?.unregisterObserver();rdptChannel?.close();rdptChannel?.dispose();rdptChannel=null
         pointer?.unregisterObserver();pointer?.close();pointer?.dispose();pointer=null
         track?.removeSink(renderSink); track=null
-        try { audioTrack?.setEnabled(false); audioTrack?.dispose() } catch (_: Exception) {}
+        try { audioTrack?.setEnabled(false) } catch (_: Exception) {}
         audioTrack=null
         clipboard?.unregisterObserver();clipboard?.close();clipboard?.dispose();clipboard=null
         channel?.unregisterObserver(); channel?.close()

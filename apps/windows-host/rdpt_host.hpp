@@ -659,6 +659,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         const double applied_pixels = double(width_) * height_;
         const double target_pixels = double(budget_size.first) * budget_size.second;
         const bool reducing = target_pixels < applied_pixels;
+        if (!reducing && last_upscale_us_ > 0 && now - last_upscale_us_ >= 15000000) upscale_backoff_us_ = 0;
         const bool sustained = reducing ? budget_pixels <= applied_pixels * 0.85
                                         : !rate_provisional && !rate_probing_up && queue_ms_.load() < 25 &&
                                           (budget_pixels >= applied_pixels * 1.35 ||
@@ -675,7 +676,8 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
                                    !(budget_size.first == enc_w && budget_size.second == enc_h);
           // Cooldown blocks another resize; it must never bypass the pressure
           // and recovery guards. Emergency downscaling still reacts immediately.
-          const bool resize_ready = !last_resize_us_ || now - last_resize_us_ >= 2000000;
+          const int64_t min_resize_gap_us = reducing ? 2000000 : std::max<int64_t>(2000000, upscale_backoff_us_);
+          const bool resize_ready = !last_resize_us_ || now - last_resize_us_ >= min_resize_gap_us;
           const bool emergency_reduce = policer_scale_active && reducing;
           if ((resize_ready || emergency_reduce) && now - since >= hold_us && !tiny_wobble) { enc_w = budget_size.first; enc_h = budget_size.second; }
           else { enc_w = width_; enc_h = height_; }
@@ -683,6 +685,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
           since = 0; enc_w = width_; enc_h = height_;
         }
       } else {
+        if (!source_changed && last_upscale_us_ > 0 && now - last_upscale_us_ >= 15000000) upscale_backoff_us_ = 0;
         enc_w = budget_size.first; enc_h = budget_size.second;
         resolution_pressure_since_us_ = resolution_recovery_since_us_ = 0;
       }
@@ -763,8 +766,20 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
           encoder_ = std::move(mf);
         }
         encoder_->RegisterEncodeCompleteCallback(this);
+        if (resizing_existing_encoder) {
+          const double prev_pixels = double(width_) * height_;
+          const double next_pixels = double(enc_w) * enc_h;
+          last_resize_us_ = now;
+          if (next_pixels < prev_pixels) {
+            if (last_upscale_us_ > 0 && now - last_upscale_us_ <= 8000000) {
+              upscale_backoff_us_ = upscale_backoff_us_ == 0
+                  ? 6000000 : std::min<int64_t>(30000000, upscale_backoff_us_ * 2);
+            }
+          } else if (next_pixels > prev_pixels) {
+            last_upscale_us_ = now;
+          }
+        }
         width_ = enc_w; height_ = enc_h; applied_ = 0; applied_fps_ = 0; force_key_ = true;
-        if (resizing_existing_encoder) last_resize_us_ = now;
         resolution_pressure_since_us_ = resolution_recovery_since_us_ = 0;
       }
       resolution_floor_hit_ = budget_size.at_floor && width_ == budget_size.first && height_ == budget_size.second;
@@ -998,6 +1013,8 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
   int source_width_ = 0, source_height_ = 0;
   int64_t resolution_pressure_since_us_ = 0, resolution_recovery_since_us_ = 0;
   int64_t last_resize_us_ = 0;
+  int64_t last_upscale_us_ = 0;
+  int64_t upscale_backoff_us_ = 0;
   int64_t policer_scale_since_us_ = 0;
   uint32_t dip_min_rate_bps_ = 0;
   int64_t last_clarity_refresh_us_ = 0;

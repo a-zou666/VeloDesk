@@ -357,6 +357,13 @@ class RateController {
       if (policer_probe_up_) {
         policer_up_loss_sum_ += instant_loss;
         ++policer_up_loss_n_;
+        if (sent_bps > 0) {
+          policer_up_saw_send_ = true;
+          policer_up_max_sent_bps_ = std::max(policer_up_max_sent_bps_, sent_bps);
+        }
+        if (delivered_bps > 0) {
+          policer_up_max_deliv_bps_ = std::max(policer_up_max_deliv_bps_, delivered_bps);
+        }
         // Loss-only feedback must also abort a lossy up-probe; missing send
         // counters cannot establish that delivery kept pace with the higher rate.
         const bool delivery_failed = instant_loss >= 0.25 || (instant_loss >= 0.12 &&
@@ -365,9 +372,14 @@ class RateController {
           const double avg_loss = policer_up_loss_n_ > 0 ? policer_up_loss_sum_ / policer_up_loss_n_ : instant_loss;
           const bool clean_probe = !delivery_failed && queue_ < 15 && avg_loss < 0.05 &&
               !(delivered_bps > 0 && sent_bps > 0 && double(delivered_bps) < double(sent_bps) * 0.82);
+          const bool tested_above_prev_cap = !policer_up_saw_send_ ||
+              (double(policer_up_max_sent_bps_) >= policer_up_prev_cap_ * 1.15 &&
+               (policer_up_max_deliv_bps_ == 0 || double(policer_up_max_deliv_bps_) >= policer_up_prev_cap_ * 1.05));
           policer_probe_up_ = false;
           policer_up_loss_sum_ = 0; policer_up_loss_n_ = 0;
-          if (clean_probe) {
+          policer_up_max_sent_bps_ = 0; policer_up_max_deliv_bps_ = 0;
+          policer_up_saw_send_ = false;
+          if (clean_probe && tested_above_prev_cap) {
             ++policer_up_clean_probes_;
             policer_up_interval_us_ = 1000000;
             if (policer_up_clean_probes_ >= 2 || policer_cap_ >= max_ * 0.90) {
@@ -375,6 +387,11 @@ class RateController {
               policer_up_clean_probes_ = 0;
               policer_clean_since_ = 0;
             }
+          } else if (clean_probe && !tested_above_prev_cap) {
+            // App-limited / idle traffic never exercised the higher ceiling; hold the proven cap.
+            policer_cap_ = policer_up_prev_cap_;
+            rate_ = std::min(rate_, policer_up_prev_cap_);
+            policer_clean_since_ = 0;
           } else {
             policer_cap_ = policer_up_prev_cap_;
             rate_ = std::min(rate_, policer_up_prev_cap_);
@@ -387,7 +404,8 @@ class RateController {
           state_ = "policer_probe_up";
         }
       }
-      if (!policer_probe_up_ && policer_cap_ > 0 && policer_clean_since_ > 0 &&
+      const bool app_limited = sent_bps > 0 && double(sent_bps) < policer_cap_ * 0.70;
+      if (!policer_probe_up_ && !app_limited && policer_cap_ > 0 && policer_clean_since_ > 0 &&
           now_us - policer_clean_since_ >= policer_up_interval_us_) {
         policer_up_prev_cap_ = policer_cap_;
         policer_cap_ = std::min(max_, std::max(policer_cap_ * 1.65, policer_cap_ + 600000.0));
@@ -395,6 +413,9 @@ class RateController {
         policer_probe_up_ = true;
         policer_up_until_ = now_us + 1000000;
         policer_up_loss_sum_ = instant_loss; policer_up_loss_n_ = 1;
+        policer_up_saw_send_ = sent_bps > 0;
+        policer_up_max_sent_bps_ = sent_bps;
+        policer_up_max_deliv_bps_ = delivered_bps;
         state_ = "policer_probe_up";
       }
     }
@@ -402,11 +423,15 @@ class RateController {
     const double control_dt_us = last_update_ == INT64_MIN / 2 ? 100000.0 : std::min(500000.0, double(now_us - last_update_));
     last_update_ = now_us;
     if (policer_cap_ > 0 && !policer_probe_up_ && now_us >= policer_cap_until_) {
-      policer_cap_ = 0;
-      policer_cap_pending_ = false;
-      policer_confirm_since_ = 0;
-      policer_clean_since_ = 0;
-      policer_up_clean_probes_ = 0;
+      if (sent_bps > 0 && double(sent_bps) < policer_cap_ * 0.70) {
+        policer_cap_until_ = now_us + 15000000;
+      } else {
+        policer_cap_ = 0;
+        policer_cap_pending_ = false;
+        policer_confirm_since_ = 0;
+        policer_clean_since_ = 0;
+        policer_up_clean_probes_ = 0;
+      }
     }
     const double effective_max = policer_cap_ > 0 ? std::min(max_, policer_cap_) : max_;
     if (policer_probe_up_) state_ = "policer_probe_up";
@@ -624,6 +649,8 @@ class RateController {
   int64_t policer_cap_until_ = 0, policer_high_loss_since_ = 0, policer_cooldown_until_ = 0, probe_down_until_ = 0;
   int64_t policer_clean_since_ = 0, policer_up_until_ = 0, policer_up_interval_us_ = 2000000;
   double policer_up_prev_cap_ = 0, policer_up_loss_sum_ = 0;
+  uint32_t policer_up_max_sent_bps_ = 0, policer_up_max_deliv_bps_ = 0;
+  bool policer_up_saw_send_ = false;
   int policer_up_loss_n_ = 0, policer_up_clean_probes_ = 0;
   int64_t policer_pending_last_cut_us_ = 0;
   int64_t fast_loss_since_ = 0;
