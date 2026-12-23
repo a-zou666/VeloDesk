@@ -48,6 +48,9 @@ public:
   SessionDisplay& operator=(const SessionDisplay&)=delete;
   explicit SessionDisplay(std::optional<DisplaySize> target){
     if(!target)return;
+    if(GetSystemMetrics(SM_REMOTESESSION)!=0){
+      std::cerr<<"DISPLAY_MATCH skipped=remote_session\n";return;
+    }
     if(GetSystemMetrics(SM_CMONITORS)!=1){
       std::cerr<<"DISPLAY_MATCH skipped=multiple_monitors\n";return;
     }

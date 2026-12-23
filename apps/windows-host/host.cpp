@@ -173,7 +173,10 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
         frames++;deadline+=std::chrono::microseconds(1000000/quality_.fps);auto current=std::chrono::steady_clock::now();if(deadline<current)deadline=current;std::this_thread::sleep_until(deadline);
       }return;
     }
-    if(run_gpu())return;
+    bool allow_directx=GetSystemMetrics(SM_REMOTESESSION)==0;
+    if(run_gpu(allow_directx))return;
+    if(!allow_directx){run_gdi();return;}
+    std::cout<<"CAPTURE cpu_backend=directx\n";
     auto options=webrtc::DesktopCaptureOptions::CreateDefault();options.set_allow_directx_capturer(true);
     options.set_prefer_cursor_embedded(false);
     auto capturer=webrtc::DesktopCapturer::CreateScreenCapturer(options);
@@ -184,11 +187,12 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
   });}
   // Event-driven GPU capture. Returns false when the CPU path must take over
   // (unsupported display setup, or duplication that cannot be recovered).
-  bool run_gpu(){
+  bool run_gpu(bool& allow_directx){
     if(const char* mode=std::getenv("RDPPLUS_CAPTURE");mode&&std::string(mode)=="cpu"){std::cout<<"CAPTURE cpu reason=forced\n";return false;}
+    if(!allow_directx){std::cout<<"CAPTURE cpu reason=remote_session\n";return false;}
     if(!NvEncoder::available()){std::cout<<"CAPTURE cpu reason=no_nvenc\n";return false;}
     GpuDesktop gpu;auto reason=gpu.open(quality_.width,quality_.height);
-    if(!reason.empty()){std::cout<<"CAPTURE cpu reason="<<reason<<'\n';return false;}
+    if(!reason.empty()){if(reason=="duplicate_failed")allow_directx=false;std::cout<<"CAPTURE cpu reason="<<reason<<'\n';return false;}
     {std::lock_guard lock(geometry_mutex_);geometry_={gpu.width,gpu.height,gpu.origin_x,gpu.origin_y,gpu.source_width,gpu.source_height};}
     cursor_embedded=false;
     std::cout<<"CAPTURE gpu "<<gpu.width<<"x"<<gpu.height<<" from "<<gpu.source_width<<"x"<<gpu.source_height<<'\n';
@@ -242,7 +246,7 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
       if(result==GpuDesktop::Result::lost||result==GpuDesktop::Result::error){
         // Desktop switches and mode changes invalidate duplication; retry for 2 s.
         if(lost_since==clock::time_point{})lost_since=clock::now();
-        if(clock::now()-lost_since>std::chrono::seconds(2)){std::cout<<"CAPTURE cpu reason=duplication_lost\n";return false;}
+        if(clock::now()-lost_since>std::chrono::seconds(2)){allow_directx=false;std::cout<<"CAPTURE cpu reason=duplication_lost\n";return false;}
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         gpu.reopen();continue;
       }
@@ -258,19 +262,86 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
     const int base_fps=sw_fps>0?std::min(quality_.fps,sw_fps):quality_.fps;
     return std::chrono::microseconds(1000000/std::max(1,std::min({base_fps,network_fps.load(),path_fps.load()})));
   }
+  // Native Win32 GDI capture bypasses WebRTC ScreenCapturerWinGdi::HasActiveDisplay(),
+  // which rejects RDP sessions where EnumDisplayDevicesW reports zero adapters.
+  void run_gdi(){
+    std::cout<<"CAPTURE cpu_backend=native_gdi\n";
+    struct GdiResources {
+      HDC mem_dc=nullptr;
+      HBITMAP dib=nullptr;
+      HGDIOBJ old_obj=nullptr;
+      void* bits=nullptr;
+      int w=0,h=0;
+      void reset_dib(){
+        if(mem_dc&&old_obj){SelectObject(mem_dc,old_obj);old_obj=nullptr;}
+        if(dib){DeleteObject(dib);dib=nullptr;}
+        bits=nullptr;w=h=0;
+      }
+      ~GdiResources(){reset_dib();if(mem_dc)DeleteDC(mem_dc);}
+    } gdi;
+    bool logged_fail=false;
+    auto deadline=std::chrono::steady_clock::now();
+    auto pace=[&]{
+      deadline+=frame_interval();
+      auto current=std::chrono::steady_clock::now();
+      if(deadline<current)deadline=current;
+      std::this_thread::sleep_until(deadline);
+    };
+    while(!stopping_){
+      if(system_host)follow_input_desktop();
+      const int ox=GetSystemMetrics(SM_XVIRTUALSCREEN),oy=GetSystemMetrics(SM_YVIRTUALSCREEN);
+      const int sw=GetSystemMetrics(SM_CXVIRTUALSCREEN),sh=GetSystemMetrics(SM_CYVIRTUALSCREEN);
+      if(sw<2||sh<2){if(++errors_>180){failed=true;return;}pace();continue;}
+      HDC screen_dc=GetDC(nullptr);
+      if(!screen_dc){if(++errors_>180){failed=true;return;}pace();continue;}
+      if(!gdi.mem_dc)gdi.mem_dc=CreateCompatibleDC(screen_dc);
+      if(gdi.mem_dc&&(sw!=gdi.w||sh!=gdi.h||!gdi.dib)){
+        gdi.reset_dib();
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth=sw;
+        bi.bmiHeader.biHeight=-sh;
+        bi.bmiHeader.biPlanes=1;
+        bi.bmiHeader.biBitCount=32;
+        bi.bmiHeader.biCompression=BI_RGB;
+        gdi.dib=CreateDIBSection(screen_dc,&bi,DIB_RGB_COLORS,&gdi.bits,nullptr,0);
+        if(gdi.dib&&gdi.bits){gdi.old_obj=SelectObject(gdi.mem_dc,gdi.dib);gdi.w=sw;gdi.h=sh;}
+        else gdi.reset_dib();
+      }
+      bool ok=false;
+      if(gdi.mem_dc&&gdi.dib&&gdi.bits){
+        capture_started_us_=webrtc::TimeMicros();
+        ok=BitBlt(gdi.mem_dc,0,0,sw,sh,screen_dc,ox,oy,SRCCOPY|CAPTUREBLT)!=FALSE;
+        if(!ok)ok=BitBlt(gdi.mem_dc,0,0,sw,sh,screen_dc,ox,oy,SRCCOPY)!=FALSE;
+      }
+      const DWORD err=ok?ERROR_SUCCESS:GetLastError();
+      ReleaseDC(nullptr,screen_dc);
+      if(!ok){
+        if(!logged_fail){logged_fail=true;std::cout<<"CAPTURE gdi_bitblt_failed err="<<err<<'\n';}
+        if(++errors_>180){failed=true;return;}
+        pace();continue;
+      }
+      GdiFlush();
+      errors_=0;
+      emit_bgra_frame(static_cast<const uint8_t*>(gdi.bits),sw*4,sw,sh,ox,oy,false);
+      pace();
+    }
+  }
   void OnCaptureResult(webrtc::DesktopCapturer::Result result,std::unique_ptr<webrtc::DesktopFrame> frame) override {
     if(result!=webrtc::DesktopCapturer::Result::SUCCESS||!frame){if(++errors_>180)failed=true;return;}errors_=0;
+    emit_bgra_frame(frame->data(),frame->stride(),frame->size().width(),frame->size().height(),frame->top_left().x(),frame->top_left().y(),frame->may_contain_cursor());
+  }
+  void emit_bgra_frame(const uint8_t* data,int stride,int sourceW,int sourceH,int originX,int originY,bool embedded_cursor){
     // When a software encoder is active, discard captures before allocating or
     // converting a full desktop frame. Capture cadence can exceed its capacity.
     const int sw_fps=sw_cap_fps_.load(std::memory_order_acquire);
     const int64_t now=webrtc::TimeMicros();
     if(sw_fps>0&&last_software_emit_us_&&now-last_software_emit_us_<1000000/sw_fps)return;
     if(sw_fps>0)last_software_emit_us_=now;
-    const int sourceW=frame->size().width(),sourceH=frame->size().height();
     const double ratio=std::min({1.0,double(quality_.width)/sourceW,double(quality_.height)/sourceH});
     int baseW=std::max(2,int(sourceW*ratio)&~1),baseH=std::max(2,int(sourceH*ratio)&~1);
-    {std::lock_guard lock(geometry_mutex_);geometry_={baseW,baseH,frame->top_left().x(),frame->top_left().y(),sourceW,sourceH};}
-    cursor_embedded=frame->may_contain_cursor();
+    {std::lock_guard lock(geometry_mutex_);geometry_={baseW,baseH,originX,originY,sourceW,sourceH};}
+    cursor_embedded=embedded_cursor;
     const int level=scale_step(baseW,baseH);
     int w=rp::ScaleLadder::width(baseW,level),h=rp::ScaleLadder::width(baseH,level);
     const int sw_w=sw_cap_w_.load(),sw_h=sw_cap_h_.load();
@@ -280,7 +351,6 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
       h=std::max(2,int(h*sw_scale)&~1);
     }
     auto i420=webrtc::I420Buffer::Create(w,h);
-    auto data=frame->data();int stride=frame->stride();
     if(w!=sourceW||h!=sourceH){scaled_.resize(size_t(w)*h*4);libyuv::ARGBScale(data,stride,sourceW,sourceH,scaled_.data(),w*4,w,h,libyuv::kFilterBilinear);data=scaled_.data();stride=w*4;}
     libyuv::ARGBToI420(data,stride,i420->MutableDataY(),i420->StrideY(),i420->MutableDataU(),i420->StrideU(),i420->MutableDataV(),i420->StrideV(),w,h);
     auto video=webrtc::VideoFrame::Builder().set_video_frame_buffer(i420).set_timestamp_us(capture_started_us_?capture_started_us_:webrtc::TimeMicros()).set_rotation(webrtc::kVideoRotation_0).build();
