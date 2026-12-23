@@ -55,7 +55,7 @@ target_compile_options(${host_target} PRIVATE /bigobj /utf-8 /Zc:__cplusplus)
 target_link_libraries(${host_target} PRIVATE rdpplus_core "${WEBRTC_LIB}"
   winhttp bcrypt crypt32 secur32 ws2_32 iphlpapi winmm dmoguids wmcodecdspuuid
   msdmo strmiids ole32 oleaut32 uuid d3d11 dxgi dxguid gdi32 user32 advapi32 shcore
-  dwmapi avrt mfplat mfuuid mmdevapi setupapi propsys version)
+  dwmapi avrt mfplat mfuuid mmdevapi setupapi propsys version wtsapi32)
 endforeach()
 # SYSTEM helper for UAC prompts and the lock screen; deliberately free of WebRTC.
 add_executable(rdpplus-service service.cpp)

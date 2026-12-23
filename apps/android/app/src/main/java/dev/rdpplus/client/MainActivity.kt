@@ -1332,6 +1332,14 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             1 -> PointerIcon.TYPE_TEXT
             2 -> PointerIcon.TYPE_HAND
             3 -> PointerIcon.TYPE_CROSSHAIR
+            4 -> PointerIcon.TYPE_HORIZONTAL_DOUBLE_ARROW
+            5 -> PointerIcon.TYPE_VERTICAL_DOUBLE_ARROW
+            6 -> PointerIcon.TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW
+            7 -> PointerIcon.TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW
+            8 -> PointerIcon.TYPE_ALL_SCROLL
+            9, 10 -> PointerIcon.TYPE_WAIT
+            11 -> PointerIcon.TYPE_NO_DROP
+            12 -> PointerIcon.TYPE_HELP
             else -> PointerIcon.TYPE_DEFAULT
         })
         val scale = cursor.imageScale()
@@ -1392,7 +1400,13 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 val ack=message.payload.long;val cx=message.payload.int;val cy=message.payload.int
                 if (ack < 0 || ack > sequence) { connectionFailed("无效的输入确认");return }
                 val cursorShape=message.payload.get().toInt();val hostCursorVisible=message.payload.get().toInt()!=0
-                if (::cursor.isInitialized) { cursor.shape=cursorShape;cursor.visible=hostCursorVisible && (touchpadMode || ui.hasHardwareMouse()) }
+                if (::cursor.isInitialized) {
+                    val shapeChanged = cursor.shape != cursorShape
+                    cursor.shape=cursorShape;cursor.visible=hostCursorVisible && (touchpadMode || ui.hasHardwareMouse())
+                    if (shapeChanged && cursor.image == null && ::inputSurface.isInitialized) {
+                        inputSurface.pointerIcon = systemPointerIcon()
+                    }
+                }
                 val capabilities=message.payload.short.toInt()
                 val cursorLocked = capabilities and Wire.CAPABILITY_CURSOR_LOCKED != 0
                 if (cursorLocked != hostCursorLocked) {

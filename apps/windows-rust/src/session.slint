@@ -86,9 +86,14 @@ export component SessionWindow inherits Window {
    width: parent.width;
    height: parent.height;
    mouse-cursor: root.hide-local-cursor ? none :
-     root.view-only || !root.connected ? default :
+     root.view-only || !root.connected || root.hud-visible || root.more-open || root.text-open ? default :
+     root.pointer-kind < 0 ? none :
      root.pointer-kind == 1 ? text : root.pointer-kind == 2 ? pointer :
-     root.pointer-kind == 3 ? crosshair : default;
+     root.pointer-kind == 3 ? crosshair : root.pointer-kind == 4 ? ew-resize :
+     root.pointer-kind == 5 ? ns-resize : root.pointer-kind == 6 ? nwse-resize :
+     root.pointer-kind == 7 ? nesw-resize : root.pointer-kind == 8 ? move :
+     root.pointer-kind == 9 ? wait : root.pointer-kind == 10 ? progress :
+     root.pointer-kind == 11 ? not-allowed : root.pointer-kind == 12 ? help : default;
   }
   Image { source: root.video; image-fit: contain; width: parent.width; height: parent.height; }
   if root.cursor-visible : Image { source: root.cursor-image; x: root.cursor-x * 1px; y: root.cursor-y * 1px; width: root.cursor-width * 1px; height: root.cursor-height * 1px; }

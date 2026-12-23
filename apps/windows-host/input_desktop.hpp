@@ -1,6 +1,10 @@
 #pragma once
 #include <windows.h>
+#include <wtsapi32.h>
+#include <chrono>
 #include <cwchar>
+#include <iostream>
+#include <mutex>
 
 // UAC prompts and the lock screen run on the Winlogon desktop. Only a SYSTEM
 // process can open it; such a process must move each capture or input thread
@@ -24,4 +28,36 @@ inline bool running_as_system() {
   if(GetTokenInformation(token,TokenUser,buffer,sizeof(buffer),&bytes))
     system=IsWellKnownSid(reinterpret_cast<TOKEN_USER*>(buffer)->User.Sid,WinLocalSystemSid);
   CloseHandle(token);return system;
+}
+
+inline bool is_session_disconnected() {
+  LPWSTR buffer=nullptr;DWORD bytes=0;
+  if(!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE,WTS_CURRENT_SESSION,WTSConnectState,&buffer,&bytes)||!buffer)
+    return false;
+  bool disconnected=bytes>=sizeof(WTS_CONNECTSTATE_CLASS)&&*reinterpret_cast<const WTS_CONNECTSTATE_CLASS*>(buffer)==WTSDisconnected;
+  WTSFreeMemory(buffer);
+  return disconnected;
+}
+
+// When the user closes Windows RDP, Windows leaves the session disconnected with
+// no display surface. A SYSTEM host can move its own session back to the physical
+// console (equivalent to `tscon <id> /dest:console`).
+inline bool reattach_disconnected_session_to_console(bool is_system) {
+  if(!is_system||!is_session_disconnected())return false;
+  static std::mutex mutex;
+  static std::chrono::steady_clock::time_point last_attempt{};
+  std::lock_guard lock(mutex);
+  const auto now=std::chrono::steady_clock::now();
+  if(last_attempt!=std::chrono::steady_clock::time_point{}&&now-last_attempt<std::chrono::seconds(5))return false;
+  last_attempt=now;
+  DWORD my_session=0;
+  if(!ProcessIdToSessionId(GetCurrentProcessId(),&my_session))return false;
+  const DWORD console_session=WTSGetActiveConsoleSessionId();
+  if(console_session==0xFFFFFFFFu||console_session==my_session)return false;
+  if(WTSConnectSessionW(my_session,console_session,const_cast<LPWSTR>(L""),TRUE)){
+    std::cout<<"SESSION_CONSOLE_REATTACH ok from_session="<<my_session<<" target_console="<<console_session<<'\n';
+    return true;
+  }
+  std::cerr<<"SESSION_CONSOLE_REATTACH failed from_session="<<my_session<<" target_console="<<console_session<<" err="<<GetLastError()<<'\n';
+  return false;
 }

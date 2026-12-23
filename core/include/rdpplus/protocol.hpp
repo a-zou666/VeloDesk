@@ -27,6 +27,22 @@ enum class Type : uint8_t {
   host_info = 18,  // UTF-8 version/build string
 };
 inline constexpr uint16_t kCapabilityCursorLocked = 2048;  // 0x0800: host cursor hidden or tightly clipped (game capture).
+// Wire values for Type::cursor shape byte. Values 0..3 are preserved for backward compatibility.
+enum class CursorShape : uint8_t {
+  arrow = 0,
+  ibeam = 1,
+  hand = 2,
+  cross = 3,
+  size_we = 4,
+  size_ns = 5,
+  size_nwse = 6,
+  size_nesw = 7,
+  size_all = 8,
+  wait = 9,
+  appstarting = 10,
+  no = 11,
+  help = 12,
+};
 inline constexpr size_t header_size = 24;
 inline constexpr size_t max_payload = 4096;
 inline void put(std::vector<uint8_t>& out, uint64_t value, size_t bytes) {

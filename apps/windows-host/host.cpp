@@ -173,9 +173,15 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
         frames++;deadline+=std::chrono::microseconds(1000000/quality_.fps);auto current=std::chrono::steady_clock::now();if(deadline<current)deadline=current;std::this_thread::sleep_until(deadline);
       }return;
     }
-    bool allow_directx=GetSystemMetrics(SM_REMOTESESSION)==0;
-    if(run_gpu(allow_directx))return;
-    if(!allow_directx){run_gdi();return;}
+    while(!stopping_){
+      bool allow_directx=GetSystemMetrics(SM_REMOTESESSION)==0;
+      if(run_gpu(allow_directx))return;
+      if(!allow_directx){
+        if(run_gdi()&&!stopping_)continue;
+        return;
+      }
+      break;
+    }
     std::cout<<"CAPTURE cpu_backend=directx\n";
     auto options=webrtc::DesktopCaptureOptions::CreateDefault();options.set_allow_directx_capturer(true);
     options.set_prefer_cursor_embedded(false);
@@ -264,7 +270,9 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
   }
   // Native Win32 GDI capture bypasses WebRTC ScreenCapturerWinGdi::HasActiveDisplay(),
   // which rejects RDP sessions where EnumDisplayDevicesW reports zero adapters.
-  void run_gdi(){
+  // Returns true when the session was reattached to the physical console so the
+  // caller can retry GPU capture.
+  bool run_gdi(){
     std::cout<<"CAPTURE cpu_backend=native_gdi\n";
     struct GdiResources {
       HDC mem_dc=nullptr;
@@ -277,7 +285,11 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
         if(dib){DeleteObject(dib);dib=nullptr;}
         bits=nullptr;w=h=0;
       }
-      ~GdiResources(){reset_dib();if(mem_dc)DeleteDC(mem_dc);}
+      void reset_all(){
+        reset_dib();
+        if(mem_dc){DeleteDC(mem_dc);mem_dc=nullptr;}
+      }
+      ~GdiResources(){reset_all();}
     } gdi;
     bool logged_fail=false;
     auto deadline=std::chrono::steady_clock::now();
@@ -291,9 +303,9 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
       if(system_host)follow_input_desktop();
       const int ox=GetSystemMetrics(SM_XVIRTUALSCREEN),oy=GetSystemMetrics(SM_YVIRTUALSCREEN);
       const int sw=GetSystemMetrics(SM_CXVIRTUALSCREEN),sh=GetSystemMetrics(SM_CYVIRTUALSCREEN);
-      if(sw<2||sh<2){if(++errors_>180){failed=true;return;}pace();continue;}
+      if(sw<2||sh<2){if(++errors_>180){failed=true;return false;}pace();continue;}
       HDC screen_dc=GetDC(nullptr);
-      if(!screen_dc){if(++errors_>180){failed=true;return;}pace();continue;}
+      if(!screen_dc){if(++errors_>180){failed=true;return false;}pace();continue;}
       if(!gdi.mem_dc)gdi.mem_dc=CreateCompatibleDC(screen_dc);
       if(gdi.mem_dc&&(sw!=gdi.w||sh!=gdi.h||!gdi.dib)){
         gdi.reset_dib();
@@ -317,8 +329,13 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
       const DWORD err=ok?ERROR_SUCCESS:GetLastError();
       ReleaseDC(nullptr,screen_dc);
       if(!ok){
+        gdi.reset_all();
         if(!logged_fail){logged_fail=true;std::cout<<"CAPTURE gdi_bitblt_failed err="<<err<<'\n';}
-        if(++errors_>180){failed=true;return;}
+        if(system_host&&reattach_disconnected_session_to_console(true)){
+          std::this_thread::sleep_for(std::chrono::milliseconds(300));
+          return true;
+        }
+        if(++errors_>180){failed=true;return false;}
         pace();continue;
       }
       GdiFlush();
@@ -326,6 +343,7 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
       emit_bgra_frame(static_cast<const uint8_t*>(gdi.bits),sw*4,sw,sh,ox,oy,false);
       pace();
     }
+    return false;
   }
   void OnCaptureResult(webrtc::DesktopCapturer::Result result,std::unique_ptr<webrtc::DesktopFrame> frame) override {
     if(result!=webrtc::DesktopCapturer::Result::SUCCESS||!frame){if(++errors_>180)failed=true;return;}errors_=0;
@@ -596,7 +614,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
         if(system_host)follow_input_desktop();
         CURSORINFO ci{sizeof(ci)};
         if(GetCursorInfo(&ci)){
-          uint8_t shape=0;if(ci.hCursor==LoadCursor(nullptr,IDC_IBEAM))shape=1;else if(ci.hCursor==LoadCursor(nullptr,IDC_HAND))shape=2;else if(ci.hCursor==LoadCursor(nullptr,IDC_CROSS))shape=3;
+          uint8_t shape=cursor_shape_from_hcursor(ci.hCursor);
           int x=geometry.remote_x(ci.ptScreenPos.x),y=geometry.remote_y(ci.ptScreenPos.y);
           bool showing=(ci.flags&CURSOR_SHOWING)!=0;
           RECT clip{};
@@ -866,9 +884,20 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     SetLastError(ERROR_SUCCESS);UINT sent=SendInput(count,input,sizeof(INPUT));DWORD error=GetLastError();
     if(sent==0&&system_host&&follow_input_desktop()){SetLastError(ERROR_SUCCESS);sent=SendInput(count,input,sizeof(INPUT));error=GetLastError();}
     if(sent!=count){
+      if(error==ERROR_ACCESS_DENIED&&system_host){
+        const int64_t t=now_ms();
+        if(!inject_denied_since_){
+          inject_denied_since_=t;
+          std::cerr<<"INPUT_REJECTED_TRANSIENT win32=5 sent="<<sent<<" requested="<<count<<'\n';
+          if(is_session_disconnected())reattach_disconnected_session_to_console(true);
+        }
+        if(t-inject_denied_since_<2000)return false;
+      }
       if(!failed.load())std::cerr<<"INPUT_REJECTED win32="<<error<<" sent="<<sent<<" requested="<<count<<'\n';
       fail("input_injection_rejected");return false;
-    }return true;
+    }
+    inject_denied_since_=0;
+    return true;
   }
   const int64_t started_=now_ms();
   rp::ConnectionGrace connection_grace_;
@@ -897,6 +926,28 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   // Converts a Windows cursor (color, alpha or monochrome/inverting) with
   // WebRTC's helper, which outlines inverting pixels so they stay visible.
  public:
+  static uint8_t cursor_shape_from_hcursor(HCURSOR handle){
+    if(!handle)return uint8_t(rp::CursorShape::arrow);
+    static const std::pair<LPCTSTR,rp::CursorShape> table[]={
+      {IDC_ARROW,rp::CursorShape::arrow},
+      {IDC_IBEAM,rp::CursorShape::ibeam},
+      {IDC_HAND,rp::CursorShape::hand},
+      {IDC_CROSS,rp::CursorShape::cross},
+      {IDC_SIZEWE,rp::CursorShape::size_we},
+      {IDC_SIZENS,rp::CursorShape::size_ns},
+      {IDC_SIZENWSE,rp::CursorShape::size_nwse},
+      {IDC_SIZENESW,rp::CursorShape::size_nesw},
+      {IDC_SIZEALL,rp::CursorShape::size_all},
+      {IDC_WAIT,rp::CursorShape::wait},
+      {IDC_APPSTARTING,rp::CursorShape::appstarting},
+      {IDC_NO,rp::CursorShape::no},
+      {IDC_HELP,rp::CursorShape::help},
+    };
+    for(const auto& [id,shape]:table){
+      if(handle==LoadCursor(nullptr,id))return uint8_t(shape);
+    }
+    return uint8_t(rp::CursorShape::arrow);
+  }
   static bool cursor_image(HCURSOR handle,const rp::DisplayGeometry& geometry,rp::CursorImage& out){
     HDC dc=GetDC(nullptr);std::unique_ptr<webrtc::MouseCursor> cursor(webrtc::CreateMouseCursorFromHCursor(dc,handle));ReleaseDC(nullptr,dc);
     if(!cursor||!cursor->image())return false;
@@ -1072,7 +1123,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   webrtc::scoped_refptr<webrtc::DataChannelInterface> pointer_;
   std::vector<uint8_t> cursor_sent_;int64_t cursor_sent_at_=0;
   bool cursor_subscribed_=false;HCURSOR cursor_handle_=nullptr;uint32_t cursor_selected_=0;rp::CursorCacheMirror cursor_cache_;
-  int64_t relative_exited_at_=0;
+  int64_t relative_exited_at_=0,inject_denied_since_=0;
   bool welcomed_=false,silence_released_=false,relative_mode_=false,cursor_locked_=false,buttons_[5]={};std::optional<uint16_t> touch_fallback_id_;rp::DisplayGeometry geometry_;std::set<uint16_t> keys_;int64_t last_received_=0;
   CursorLockDetector cursor_lock_detector_;
   bool caps_logged_=false,relative_logged_=false;
@@ -1199,6 +1250,8 @@ int main(int argc,char** argv){
         clamp_quality_for_mf(quality);
         // Long high-rate UDP flows invite carrier throttling; desktop content rarely needs more.
         quality.bitrate=std::min(quality.bitrate,12000000);
+        if(!media_test_host&&system_host&&reattach_disconnected_session_to_console(true))
+          std::this_thread::sleep_for(std::chrono::milliseconds(300));
         std::optional<rp::SessionDisplay> display;
         if(!media_test_host)display.emplace(rp::requested_display(std::string_view(pending).substr(split+1)));
         auto desktop=webrtc::make_ref_counted<DesktopSource>(media_test_host,quality);desktop->start();

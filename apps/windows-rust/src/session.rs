@@ -325,6 +325,60 @@ fn clamp_clipboard(text: &str) -> String {
     }
     format!("{}{}{}", &cleaned[..head_bytes], marker, &rest[tail_start..])
 }
+fn pointer_kind_from_cursor(shape: u8, visible: bool) -> i32 {
+    if !visible {
+        -1
+    } else {
+        shape as i32
+    }
+}
+fn winit_cursor_for_pointer_kind(kind: i32) -> Option<winit::window::CursorIcon> {
+    use winit::window::CursorIcon;
+    match kind {
+        k if k < 0 => None,
+        1 => Some(CursorIcon::Text),
+        2 => Some(CursorIcon::Pointer),
+        3 => Some(CursorIcon::Crosshair),
+        4 => Some(CursorIcon::EwResize),
+        5 => Some(CursorIcon::NsResize),
+        6 => Some(CursorIcon::NwseResize),
+        7 => Some(CursorIcon::NeswResize),
+        8 => Some(CursorIcon::Move),
+        9 => Some(CursorIcon::Wait),
+        10 => Some(CursorIcon::Progress),
+        11 => Some(CursorIcon::NotAllowed),
+        12 => Some(CursorIcon::Help),
+        _ => Some(CursorIcon::Default),
+    }
+}
+fn sync_system_cursor(ui: &SessionWindow, input: &Input) {
+    if ui.get_view_only() || ui.get_remote_shape() {
+        return;
+    }
+    let active = ui.get_connected()
+        && input.mouse_in_video
+        && !over_toolbar(input.mouse.1, ui.get_bar_height())
+        && !ui.get_hud_visible()
+        && !ui.get_more_open()
+        && !ui.get_text_open();
+    let kind = ui.get_pointer_kind();
+    ui.window().with_winit_window(|w| {
+        if active {
+            match winit_cursor_for_pointer_kind(kind) {
+                Some(icon) => {
+                    w.set_cursor_visible(true);
+                    w.set_cursor(icon);
+                }
+                None => {
+                    w.set_cursor_visible(false);
+                }
+            }
+        } else {
+            w.set_cursor_visible(true);
+            w.set_cursor(winit::window::CursorIcon::Default);
+        }
+    });
+}
 fn cursor(ui: &SessionWindow, input: &mut Input, raw: &[u8]) -> Result<(), String> {
     if raw.len() < 24 {
         return Err("光标消息缺少头部".into());
@@ -338,8 +392,20 @@ fn cursor(ui: &SessionWindow, input: &mut Input, raw: &[u8]) -> Result<(), Strin
             return Ok(());
         }
         7 if p.len() == 20 => {
-            ui.set_pointer_kind(if p[17] != 0 { p[16] as i32 } else { 0 });
-            input.cursor = (get(p, 8, 4) as i32, get(p, 12, 4) as i32, p[17] != 0);
+            let visible = p[17] != 0;
+            ui.set_pointer_kind(pointer_kind_from_cursor(p[16], visible));
+            input.cursor = (get(p, 8, 4) as i32, get(p, 12, 4) as i32, visible);
+            if !ui.get_view_only()
+                && !ui.get_remote_shape()
+                && ui.get_connected()
+                && input.mouse_in_video
+                && !over_toolbar(input.mouse.1, ui.get_bar_height())
+                && !ui.get_hud_visible()
+                && !ui.get_more_open()
+                && !ui.get_text_open()
+            {
+                sync_system_cursor(ui, input);
+            }
         }
         11 if p.len() >= 18 => {
             let id = get(p, 0, 4) as u32;
@@ -515,6 +581,7 @@ impl Panel {
                     }
                     u.set_cursor_visible(false);
                     u.set_hide_local_cursor(false);
+                    sync_system_cursor(&u, &command_input.borrow());
                 }
                 "minimize" => {
                     u.set_more_open(false);
@@ -639,10 +706,14 @@ impl Panel {
                     native::set_ime_enabled(native::hwnd(&u), u.get_text_open());
                 }
                 winit::event::WindowEvent::Focused(false) => {
-                    event_input.borrow_mut().moves = Moves::default();
-                    event_input.borrow_mut().buttons.fill(None);
+                    let mut i = event_input.borrow_mut();
+                    i.moves = Moves::default();
+                    i.buttons.fill(None);
+                    i.mouse_in_video = false;
                     u.set_captured(false);
                     u.set_hide_local_cursor(false);
+                    sync_system_cursor(&u, &i);
+                    drop(i);
                     if let Err(e) = keyboard::set(None) {
                         u.set_status(e.into());
                     }
@@ -670,9 +741,11 @@ impl Panel {
                     }
                 }
                 winit::event::WindowEvent::CursorLeft { .. } => {
-                    event_input.borrow_mut().moves = Moves::default();
-                    event_input.borrow_mut().mouse_in_video = false;
+                    let mut i = event_input.borrow_mut();
+                    i.moves = Moves::default();
+                    i.mouse_in_video = false;
                     u.set_hide_local_cursor(false);
+                    sync_system_cursor(&u, &i);
                 }
                 winit::event::WindowEvent::Resized(_)
                 | winit::event::WindowEvent::ScaleFactorChanged { .. } => {
@@ -682,6 +755,7 @@ impl Panel {
                 winit::event::WindowEvent::CursorMoved { position, .. } => {
                     let scale = u.window().scale_factor() as f64;
                     let (mx, my) = (position.x / scale, position.y / scale);
+                    let was_hud = u.get_hud_visible();
                     // Keep the remote title bar and corner controls reachable.
                     if my <= 4.0 && (mx - u.get_viewport_width() as f64 / 2.).abs() <= 80.0
                         && event_input.borrow().buttons.iter().all(Option::is_none)
@@ -693,10 +767,14 @@ impl Panel {
                         u.set_hud_visible(false);
                     }
                     let mut i = event_input.borrow_mut();
+                    let was_in_video = i.mouse_in_video;
                     i.mouse = (mx, my);
                     let pt = point(&u, &i);
                     i.mouse_in_video = pt.is_some();
                     apply_local_cursor(&u, &i, mx, my, pt.is_some(), u.get_view_only());
+                    if was_in_video != i.mouse_in_video || was_hud != u.get_hud_visible() {
+                        sync_system_cursor(&u, &i);
+                    }
                     if let Some(pt) = pt.filter(|_| u.get_connected() && !u.get_view_only()) {
                         for last in i.buttons.iter_mut().flatten() {
                             *last = pt;
@@ -939,10 +1017,13 @@ impl Panel {
                 phase = Phase::from_code(s);
                 u.set_connected(s == 1);
                 if s != 1 {
-                    input.borrow_mut().moves = Moves::default();
-                    input.borrow_mut().buttons.fill(None);
+                    let mut i = input.borrow_mut();
+                    i.moves = Moves::default();
+                    i.buttons.fill(None);
+                    u.set_pointer_kind(0);
                     u.set_cursor_visible(false);
                     u.set_hide_local_cursor(false);
+                    sync_system_cursor(&u, &i);
                 }
                 if phase != Phase::Connected && u.get_status_open() {
                     u.set_status_open(false);
@@ -1265,6 +1346,43 @@ mod tests {
         assert_eq!(b.len(), 28);
         assert_eq!(b[5], 5);
         assert_eq!(b[6], 4);
+    }
+
+    #[test]
+    fn pointer_kind_preserves_shapes_and_hides_when_invisible() {
+        for shape in 0u8..=12 {
+            assert_eq!(super::pointer_kind_from_cursor(shape, true), shape as i32);
+            assert_eq!(super::pointer_kind_from_cursor(shape, false), -1);
+        }
+        assert_eq!(super::pointer_kind_from_cursor(255, true), 255);
+        assert_eq!(super::pointer_kind_from_cursor(255, false), -1);
+    }
+
+    #[test]
+    fn winit_cursor_maps_all_standard_shapes() {
+        use super::winit::window::CursorIcon;
+        let cases = [
+            (-1, None),
+            (-99, None),
+            (0, Some(CursorIcon::Default)),
+            (1, Some(CursorIcon::Text)),
+            (2, Some(CursorIcon::Pointer)),
+            (3, Some(CursorIcon::Crosshair)),
+            (4, Some(CursorIcon::EwResize)),
+            (5, Some(CursorIcon::NsResize)),
+            (6, Some(CursorIcon::NwseResize)),
+            (7, Some(CursorIcon::NeswResize)),
+            (8, Some(CursorIcon::Move)),
+            (9, Some(CursorIcon::Wait)),
+            (10, Some(CursorIcon::Progress)),
+            (11, Some(CursorIcon::NotAllowed)),
+            (12, Some(CursorIcon::Help)),
+            (13, Some(CursorIcon::Default)),
+            (255, Some(CursorIcon::Default)),
+        ];
+        for (kind, expected) in cases {
+            assert_eq!(super::winit_cursor_for_pointer_kind(kind), expected, "kind={kind}");
+        }
     }
 
     #[test]

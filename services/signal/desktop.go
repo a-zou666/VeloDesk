@@ -680,6 +680,31 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 		if pair == nil {
 			return nil, errors.New("会话已关闭")
 		}
+		if in.Action == "disconnect" || in.Action == "reconnect" {
+			sessionID := d.sessions[in.Handle]
+			code, out := 204, ""
+			if sessionID != "" {
+				var e error
+				code, out, e = pair.request("DELETE", "/v1/session?id="+url.QueryEscape(sessionID), "")
+				if e != nil {
+					return nil, errors.New("信令连接失败")
+				}
+				if code == 409 {
+					code, out = 204, ""
+				}
+			}
+			if in.Action == "disconnect" {
+				pair.remote.client.CloseIdleConnections()
+				delete(d.viewers, in.Handle)
+				delete(d.sessions, in.Handle)
+			} else {
+				delete(d.sessions, in.Handle)
+			}
+			if code >= 400 {
+				return nil, fmt.Errorf("连接失败 (%d)，请确认电脑正在共享且没有其他连接", code)
+			}
+			return map[string]any{"status": code, "body": out}, nil
+		}
 		method, path, body := "GET", "/v1/answer?id="+url.QueryEscape(d.sessions[in.Handle]), ""
 		if in.Action == "offer" {
 			if d.sessions[in.Handle] != "" {
@@ -688,10 +713,6 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 			method = "POST"
 			path = "/v1/offer"
 			body = in.SDP
-		}
-		if in.Action == "disconnect" || in.Action == "reconnect" {
-			method = "DELETE"
-			path = "/v1/session?id=" + url.QueryEscape(d.sessions[in.Handle])
 		}
 		code, out, e := pair.request(method, path, body)
 		if e != nil {
@@ -702,14 +723,6 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 				return nil, errors.New("会话标识无效")
 			}
 			d.sessions[in.Handle] = out
-		}
-		if in.Action == "disconnect" {
-			pair.remote.client.CloseIdleConnections()
-			delete(d.viewers, in.Handle)
-			delete(d.sessions, in.Handle)
-		}
-		if in.Action == "reconnect" {
-			delete(d.sessions, in.Handle)
 		}
 		if code >= 400 {
 			return nil, fmt.Errorf("连接失败 (%d)，请确认电脑正在共享且没有其他连接", code)

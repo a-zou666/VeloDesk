@@ -196,17 +196,34 @@ inline bool run_gpu_capture_check(){
 // premultiplied source must report zero.
 inline bool run_cursor_check(){
   const rp::DisplayGeometry geometry{1728,1080,0,0,2560,1600};bool ok=true;
-  // Standard OCR_* resource ids: arrow, ibeam, hand, wait, appstarting, size we/nwse/all, no, cross.
-  const std::pair<int,const char*> cursors[]={{32512,"arrow"},{32513,"ibeam"},{32649,"hand"},{32514,"wait"},{32650,"appstarting"},{32644,"size_we"},{32642,"size_nwse"},{32646,"size_all"},{32648,"no"},{32515,"cross"}};
-  for(auto [resource,name]:cursors){
+  // Standard OCR_* resource ids paired with expected wire CursorShape values.
+  const std::tuple<int,const char*,rp::CursorShape> cursors[]={
+    {32512,"arrow",rp::CursorShape::arrow},
+    {32513,"ibeam",rp::CursorShape::ibeam},
+    {32649,"hand",rp::CursorShape::hand},
+    {32515,"cross",rp::CursorShape::cross},
+    {32644,"size_we",rp::CursorShape::size_we},
+    {32645,"size_ns",rp::CursorShape::size_ns},
+    {32642,"size_nwse",rp::CursorShape::size_nwse},
+    {32643,"size_nesw",rp::CursorShape::size_nesw},
+    {32646,"size_all",rp::CursorShape::size_all},
+    {32514,"wait",rp::CursorShape::wait},
+    {32650,"appstarting",rp::CursorShape::appstarting},
+    {32648,"no",rp::CursorShape::no},
+    {32651,"help",rp::CursorShape::help},
+  };
+  for(auto [resource,name,expected_shape]:cursors){
     HCURSOR handle=LoadCursorW(nullptr,MAKEINTRESOURCEW(resource));
+    const uint8_t actual_shape=HostSession::cursor_shape_from_hcursor(handle);
+    const bool shape_ok=actual_shape==uint8_t(expected_shape);
     HDC dc=GetDC(nullptr);std::unique_ptr<webrtc::MouseCursor> raw(webrtc::CreateMouseCursorFromHCursor(dc,handle));ReleaseDC(nullptr,dc);
     size_t straight=0;
     if(raw&&raw->image())for(int y=0;y<raw->image()->size().height();++y){auto row=raw->image()->data()+size_t(y)*raw->image()->stride();for(int x=0;x<raw->image()->size().width();++x){auto p=row+x*4;if(p[0]>p[3]||p[1]>p[3]||p[2]>p[3])straight++;}}
     rp::CursorImage image;bool converted=HostSession::cursor_image(handle,geometry,image);
     size_t opaque=0,partial=0;for(size_t i=3;i<image.bgra.size();i+=4){if(image.bgra[i]==255)opaque++;else if(image.bgra[i])partial++;}
-    bool valid=converted&&rp::valid_cursor_image(image)&&opaque>0&&!rp::cursor_image_payloads(image).empty();ok=ok&&valid;
-    std::cout<<"CURSOR_CHECK "<<name<<" source="<<(raw&&raw->image()?raw->image()->size().width():0)<<'x'<<(raw&&raw->image()?raw->image()->size().height():0)
+    bool valid=shape_ok&&converted&&rp::valid_cursor_image(image)&&opaque>0&&!rp::cursor_image_payloads(image).empty();ok=ok&&valid;
+    std::cout<<"CURSOR_CHECK "<<name<<" shape="<<int(actual_shape)<<" expected_shape="<<int(expected_shape)
+             <<" source="<<(raw&&raw->image()?raw->image()->size().width():0)<<'x'<<(raw&&raw->image()?raw->image()->size().height():0)
              <<" wire="<<image.width<<'x'<<image.height<<" hot="<<image.hot_x<<','<<image.hot_y<<" scale_q10="<<image.scale_q10
              <<" opaque="<<opaque<<" partial="<<partial<<" straight="<<straight<<" result="<<(valid?"PASS":"FAIL")<<'\n';
   }

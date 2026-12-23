@@ -77,9 +77,14 @@ public:
     change.dmFields=DM_PELSWIDTH|DM_PELSHEIGHT;
     change.dmPelsWidth=best->first;
     change.dmPelsHeight=best->second;
-    auto result=ChangeDisplaySettingsExW(primary_.DeviceName,&change,nullptr,CDS_TEST,nullptr);
-    if(result==DISP_CHANGE_SUCCESSFUL)
-      result=ChangeDisplaySettingsExW(primary_.DeviceName,&change,nullptr,CDS_FULLSCREEN,nullptr);
+    LONG result=DISP_CHANGE_FAILED;
+    for(int attempt=0;attempt<5;++attempt){
+      result=ChangeDisplaySettingsExW(primary_.DeviceName,&change,nullptr,CDS_TEST,nullptr);
+      if(result==DISP_CHANGE_SUCCESSFUL)
+        result=ChangeDisplaySettingsExW(primary_.DeviceName,&change,nullptr,CDS_FULLSCREEN,nullptr);
+      if(result!=DISP_CHANGE_FAILED||attempt==4)break;
+      Sleep(250);
+    }
     if(result!=DISP_CHANGE_SUCCESSFUL){
       std::cerr<<"DISPLAY_MATCH failed=change code="<<result<<'\n';return;
     }
