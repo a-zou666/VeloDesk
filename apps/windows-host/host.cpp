@@ -23,6 +23,7 @@
 #include "rdpplus/protocol.hpp"
 #include "rdpplus/display.hpp"
 #include "rdpplus/quality.hpp"
+#include "session_display.hpp"
 #include "rdpplus/path_policy.hpp"
 #include "rdpplus/resilience.hpp"
 #include "rdpplus/scale_ladder.hpp"
@@ -1128,6 +1129,8 @@ int main(int argc,char** argv){
         clamp_quality_for_mf(quality);
         // Long high-rate UDP flows invite carrier throttling; desktop content rarely needs more.
         quality.bitrate=std::min(quality.bitrate,12000000);
+        std::optional<rp::SessionDisplay> display;
+        if(!media_test_host)display.emplace(rp::requested_display(std::string_view(pending).substr(split+1)));
         auto desktop=webrtc::make_ref_counted<DesktopSource>(media_test_host,quality);desktop->start();
         std::cout<<"CLIENT kind="<<quality.client<<'\n';
         std::cout<<"Video target "<<quality.width<<"x"<<quality.height<<" "<<quality.fps<<" fps, "<<quality.bitrate<<" bps"<<(quality.cellular?", cellular client":"")<<"\n";
@@ -1177,6 +1180,7 @@ int main(int argc,char** argv){
           signal->BlockingCall([&]{session.reset();});
         }
         desktop->stop();desktop=nullptr;
+        display.reset();
         http.request(L"DELETE","/v1/session?id="+id);
         std::cout<<"Session ended; held input released.\n";
         controller.status("waiting");

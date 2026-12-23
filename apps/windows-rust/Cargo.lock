@@ -3487,7 +3487,7 @@ dependencies = [
 
 [[package]]
 name = "rdpplus"
-version = "0.5.16-alpha"
+version = "2.0.0"
 dependencies = [
  "base64",
  "cc",

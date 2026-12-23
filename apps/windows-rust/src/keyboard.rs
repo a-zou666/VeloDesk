@@ -45,6 +45,25 @@ pub fn set(window: Option<(HWND, std::sync::mpsc::Sender<Command>)>) -> Result<(
     }
     Ok(())
 }
+pub fn scancode_from_winit(sc: u32) -> Option<u16> {
+    if (0x0001..=0x007f).contains(&sc) {
+        Some(sc as u16)
+    } else if (0xE001..=0xE07f).contains(&sc) {
+        Some(0x100 | (sc & 0xff) as u16)
+    } else {
+        None
+    }
+}
+pub fn scancode_from_hook(scan_code: u32, flags: u32) -> Option<u16> {
+    let base = (scan_code & 0xff) as u16;
+    if base == 0 || base > 0x7f {
+        return None;
+    }
+    Some(base | if flags & 1 != 0 { 0x100 } else { 0 })
+}
+pub fn key_payload(scan: u16, down: bool, repeat: bool) -> [u8; 4] {
+    [scan as u8, (scan >> 8) as u8, down as u8, (down && repeat) as u8]
+}
 unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code < 0 {
         return unsafe { CallNextHookEx(None, code, w, l) };
@@ -68,11 +87,8 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 }
                 return LRESULT(1);
             }
-            let scan = (k.scanCode as u16 & 0xff) | if k.flags.0 & 1 != 0 { 0x100 } else { 0 };
-            if scan != 0 {
-                let mut payload = scan.to_le_bytes().to_vec();
-                payload.push(down as u8);
-                payload.push(1);
+            if let Some(scan) = scancode_from_hook(k.scanCode, k.flags.0) {
+                let payload = key_payload(scan, down, down);
                 if c.tx.send(Command::Wire(wire(5, &payload))).is_err() {
                     eprintln!("captured keyboard: session ended");
                 }
@@ -81,4 +97,24 @@ unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         }
     }
     unsafe { CallNextHookEx(None, code, w, l) }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scancode_conversion_and_key_payload() {
+        assert_eq!(scancode_from_winit(0x1e), Some(0x1e));
+        assert_eq!(scancode_from_winit(0xE048), Some(0x148));
+        assert_eq!(scancode_from_winit(0), None);
+        assert_eq!(scancode_from_winit(0x80), None);
+        assert_eq!(scancode_from_winit(0xE11d), None);
+        assert_eq!(scancode_from_hook(0x1e, 0), Some(0x1e));
+        assert_eq!(scancode_from_hook(0x48, 1), Some(0x148));
+        assert_eq!(scancode_from_hook(0, 0), None);
+        assert_eq!(scancode_from_hook(0x80, 0), None);
+        assert_eq!(key_payload(0x1e, true, true), [0x1e, 0x00, 1, 1]);
+        assert_eq!(key_payload(0x1e, true, false), [0x1e, 0x00, 1, 0]);
+        assert_eq!(key_payload(0x1e, false, true), [0x1e, 0x00, 0, 0]);
+        assert_eq!(key_payload(0x148, false, false), [0x48, 0x01, 0, 0]);
+    }
 }

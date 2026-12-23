@@ -123,7 +123,7 @@ impl Drop for Frame {
 }
 impl Frame {
     pub fn peer(&self) -> u32 { unsafe { rpv_frame_peer(self.0) } }
-    pub fn pixels(&self) -> Result<(u32, u32, Vec<u8>), String> {
+    pub fn to_slint_image(&self) -> Result<(u32, u32, slint::Image), String> {
         let mut info = FrameInfo {
             size: std::mem::size_of::<FrameInfo>() as u32,
             ..Default::default()
@@ -135,11 +135,11 @@ impl Frame {
         {
             return Err("视频帧 ABI 无效".into());
         }
-        let bytes = unsafe {
-            std::slice::from_raw_parts(info.planes[0], (info.width * info.height * 4) as usize)
-        }
-        .to_vec();
-        Ok((info.width, info.height, bytes))
+        let len = (info.width * info.height * 4) as usize;
+        let src = unsafe { std::slice::from_raw_parts(info.planes[0], len) };
+        let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(info.width, info.height);
+        buffer.make_mut_bytes().copy_from_slice(src);
+        Ok((info.width, info.height, slint::Image::from_rgba8(buffer)))
     }
 }
 #[derive(Clone)]
@@ -151,9 +151,12 @@ pub struct Stats {
     pub hardware: bool,
     pub relayed: bool,
 }
+type FrameWake = Arc<dyn Fn() + Send + Sync>;
 pub struct Shared {
     diagnostics_upload: crate::diagnostics::Upload,
     pub frame: Mutex<Option<Frame>>,
+    frame_wake: Mutex<Option<FrameWake>>,
+    frame_wake_pending: std::sync::atomic::AtomicBool,
     pub state: Mutex<Option<(u32, String)>>,
     pub stats: Mutex<Option<Stats>>,
     pub wire: Mutex<Vec<Vec<u8>>>,
@@ -161,6 +164,15 @@ pub struct Shared {
     signals: mpsc::Sender<(u64, Vec<u8>)>,
     commands: mpsc::Sender<Command>,
     pub ui_dropped: std::sync::atomic::AtomicU64,
+}
+impl Shared {
+    pub fn set_frame_wake(&self, f: impl Fn() + Send + Sync + 'static) {
+        *self.frame_wake.lock().expect("frame wake mutex") = Some(Arc::new(f));
+    }
+    pub fn clear_frame_wake_pending(&self) {
+        self.frame_wake_pending
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
 }
 unsafe fn shared<'a>(u: *mut c_void) -> &'a Shared {
     unsafe { &*(u.cast::<Shared>()) }
@@ -181,18 +193,37 @@ unsafe extern "C" fn on_signal(u: *mut c_void, r: *const Signal) {
 unsafe extern "C" fn on_frame(u: *mut c_void, f: *mut c_void) {
     unsafe { rpv_frame_retain(f) };
     let s = unsafe { shared(u) };
-    let mut slot = s.frame.lock().expect("frame mutex");
-    if slot.replace(Frame(f)).is_some() {
-        s.ui_dropped
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut slot = s.frame.lock().expect("frame mutex");
+        if slot.replace(Frame(f)).is_some() {
+            s.ui_dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    if !s
+        .frame_wake_pending
+        .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        let wake = s.frame_wake.lock().expect("frame wake mutex").clone();
+        if let Some(wake) = wake {
+            wake();
+        } else {
+            s.clear_frame_wake_pending();
+        }
     }
 }
 unsafe extern "C" fn on_wire(u: *mut c_void, b: Bytes) {
     let mut messages = unsafe { shared(u) }.wire.lock().expect("wire mutex");
     if messages.len() == 64 {
-        messages.remove(0);
+        // The welcome carries the session coordinate system. Evict cursor updates first.
+        let index = usize::from(messages[0].get(5) == Some(&1));
+        messages.remove(index);
     }
-    messages.push(unsafe { b.owned() });
+    let raw = unsafe { b.owned() };
+    if raw.get(5) == Some(&1) {
+        messages.clear();
+    }
+    messages.push(raw);
 }
 unsafe extern "C" fn on_clipboard(u: *mut c_void, b: Bytes) {
     let data = unsafe { b.owned() };
@@ -253,12 +284,22 @@ pub struct Manager {
     owner: Option<thread::JoinHandle<()>>,
 }
 impl Manager {
-    pub fn start(bridge: Bridge, info: Value, quality: String, view_only: bool, audio_enabled: bool, diagnostics_upload: crate::diagnostics::Upload) -> Self {
+    pub fn start(
+        bridge: Bridge,
+        mut info: Value,
+        quality: String,
+        view_only: bool,
+        audio_enabled: bool,
+        diagnostics_upload: crate::diagnostics::Upload,
+        display: mpsc::Receiver<Result<(u32, u32), String>>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let (signals, signal_rx) = mpsc::channel();
         let shared = Arc::new(Shared {
             diagnostics_upload: diagnostics_upload.clone(),
             frame: Mutex::new(None),
+            frame_wake: Mutex::new(None),
+            frame_wake_pending: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(None),
             stats: Mutex::new(None),
             wire: Mutex::new(Vec::new()),
@@ -269,13 +310,29 @@ impl Manager {
         });
         let owner_shared = shared.clone();
         let reply_tx = tx.clone();
-        let info_bytes = serde_json::to_vec(&info).expect("viewer info JSON");
         let disconnect_bridge = bridge.clone();
         let disconnect_handle = info["handle"].as_str().expect("viewer handle").to_owned();
         let log_path = bridge.source_directory.as_ref().expect("file-backed session bridge")
             .join(format!("native-viewer-{}-{}.log",std::process::id(),chrono::Utc::now().timestamp_millis()));
         let owner = thread::spawn(move || {
             use std::io::Write;
+            // Slint creates the native window on the event loop, after show() returns.
+            let dimensions = display.recv()
+                .map_err(|_| "全屏窗口已关闭".to_string())
+                .and_then(|result| result);
+            let (width, height) = match dimensions {
+                Ok(size) => size,
+                Err(reason) => {
+                    *owner_shared.state.lock().expect("state mutex") = Some((3, reason));
+                    if let Err(e) = disconnect_bridge.call(&serde_json::json!({"action":"disconnect","handle":disconnect_handle})) {
+                        eprintln!("failed session cleanup: {e}");
+                    }
+                    return;
+                }
+            };
+            info["viewerWidth"] = width.into();
+            info["viewerHeight"] = height.into();
+            let info_bytes = serde_json::to_vec(&info).expect("viewer info JSON");
             let mut diagnostics_file = match std::fs::OpenOptions::new().create_new(true).write(true).open(&log_path) {
                 Ok(file) => file,
                 Err(e) => {
@@ -284,6 +341,17 @@ impl Manager {
                     return;
                 }
             };
+            let (diag_tx, diag_rx) = mpsc::sync_channel::<String>(64);
+            let diag_shared = owner_shared.clone();
+            let diag_writer = thread::spawn(move || {
+                while let Ok(text) = diag_rx.recv() {
+                    if let Err(e) = writeln!(diagnostics_file, "{}\n{}", chrono::Utc::now().to_rfc3339(), text) {
+                        *diag_shared.state.lock().expect("state mutex") =
+                            Some((3, format!("诊断日志写入失败：{e}")));
+                        break;
+                    }
+                }
+            });
             let transport = thread::spawn(move || {
                 while let Ok((id, body)) = signal_rx.recv() {
                     if id == 0 {
@@ -338,11 +406,7 @@ impl Manager {
                 let code = unsafe {
                     match cmd {
                         Command::Diagnostic(text) => {
-                            if let Err(e)=writeln!(diagnostics_file,"{}\n{}",chrono::Utc::now().to_rfc3339(),text) {
-                                *owner_shared.state.lock().expect("state mutex")=Some((3,format!("诊断日志写入失败：{e}")));
-                                rpv_close(session);
-                                break;
-                            }
+                            let _ = diag_tx.try_send(text);
                             0
                         }
                         Command::Wire(b) => rpv_send_wire(session, Bytes::from_slice(&b)),
@@ -374,6 +438,8 @@ impl Manager {
             unsafe {
                 rpv_destroy(session);
             }
+            drop(diag_tx);
+            let _ = diag_writer.join();
             diagnostics_upload.finish();
             if let Err(e) = disconnect_bridge
                 .call(&serde_json::json!({"action":"disconnect","handle":disconnect_handle}))

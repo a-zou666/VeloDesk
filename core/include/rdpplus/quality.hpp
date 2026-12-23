@@ -35,6 +35,7 @@ inline Quality quality_from_offer(std::string_view sdp) {
     // Which client kind connected; only for the host log, never for behaviour.
     if(line=="a=x-rdpplus-client:browser")client="browser";
     else if(line=="a=x-rdpplus-client:android")client="android";
+    else if(line=="a=x-rdpplus-client:windows")client="windows";
     if(chosen)continue;
     chosen=true;
     if(line=="a=x-rdpplus-quality:fast"||line=="a=x-rdpplus-quality:ultra")quality={1920,1080,120,24000000};

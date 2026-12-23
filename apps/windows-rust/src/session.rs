@@ -14,9 +14,14 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, VecDeque},
     rc::Rc,
-    sync::mpsc::{self, SyncSender},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        mpsc::{self, SyncSender},
+    },
     time::{Duration, Instant},
 };
+use winit::platform::scancode::PhysicalKeyExtScancode;
 
 const VIEWER_LOG_LIMIT: u64 = 4 * 1024 * 1024;
 const VIEWER_LOG_RETENTION_DAYS: i64 = 7;
@@ -129,9 +134,42 @@ pub struct Panel {
     ui: SessionWindow,
     timer: Timer,
     closed: Rc<Cell<bool>>,
+    closed_signal: Arc<AtomicBool>,
     manager: Option<Manager>,
     diagnostics: crate::diagnostics::Upload,
+    _high_res_timer: native::HighResTimer,
 }
+#[derive(Default)]
+struct Moves {
+    sent: Option<(Instant, (i32, i32))>,
+    pending: Option<(i32, i32)>,
+}
+
+impl Moves {
+    // Keep the first deadline even when the mouse reports faster than the wire rate.
+    fn queue(&mut self, now: Instant, pt: (i32, i32)) -> Option<Duration> {
+        self.pending = None;
+        if let Some((at, last)) = self.sent {
+            let elapsed = now.duration_since(at);
+            if last == pt && elapsed < Duration::from_millis(8) {
+                return None;
+            }
+            if elapsed < Duration::from_millis(8) {
+                self.pending = Some(pt);
+                return Some(Duration::from_millis(8) - elapsed);
+            }
+        }
+        self.sent = Some((now, pt));
+        Some(Duration::ZERO)
+    }
+}
+
+fn send_move(tx: &mpsc::Sender<Command>, ui: &SessionWindow, (x, y): (i32, i32)) {
+    let mut p = x.to_le_bytes().to_vec();
+    p.extend_from_slice(&y.to_le_bytes());
+    send(tx, Command::Wire(viewer::wire(2, &p)), ui);
+}
+
 struct Input {
     size: (u32, u32),
     mouse: (f64, f64),
@@ -141,6 +179,9 @@ struct Input {
     fifo: VecDeque<u32>,
     last_clipboard: String,
     scroll: (f64, f64),
+    moves: Moves,
+    buttons: [Option<(i32, i32)>; 5],
+    mouse_in_video: bool,
 }
 struct Cursor {
     w: u32,
@@ -157,28 +198,95 @@ fn get(p: &[u8], at: usize, n: usize) -> u64 {
     }
     v
 }
-fn geometry(ui: &SessionWindow, size: (u32, u32)) -> Option<(f64, f64, f64)> {
-    if size.0 == 0 || size.1 == 0 {
+fn compute_geometry(vw: f64, vh: f64, size: (u32, u32)) -> Option<(f64, f64, f64, f64)> {
+    if size.0 == 0 || size.1 == 0 || vw <= 0. || vh <= 0. {
         return None;
     }
-    let vw = ui.get_viewport_width() as f64;
-    let vh = ui.get_viewport_height() as f64;
     let scale = (vw / size.0 as f64).min(vh / size.1 as f64);
     Some((
         (vw - size.0 as f64 * scale) / 2.,
         (vh - size.1 as f64 * scale) / 2.,
         scale,
+        scale,
     ))
 }
+
+fn session_monitor(ui: &SessionWindow) -> Result<winit::dpi::PhysicalSize<u32>, String> {
+    ui.window()
+        .with_winit_window(|w| w.current_monitor().map(|m| m.size()))
+        .flatten()
+        .ok_or_else(|| "无法读取全屏窗口所在显示器的分辨率".to_string())
+}
+
+fn show_session(ui: &SessionWindow) -> Result<(), String> {
+    ui.window().set_fullscreen(true);
+    ui.show().map_err(|e| e.to_string())
+}
+
+fn geometry(ui: &SessionWindow, size: (u32, u32)) -> Option<(f64, f64, f64, f64)> {
+    compute_geometry(
+        ui.get_viewport_width() as f64,
+        ui.get_viewport_height() as f64,
+        size,
+    )
+}
+// A drag ending over local controls still needs a release at its last desktop point.
+fn button_point(
+    held: &mut Option<(i32, i32)>,
+    point: Option<(i32, i32)>,
+    down: bool,
+) -> Option<(i32, i32)> {
+    if down {
+        *held = point;
+        point
+    } else {
+        held.take().map(|last| point.unwrap_or(last))
+    }
+}
+
+fn over_toolbar(y: f64, height: f32) -> bool {
+    y < height as f64
+}
+
 fn point(ui: &SessionWindow, input: &Input) -> Option<(i32, i32)> {
-    let (ox, oy, scale) = geometry(ui, input.size)?;
+    let size = input.size;
+    let (ox, oy, sx, sy) = geometry(ui, size)?;
     let (x, y) = input.mouse;
-    let rx = (x - ui.get_viewport_x() as f64 - ox) / scale;
-    let ry = (y - ui.get_viewport_y() as f64 - oy) / scale;
-    if rx < 0. || ry < 0. || rx >= input.size.0 as f64 || ry >= input.size.1 as f64 {
+    if over_toolbar(y, ui.get_bar_height()) {
+        return None;
+    }
+    let rx = (x - ui.get_viewport_x() as f64 - ox) / sx;
+    let ry = (y - ui.get_viewport_y() as f64 - oy) / sy;
+    if rx < 0. || ry < 0. || rx >= size.0 as f64 || ry >= size.1 as f64 {
         return None;
     }
     Some((rx.floor() as i32, ry.floor() as i32))
+}
+fn apply_local_cursor(ui: &SessionWindow, input: &Input, mx: f64, my: f64, in_video: bool, view_only: bool) {
+    if !view_only && !ui.get_remote_shape() {
+        return;
+    }
+    if in_video && !view_only && ui.get_connected() && input.cursor.2 {
+        if let (Some(c), Some((_, _, sx, sy))) =
+            (input.images.get(&input.cursor_id), geometry(ui, input.size))
+        {
+            if let Some(image) = &c.image {
+                let s_x = sx * c.scale as f64 / 1024.;
+                let s_y = sy * c.scale as f64 / 1024.;
+                let lx = mx - ui.get_viewport_x() as f64;
+                let ly = my - ui.get_viewport_y() as f64;
+                ui.set_cursor_image(image.clone());
+                ui.set_cursor_x((lx - c.hot.0 as f64 * s_x) as f32);
+                ui.set_cursor_y((ly - c.hot.1 as f64 * s_y) as f32);
+                ui.set_cursor_width((c.w as f64 * s_x) as f32);
+                ui.set_cursor_height((c.h as f64 * s_y) as f32);
+                ui.set_cursor_visible(true);
+                ui.set_hide_local_cursor(true);
+                return;
+            }
+        }
+    }
+    ui.set_hide_local_cursor(false);
 }
 fn send(tx: &mpsc::Sender<Command>, c: Command, ui: &SessionWindow) {
     if tx.send(c).is_err() {
@@ -223,7 +331,14 @@ fn cursor(ui: &SessionWindow, input: &mut Input, raw: &[u8]) -> Result<(), Strin
     }
     let p = &raw[24..];
     match raw[5] {
+        // Input always uses the welcome dimensions, even when video steps down.
+        1 if p.len() == 8 => {
+            input.size = (get(p, 0, 4) as u32, get(p, 4, 4) as u32);
+            input.moves = Moves::default();
+            return Ok(());
+        }
         7 if p.len() == 20 => {
+            ui.set_pointer_kind(if p[17] != 0 { p[16] as i32 } else { 0 });
             input.cursor = (get(p, 8, 4) as i32, get(p, 12, 4) as i32, p[17] != 0);
         }
         11 if p.len() >= 18 => {
@@ -280,14 +395,29 @@ fn cursor(ui: &SessionWindow, input: &mut Input, raw: &[u8]) -> Result<(), Strin
         }
         _ => {}
     }
+    if !ui.get_view_only() && !ui.get_remote_shape() {
+        return Ok(());
+    }
+    ui.set_cursor_visible(false);
+    ui.set_hide_local_cursor(false);
     if let Some(c) = input.images.get(&input.cursor_id) {
-        if let (Some(image), Some((ox, oy, scale))) = (&c.image, geometry(ui, input.size)) {
-            let s = scale * c.scale as f64 / 1024.;
+        if let (Some(image), Some((ox, oy, sx, sy))) = (&c.image, geometry(ui, input.size)) {
+            let s_x = sx * c.scale as f64 / 1024.;
+            let s_y = sy * c.scale as f64 / 1024.;
             ui.set_cursor_image(image.clone());
-            ui.set_cursor_x((ox + input.cursor.0 as f64 * scale - c.hot.0 as f64 * s) as f32);
-            ui.set_cursor_y((oy + input.cursor.1 as f64 * scale - c.hot.1 as f64 * s) as f32);
-            ui.set_cursor_width((c.w as f64 * s) as f32);
-            ui.set_cursor_height((c.h as f64 * s) as f32);
+            if input.mouse_in_video && ui.get_connected() && !ui.get_view_only() {
+                let lx = input.mouse.0 - ui.get_viewport_x() as f64;
+                let ly = input.mouse.1 - ui.get_viewport_y() as f64;
+                ui.set_cursor_x((lx - c.hot.0 as f64 * s_x) as f32);
+                ui.set_cursor_y((ly - c.hot.1 as f64 * s_y) as f32);
+                ui.set_hide_local_cursor(input.cursor.2);
+            } else {
+                ui.set_cursor_x((ox + input.cursor.0 as f64 * sx - c.hot.0 as f64 * s_x) as f32);
+                ui.set_cursor_y((oy + input.cursor.1 as f64 * sy - c.hot.1 as f64 * s_y) as f32);
+                ui.set_hide_local_cursor(false);
+            }
+            ui.set_cursor_width((c.w as f64 * s_x) as f32);
+            ui.set_cursor_height((c.h as f64 * s_y) as f32);
             ui.set_cursor_visible(input.cursor.2);
         }
     }
@@ -296,7 +426,7 @@ fn cursor(ui: &SessionWindow, input: &mut Input, raw: &[u8]) -> Result<(), Strin
 impl Panel {
     pub fn new(
         bridge: Bridge,
-        info: Value,
+        mut info: Value,
         name: String,
         quality: String,
         view_only: bool,
@@ -342,7 +472,11 @@ impl Panel {
         ui.set_quality_index(quality_index as i32);
         let audio_enabled = !fixture || info["fixtureAudio"] == true;
         ui.set_audio(audio_enabled);
-        let manager = Manager::start(bridge.clone(), info, quality, view_only, audio_enabled, diagnostics.clone());
+        let high_res_timer = native::HighResTimer::new();
+        info["matchDisplay"] = (!fixture && !view_only).into();
+        let (display_tx, display_rx) = mpsc::channel();
+        let mut display_tx = Some(display_tx);
+        let manager = Manager::start(bridge.clone(), info, quality, view_only, audio_enabled, diagnostics.clone(), display_rx);
         let shared = manager.shared.clone();
         let tx = manager.tx.clone();
         let input = Rc::new(RefCell::new(Input {
@@ -354,8 +488,12 @@ impl Panel {
             fifo: VecDeque::new(),
             last_clipboard: String::new(),
             scroll: (0., 0.),
+            moves: Moves::default(),
+            buttons: [None; 5],
+            mouse_in_video: false,
         }));
         let closed = Rc::new(Cell::new(false));
+        let closed_signal = Arc::new(AtomicBool::new(false));
         let retry = Rc::new(RefCell::new(sessioninfo::Reconnect::new()));
         let command_retry = retry.clone();
         let command_tiers = tiers.clone();
@@ -364,24 +502,28 @@ impl Panel {
         let weak = ui.as_weak();
         let command_tx = tx.clone();
         let command_closed = closed.clone();
+        let command_closed_signal = closed_signal.clone();
         let command_logger = logger.clone();
         let command_shared = shared.clone();
         let command_input = input.clone();
         ui.on_command(move |command| {
             let u = weak.unwrap();
             match command.as_str() {
-                "fullscreen" => {
-                    send(&command_tx, Command::Release, &u);
-                    u.window().with_winit_window(|w| {
-                        w.set_fullscreen(if u.get_full() {
-                            Some(winit::window::Fullscreen::Borderless(None))
-                        } else {
-                            None
-                        });
-                    });
+                "pointer" => {
+                    if u.get_remote_shape() {
+                        send(&command_tx, Command::Wire(viewer::wire(12, &[])), &u);
+                    }
+                    u.set_cursor_visible(false);
+                    u.set_hide_local_cursor(false);
+                }
+                "minimize" => {
+                    u.set_more_open(false);
+                    u.set_hud_visible(false);
+                    u.window().set_minimized(true);
                 }
                 "capture" => {
                     send(&command_tx, Command::Release, &u);
+                    native::set_ime_enabled(native::hwnd(&u), u.get_text_open());
                     let result = if u.get_captured() {
                         keyboard::set(Some((native::hwnd(&u), command_tx.clone())))
                     } else {
@@ -425,8 +567,8 @@ impl Panel {
                     &u,
                 ),
                 "text" => {
-                    send(&command_tx, Command::Text(u.get_text().to_string()), &u);
-                    u.set_text("".into());
+                    send(&command_tx, Command::Text(u.get_message_text().to_string()), &u);
+                    u.set_message_text("".into());
                 }
                 "status" => {
                     let open=info_command.borrow_mut().toggle_status();
@@ -477,6 +619,7 @@ impl Panel {
                     }
                     send(&command_tx, Command::Release, &u);
                     command_closed.set(true);
+                    command_closed_signal.store(true, Ordering::Release);
                     u.hide().expect("close session window");
                 }
                 _ => {
@@ -488,61 +631,142 @@ impl Panel {
         let event_tx = tx.clone();
         let event_input = input.clone();
         let info_event = info.clone();
+        let move_timer = Timer::default();
         ui.window().on_winit_window_event(move |_, event| {
             let u = weak.unwrap();
             match event {
+                winit::event::WindowEvent::Focused(true) => {
+                    native::set_ime_enabled(native::hwnd(&u), u.get_text_open());
+                }
                 winit::event::WindowEvent::Focused(false) => {
+                    event_input.borrow_mut().moves = Moves::default();
+                    event_input.borrow_mut().buttons.fill(None);
                     u.set_captured(false);
+                    u.set_hide_local_cursor(false);
                     if let Err(e) = keyboard::set(None) {
                         u.set_status(e.into());
                     }
                     send(&event_tx, Command::Release, &u);
                 }
+                winit::event::WindowEvent::KeyboardInput {
+                    event,
+                    is_synthetic,
+                    ..
+                } if !*is_synthetic
+                    && u.get_connected()
+                    && !u.get_view_only()
+                    && !u.get_captured()
+                    && !u.get_text_open() =>
+                {
+                    if let Some(scan) = event
+                        .physical_key
+                        .to_scancode()
+                        .and_then(keyboard::scancode_from_winit)
+                    {
+                        let down = event.state == winit::event::ElementState::Pressed;
+                        let payload = keyboard::key_payload(scan, down, event.repeat);
+                        send(&event_tx, Command::Wire(viewer::wire(5, &payload)), &u);
+                        return EventResult::PreventDefault;
+                    }
+                }
+                winit::event::WindowEvent::CursorLeft { .. } => {
+                    event_input.borrow_mut().moves = Moves::default();
+                    event_input.borrow_mut().mouse_in_video = false;
+                    u.set_hide_local_cursor(false);
+                }
                 winit::event::WindowEvent::Resized(_)
                 | winit::event::WindowEvent::ScaleFactorChanged { .. } => {
+                    event_input.borrow_mut().moves = Moves::default();
                     send(&event_tx, Command::Release, &u)
                 }
                 winit::event::WindowEvent::CursorMoved { position, .. } => {
                     let scale = u.window().scale_factor() as f64;
-                    event_input.borrow_mut().mouse = (position.x / scale, position.y / scale);
-                    if u.get_connected() && !u.get_view_only() {
-                        if let Some((x, y)) = point(&u, &event_input.borrow()) {
-                            let mut p = x.to_le_bytes().to_vec();
-                            p.extend_from_slice(&y.to_le_bytes());
-                            send(&event_tx, Command::Wire(viewer::wire(2, &p)), &u);
+                    let (mx, my) = (position.x / scale, position.y / scale);
+                    // Keep the remote title bar and corner controls reachable.
+                    if my <= 4.0 && (mx - u.get_viewport_width() as f64 / 2.).abs() <= 80.0
+                        && event_input.borrow().buttons.iter().all(Option::is_none)
+                    {
+                        u.set_hud_visible(true);
+                    } else if my > u.get_bar_height() as f64 + 16.0
+                        && u.get_hud_visible() && !u.get_text_open() && !u.get_more_open()
+                    {
+                        u.set_hud_visible(false);
+                    }
+                    let mut i = event_input.borrow_mut();
+                    i.mouse = (mx, my);
+                    let pt = point(&u, &i);
+                    i.mouse_in_video = pt.is_some();
+                    apply_local_cursor(&u, &i, mx, my, pt.is_some(), u.get_view_only());
+                    if let Some(pt) = pt.filter(|_| u.get_connected() && !u.get_view_only()) {
+                        for last in i.buttons.iter_mut().flatten() {
+                            *last = pt;
                         }
+                        match i.moves.queue(Instant::now(), pt) {
+                            Some(Duration::ZERO) => {
+                                move_timer.stop();
+                                send_move(&event_tx, &u, pt);
+                            }
+                            Some(delay) if !move_timer.running() => {
+                                let input = event_input.clone();
+                                let tx = event_tx.clone();
+                                let window = u.as_weak();
+                                move_timer.start(TimerMode::SingleShot, delay, move || {
+                                    let Some(u) = window.upgrade() else { return };
+                                    let mut i = input.borrow_mut();
+                                    if let Some(pt) = i.moves.pending.take() {
+                                        if u.get_connected() && !u.get_view_only() && point(&u, &i) == Some(pt) {
+                                            i.moves.sent = Some((Instant::now(), pt));
+                                            send_move(&tx, &u, pt);
+                                        }
+                                    }
+                                });
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        i.moves = Moves::default();
                     }
                 }
                 winit::event::WindowEvent::MouseInput { state, button, .. }
                     if u.get_connected() && !u.get_view_only() =>
                 {
-                    if *state == winit::event::ElementState::Pressed && u.get_status_open() {
+                    if *state == winit::event::ElementState::Pressed && u.get_status_open()
+                        && !over_toolbar(event_input.borrow().mouse.1, u.get_bar_height())
+                    {
                         u.set_status_open(false);
                         info_event.borrow_mut().close_status();
                         return EventResult::Propagate;
                     }
-                    if let Some((x, y)) = point(&u, &event_input.borrow()) {
-                        let index = match button {
-                            winit::event::MouseButton::Left => Some(0),
-                            winit::event::MouseButton::Right => Some(1),
-                            winit::event::MouseButton::Middle => Some(2),
-                            winit::event::MouseButton::Back => Some(3),
-                            winit::event::MouseButton::Forward => Some(4),
-                            _ => None,
-                        };
-                        if let Some(index) = index {
-                            let mut p = x.to_le_bytes().to_vec();
-                            p.extend_from_slice(&y.to_le_bytes());
-                            p.push(index);
-                            p.push((*state == winit::event::ElementState::Pressed) as u8);
-                            send(&event_tx, Command::Wire(viewer::wire(3, &p)), &u);
-                        }
+                    let index = match button {
+                        winit::event::MouseButton::Left => 0,
+                        winit::event::MouseButton::Right => 1,
+                        winit::event::MouseButton::Middle => 2,
+                        winit::event::MouseButton::Back => 3,
+                        winit::event::MouseButton::Forward => 4,
+                        _ => return EventResult::Propagate,
+                    };
+                    let down = *state == winit::event::ElementState::Pressed;
+                    let mut i = event_input.borrow_mut();
+                    let pt = point(&u, &i);
+                    i.moves = Moves::default();
+                    if let Some((x, y)) = button_point(&mut i.buttons[index], pt, down) {
+                        let mut p = x.to_le_bytes().to_vec();
+                        p.extend_from_slice(&y.to_le_bytes());
+                        p.push(index as u8);
+                        p.push(down as u8);
+                        send(&event_tx, Command::Wire(viewer::wire(3, &p)), &u);
                     }
                 }
                 winit::event::WindowEvent::MouseWheel { delta, .. }
                     if u.get_connected() && !u.get_view_only() =>
                 {
-                    if let Some((x, y)) = point(&u, &event_input.borrow()) {
+                    let pt = {
+                        let mut i = event_input.borrow_mut();
+                        let pt = point(&u, &i);
+                        i.moves = Moves::default();
+                        pt
+                    };
+                    if let Some((x, y)) = pt {
                         let (dx, dy) = match delta {
                             winit::event::MouseScrollDelta::LineDelta(x, y) => {
                                 (*x as f64 * 120., *y as f64 * 120.)
@@ -576,6 +800,7 @@ impl Panel {
         });
         let weak = ui.as_weak();
         let close_flag = closed.clone();
+        let close_signal = closed_signal.clone();
         let close_tx = tx.clone();
         let close_logger = logger.clone();
         ui.window().on_close_requested(move || {
@@ -586,34 +811,93 @@ impl Panel {
             }
             send(&close_tx, Command::Release, &u);
             close_flag.set(true);
+            close_signal.store(true, Ordering::Release);
             u.hide().expect("hide session");
             slint::CloseRequestResponse::KeepWindowShown
         });
-        let uploaded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let rendered = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let uploaded = Arc::new(AtomicU64::new(0));
+        let rendered = Arc::new(AtomicU64::new(0));
         let render_uploaded = uploaded.clone();
         let render_rendered = rendered.clone();
         let render_tx = tx.clone();
-        let uploaded_peer=std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let rendered_peer=uploaded_peer.clone();
+        let uploaded_peer = Arc::new(AtomicU32::new(0));
+        let rendered_peer = uploaded_peer.clone();
+        let frame_time = Arc::new(Mutex::new(None::<Instant>));
+        let fixture_frames_count = Arc::new(AtomicU64::new(0));
+        let upload_ms = Arc::new(Mutex::new(Vec::<f64>::new()));
+        let drain_frame = {
+            let weak = ui.as_weak();
+            let shared = shared.clone();
+            let uploaded = uploaded.clone();
+            let uploaded_peer = uploaded_peer.clone();
+            let frame_time = frame_time.clone();
+            let fixture_frames_count = fixture_frames_count.clone();
+            let upload_ms = upload_ms.clone();
+            let closed_signal = closed_signal.clone();
+            Arc::new(move || {
+                if closed_signal.load(Ordering::Acquire) {
+                    return;
+                }
+                let Some(u) = weak.upgrade() else {
+                    return;
+                };
+                shared.clear_frame_wake_pending();
+                let frame = shared.frame.lock().expect("frame mutex").take();
+                let Some(frame) = frame else {
+                    return;
+                };
+                let upload_started = Instant::now();
+                uploaded_peer.store(frame.peer(), Ordering::Relaxed);
+                match frame.to_slint_image() {
+                    Ok((_, _, image)) => {
+                        u.set_video(image);
+                        *frame_time.lock().expect("frame time mutex") = Some(Instant::now());
+                        uploaded.fetch_add(1, Ordering::Relaxed);
+                        let count = fixture_frames_count.fetch_add(1, Ordering::Relaxed) + 1;
+                        let elapsed_ms = upload_started.elapsed().as_secs_f64() * 1000.;
+                        let mut samples = upload_ms.lock().expect("upload ms mutex");
+                        if samples.len() < 1024 {
+                            samples.push(elapsed_ms);
+                        } else {
+                            samples[(count as usize - 1) % 1024] = elapsed_ms;
+                        }
+                    }
+                    Err(e) => u.set_status(e.into()),
+                }
+            })
+        };
+        {
+            let wake_drain = drain_frame.clone();
+            shared.set_frame_wake(move || {
+                let wake_drain = wake_drain.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    wake_drain();
+                });
+            });
+        }
         ui.window()
             .set_rendering_notifier(move |state, _| {
                 if matches!(state, slint::RenderingState::AfterRendering) {
-                    let new = render_uploaded.load(std::sync::atomic::Ordering::Relaxed);
-                    let old = render_rendered.swap(new, std::sync::atomic::Ordering::Relaxed);
-                    if new > old && render_tx.send(Command::Presented(rendered_peer.load(std::sync::atomic::Ordering::Relaxed))).is_err() {
+                    let new = render_uploaded.load(Ordering::Relaxed);
+                    let old = render_rendered.swap(new, Ordering::Relaxed);
+                    if new > old && render_tx.send(Command::Presented(rendered_peer.load(Ordering::Relaxed))).is_err() {
                         eprintln!("render acknowledgement: session ended");
                     }
                 }
             })
             .map_err(|e| e.to_string())?;
-        ui.show().map_err(|e| e.to_string())?;
+        show_session(&ui)?;
         let timer = Timer::default();
         let weak = ui.as_weak();
         let timer_info = info.clone();
         let timer_closed = closed.clone();
+        let timer_closed_signal = closed_signal.clone();
         let timer_retry = retry.clone();
         let timer_logger = logger;
+        let timer_drain = drain_frame.clone();
+        let timer_frame_time = frame_time.clone();
+        let timer_fixture_frames = fixture_frames_count.clone();
+        let timer_upload_ms = upload_ms.clone();
         let mut phase = Phase::Connecting;
         let mut last_state = None::<u32>;
         let mut last_path = "unknown".to_owned();
@@ -622,28 +906,30 @@ impl Panel {
         let mut last_health = 0i32;
         let mut next_health_sample = Instant::now() + Duration::from_secs(10);
         let start = Instant::now();
-        let mut decorated = false;
         let mut fixture_sent = false;
         let mut fixture_move_count = 0u64;
         let mut fixture_key_pairs = 0u16;
         let mut fixture_next_key = Duration::from_secs(5);
-        let mut fixture_frames = 0u64;
-        let mut upload_ms = Vec::<f64>::new();
         let mut next_clipboard = Instant::now();
-        let frame_time = Rc::new(Cell::new(None::<Instant>));
-        let previous_frame = frame_time.clone();
         timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
             if timer_closed.get() {
                 return;
             }
             let u = weak.unwrap();
-            if !decorated {
-                if let Err(e) = native::decorate(&u) {
-                    u.set_status(e.into());
-                    timer_closed.set(true);
+            if display_tx.is_some() {
+                let result = match session_monitor(&u) {
+                    Ok(size) => native::decorate(&u).map(|_| {
+                        native::set_ime_enabled(native::hwnd(&u), u.get_text_open());
+                        (size.width, size.height)
+                    }),
+                    Err(_) if start.elapsed() < Duration::from_secs(3) => return,
+                    Err(error) => Err(error),
+                };
+                if display_tx.take().unwrap().send(result).is_err() {
+                    u.set_status("会话初始化已停止".into());
+                    u.set_failed(true);
                     return;
                 }
-                decorated = true;
             }
             if u.get_captured() && !keyboard::active() {
                 u.set_captured(false);
@@ -652,6 +938,12 @@ impl Panel {
             if let Some((s, error)) = shared.state.lock().expect("state mutex").take() {
                 phase = Phase::from_code(s);
                 u.set_connected(s == 1);
+                if s != 1 {
+                    input.borrow_mut().moves = Moves::default();
+                    input.borrow_mut().buttons.fill(None);
+                    u.set_cursor_visible(false);
+                    u.set_hide_local_cursor(false);
+                }
                 if phase != Phase::Connected && u.get_status_open() {
                     u.set_status_open(false);
                     timer_info.borrow_mut().close_status();
@@ -721,21 +1013,7 @@ impl Panel {
                     }
                 }
             }
-            let upload_started=Instant::now();
-            if let Some(frame) = shared.frame.lock().expect("frame mutex").take() {
-                uploaded_peer.store(frame.peer(),std::sync::atomic::Ordering::Relaxed);
-                match frame.pixels() {
-                    Ok((w, h, pixels)) => {
-                        input.borrow_mut().size = (w, h);
-                        let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(w, h);
-                        buffer.make_mut_bytes().copy_from_slice(&pixels);
-                        u.set_video(slint::Image::from_rgba8(buffer));
-                        previous_frame.set(Some(Instant::now()));
-                        uploaded.fetch_add(1,std::sync::atomic::Ordering::Relaxed);fixture_frames+=1;if upload_ms.len()<1024{upload_ms.push(upload_started.elapsed().as_secs_f64()*1000.);}else{upload_ms[(fixture_frames as usize-1)%1024]=upload_started.elapsed().as_secs_f64()*1000.;}
-                    }
-                    Err(e) => u.set_status(e.into()),
-                }
-            }
+            timer_drain();
             let stats = shared.stats.lock().expect("stats mutex").clone();
             if let Some(stats) = stats.as_ref() {
                 last_rtt = Some(stats.rtt);
@@ -767,7 +1045,7 @@ impl Panel {
                     u.set_retry_text(format!("网络中断 · {} 秒后重连（第 {} 次）", r.seconds_left(now), r.attempt()).into());
                 }
             }
-            let frozen = matches!(phase, Phase::Connected | Phase::Reconnecting) && match previous_frame.get() {
+            let frozen = matches!(phase, Phase::Connected | Phase::Reconnecting) && match *timer_frame_time.lock().expect("frame time mutex") {
                 Some(at) => sessioninfo::video_frozen(at.elapsed()),
                 None => false,
             };
@@ -810,6 +1088,7 @@ impl Panel {
             if reconnect {
                 u.set_reconnect_angle((u.get_reconnect_angle() + 9.) % 360.);
             }
+            let fixture_frames = timer_fixture_frames.load(Ordering::Relaxed);
             if fixture&&u.get_connected()&&fixture_frames>=30&&!fixture_sent{
               let mut p=320i32.to_le_bytes().to_vec();p.extend_from_slice(&180i32.to_le_bytes());send(&tx,Command::Wire(viewer::wire(2,&p)),&u);for down in [1u8,0]{let mut button=p.clone();button.extend_from_slice(&[0,down]);send(&tx,Command::Wire(viewer::wire(3,&button)),&u);}send(&tx,Command::Text("Rust viewer 中文 🧪".into()),&u);send(&tx,Command::Clipboard(true,"Rust clipboard fixture".into()),&u);fixture_sent=true;
             }
@@ -825,10 +1104,11 @@ impl Panel {
             }
             if fixture&&start.elapsed().as_secs()>=fixture_seconds{if let Some(report)=&fixture_report{
               let stats=shared.stats.lock().expect("stats mutex").clone();let diagnostics=stats.as_ref().map(|s|s.diagnostics.clone()).unwrap_or_default();let passed=fixture_frames>120&&fixture_sent&&stats.as_ref().is_some_and(|s|s.hardware)&&u.get_connected();
+              let mut upload_ms = timer_upload_ms.lock().expect("upload ms mutex").clone();
               upload_ms.sort_by(f64::total_cmp);let percentile=|p:f64|if upload_ms.is_empty(){-1.}else{upload_ms[(p*upload_ms.len()as f64).ceil()as usize-1]};
-              let value=serde_json::json!({"passed":passed,"uploaded_frames":fixture_frames,"distinct_render_callbacks":rendered.load(std::sync::atomic::Ordering::Relaxed),"ui_dropped":shared.ui_dropped.load(std::sync::atomic::Ordering::Relaxed),"duration_ms":start.elapsed().as_millis(),"cpu_image_prepare_p50_ms":percentile(0.5),"cpu_image_prepare_p95_ms":percentile(0.95),"diagnostics":diagnostics,"input_fixture":fixture_sent,"pointer_moves_attempted":fixture_move_count,"key_pairs_attempted":fixture_key_pairs,"capture":false});
+              let value=serde_json::json!({"passed":passed,"uploaded_frames":fixture_frames,"distinct_render_callbacks":rendered.load(Ordering::Relaxed),"ui_dropped":shared.ui_dropped.load(Ordering::Relaxed),"duration_ms":start.elapsed().as_millis(),"cpu_image_prepare_p50_ms":percentile(0.5),"cpu_image_prepare_p95_ms":percentile(0.95),"diagnostics":diagnostics,"input_fixture":fixture_sent,"pointer_moves_attempted":fixture_move_count,"key_pairs_attempted":fixture_key_pairs,"capture":false});
               let result=std::fs::write(report,serde_json::to_vec_pretty(&value).expect("fixture JSON"));if let Err(e)=result{u.set_status(e.to_string().into());}if let Ok(pixels)=u.window().take_snapshot(){if let Err(e)=crate::save_png(&report.with_file_name("session.png"),pixels){u.set_status(e.into());}}if let Err(e)=native::whole_window(&u,&report.with_file_name("whole-session.png")){u.set_status(e.into());}
-            }timer_closed.set(true);u.hide().expect("fixture session ended");return;}
+            }timer_closed.set(true);timer_closed_signal.store(true, Ordering::Release);u.hide().expect("fixture session ended");return;}
             let elapsed = start.elapsed().as_secs();
             u.set_duration(format!("{:02}:{:02}", elapsed / 60, elapsed % 60).into());
             let messages = std::mem::take(&mut *shared.wire.lock().expect("wire mutex"));
@@ -861,8 +1141,10 @@ impl Panel {
             ui,
             timer,
             closed,
+            closed_signal,
             manager: Some(manager),
             diagnostics,
+            _high_res_timer: high_res_timer,
         })
     }
     pub fn flush_diagnostics(&self) -> Result<(), String> {
@@ -874,6 +1156,7 @@ impl Panel {
 }
 impl Drop for Panel {
     fn drop(&mut self) {
+        self.closed_signal.store(true, Ordering::Release);
         self.timer.stop();
         if let Some(manager) = self.manager.take() {
             manager.finish();
@@ -885,6 +1168,89 @@ impl Drop for Panel {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_remote_presses_get_remote_releases() {
+        let mut held = None;
+        let pt = Some((12, 45));
+        assert_eq!(super::button_point(&mut held, None, true), None);
+        assert_eq!(super::button_point(&mut held, pt, false), None);
+        assert_eq!(super::button_point(&mut held, pt, true), pt);
+        assert_eq!(super::button_point(&mut held, None, false), pt);
+        assert_eq!(super::button_point(&mut held, pt, false), None);
+    }
+
+    #[test]
+    fn toolbar_edges_exclude_remote_input() {
+        for height in [0., 40., 84., 120., 164.] {
+            assert!(super::over_toolbar(height as f64 - 0.1, height));
+            assert!(!super::over_toolbar(height as f64, height));
+        }
+    }
+
+    #[test]
+    fn movement_keeps_latest_point_and_original_deadline() {
+        use super::{Duration, Instant, Moves};
+        let mut moves = Moves::default();
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(moves.queue(now, (1, 1)), Some(ms(0)));
+        assert_eq!(moves.queue(now + ms(1), (2, 2)), Some(ms(7)));
+        assert_eq!(moves.queue(now + ms(6), (3, 3)), Some(ms(2)));
+        assert_eq!(moves.pending, Some((3, 3)));
+        assert_eq!(moves.queue(now + ms(7), (1, 1)), None);
+        assert_eq!(moves.pending, None);
+        assert_eq!(moves.queue(now + ms(8), (4, 4)), Some(ms(0)));
+    }
+
+    #[test]
+    fn fullscreen_preserves_desktop_edges_and_aspect() {
+        use super::compute_geometry;
+        for (width, height) in [(1920., 1080.), (2560., 1440.), (1280., 720.)] {
+            let (x, y, sx, sy) = compute_geometry(width, height, (1920, 1080)).unwrap();
+            assert_eq!((x, y), (0., 0.));
+            assert_eq!(sx, sy);
+            assert_eq!((width / sx, height / sy), (1920., 1080.));
+        }
+        assert_eq!(compute_geometry(1920., 1080., (1728, 1080)), Some((96., 0., 1., 1.)));
+        assert_eq!(compute_geometry(1920., 1200., (1920, 1080)), Some((0., 60., 1., 1.)));
+        assert!(compute_geometry(0., 1080., (1728, 1080)).is_none());
+        assert!(compute_geometry(1920., 1080., (0, 1080)).is_none());
+    }
+
+    #[test]
+    #[ignore = "opens a native fullscreen window on the Windows desktop"]
+    fn native_fullscreen_matches_monitor() {
+        use super::*;
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        let mut builder = winit::event_loop::EventLoop::with_user_event();
+        builder.with_any_thread(true);
+        slint::BackendSelector::new()
+            .backend_name("winit".into())
+            .renderer_name("femtovg-wgpu".into())
+            .with_winit_event_loop_builder(builder)
+            .select().unwrap();
+        let ui = SessionWindow::new().unwrap();
+        show_session(&ui).unwrap();
+        let window = ui.as_weak();
+        Timer::single_shot(Duration::from_millis(600), move || {
+            let u = window.unwrap();
+            let detected = session_monitor(&u).unwrap();
+            u.window().with_winit_window(|w| {
+                let monitor = w.current_monitor().unwrap();
+                println!("client {:?}, monitor {:?}", w.inner_size(), monitor.size());
+                assert!(w.fullscreen().is_some());
+                assert_eq!(w.inner_size(), monitor.size());
+                assert_eq!(detected, monitor.size());
+                assert_eq!(w.inner_position().unwrap(), monitor.position());
+            }).unwrap();
+            assert_eq!(u.get_bar_height(), 0.);
+            assert_eq!(u.get_viewport_y(), 0.);
+            u.hide().unwrap();
+            slint::quit_event_loop().unwrap();
+        });
+        slint::run_event_loop().unwrap();
+    }
+
     #[test]
     fn network_summary_reports_only_measured_values() {
         assert_eq!(super::network_summary(24.4, 59.6), "RTT 24ms · 60 FPS");

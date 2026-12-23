@@ -286,6 +286,7 @@ component ComputerList inherits VerticalLayout {
 }
 
 component QuickConnectCard inherits Card {
+    private property <bool> options-open;
     in property <bool> compact;
     in property <bool> viewer-ready;
     in property <bool> ready;
@@ -322,7 +323,8 @@ component QuickConnectCard inherits Card {
             Action { full-width: true; text: root.connect-busy ? "正在连接…" : "连接电脑"; primary: true; enabled: root.ready && !root.connect-busy; reason: "服务不可用或正在连接"; clicked => { root.resolve(); } }
         }
         CheckBox { text: "记住这台电脑，下次一键连接"; checked <=> root.remember; vertical-stretch: 0; Tooltip { text: @markdown("对方电脑会信任本机 90 天，期间无需验证码；对方可随时撤销"); } }
-        HorizontalLayout {
+        Action { text: root.options-open ? "收起画质选项" : "画质选项"; clicked => { root.options-open = !root.options-open; } }
+        if root.options-open : HorizontalLayout {
             vertical-stretch: 0; spacing: 10px;
             Text { text: "画质"; color: #47544f; vertical-alignment: center; font-size: 12.5px; }
             ComboBox { min-width: 120px; horizontal-stretch: 1; model: root.quality-labels; current-index <=> root.quality-index; enabled: root.ready && !root.prefs-busy; selected => { root.save-prefs(); } }
@@ -341,13 +343,6 @@ component QuickConnectCard inherits Card {
             }
         }
         if !root.compact : Rectangle { vertical-stretch: 1; }
-        if !root.compact : Rectangle {
-            vertical-stretch: 0; border-radius: 10px; background: #f3ede0; border-width: 1px; border-color: #dfd5c3;
-            VerticalLayout {
-                padding: 10px;
-                Text { text: "远程通话支持平板虚拟麦克风（CABLE Output）与虚拟摄像头（OBS Virtual Camera）。"; color: #6a5d46; font-size: 11px; wrap: word-wrap; }
-            }
-        }
     }
 }
 

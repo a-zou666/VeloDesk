@@ -13,6 +13,7 @@
 #include "rdpplus/fec_policy.hpp"
 #ifdef _WIN32
 #include "../apps/windows-host/touch_input.hpp"
+#include "../apps/windows-host/session_display.hpp"
 #include "../apps/windows-host/mouse_input.hpp"
 #undef near
 #undef far
@@ -23,6 +24,19 @@
 #define CHECK(value) do { if (!(value)) { std::cerr << "Failed line " << __LINE__ << '\n'; std::exit(1); } } while (0)
 int main() {
   using namespace rdpplus;
+#ifdef _WIN32
+  const std::string match="a=x-rdpplus-match-display:1\r\n";
+  const std::string portrait="a=x-rdpplus-display:1080x1920\r\n";
+  const std::string windowsClient="a=x-rdpplus-client:windows\r\n";
+  CHECK(requested_display(windowsClient+match+portrait)==DisplaySize(1080,1920));
+  CHECK(!requested_display(windowsClient+portrait));
+  CHECK(!requested_display("a=x-rdpplus-client:android\r\n"+match+portrait));
+  CHECK(!requested_display(windowsClient+match+portrait+portrait));
+  CHECK(!requested_display(windowsClient+portrait+"m=video\r\n"+match));
+  CHECK(better_mode({1920,1080},{1920,1080},DisplaySize(1280,720)));
+  CHECK(better_mode({1920,1080},{1600,900},DisplaySize(1280,720)));
+  CHECK(!better_mode({1920,1080},{1920,1200},std::nullopt));
+#endif
   CHECK(quality_from_offer("a=x-rdpplus-quality:fast\r\n").fps==120);
   // Retired tiers map onto current ones: ultra (144) -> fast (120), clear120/native -> clear60.
   CHECK(quality_from_offer("a=x-rdpplus-quality:ultra\r\n").fps==120);

@@ -101,6 +101,7 @@ fn main() {
         "setupapi",
         "propsys",
         "version",
+        "imm32",
     ] {
         println!("cargo:rustc-link-lib={library}");
     }

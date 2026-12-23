@@ -191,9 +191,16 @@ struct rpv_session {
  void notify(rpv_state s,const std::string& e=""){state=s;event(e.empty()?"STATE "+std::to_string(s):e);if(s==RPV_FAILED)std::cerr<<"VIEWER_FAILED elapsed_ms="<<now()-connect_at<<" reason="<<e<<'\n';if(cb.on_state)cb.on_state(cb.user,s,bytes(e));}
  void fail(const std::string& e){if(closed||state==RPV_FAILED)return;notify(RPV_FAILED,e);release();}
  void post(std::function<void()> f){auto live=lifetime;signaling->PostTask([this,live,f=std::move(f)]{if(!live->load()||closed)return;try{f();}catch(const std::exception& e){fail(e.what());}});}
+ int viewer_width=0,viewer_height=0;
+ bool match_display=false;
  void init(const rpv_config& c){
  cb=c.callbacks;quality=copy(c.quality);if(quality.empty())quality="smooth";if(c.quality.size>32)throw std::runtime_error("Invalid quality");clipboard=c.clipboard_enabled;audio_enabled=c.audio_enabled;view_only=c.view_only;
  auto info=j::parse(copy(c.viewer_info_json));handle=info.at("handle").str();relay=true;if(info.has("network"))network_mode=info.at("network").str();
+ if(info.has("viewerWidth")&&info.has("viewerHeight")){
+   viewer_width=info.at("viewerWidth").integer();
+   viewer_height=info.at("viewerHeight").integer();
+   match_display=!view_only&&info.has("matchDisplay")&&info.at("matchDisplay").flag;
+ }
  const auto& servers=info.at("iceServers");if(servers.kind!=j::Value::array)throw std::runtime_error("iceServers must be array");for(const auto& server:servers.items){webrtc::PeerConnectionInterface::IceServer cfg;const auto& urls=server.at("urls");if(urls.kind==j::Value::string)cfg.urls.push_back(urls.str());else if(urls.kind==j::Value::array){for(auto& u:urls.items)cfg.urls.push_back(u.str());}else throw std::runtime_error("Invalid ICE URLs");if(server.has("username"))cfg.username=server.at("username").str();if(server.has("credential"))cfg.password=server.at("credential").str();ice.push_back(std::move(cfg));}
  configure_rdpt(info);
  if(sockets.error())throw std::runtime_error("Winsock unavailable");viewer_mf::check(MFStartup(MF_VERSION),"MFStartup");mf_started=true;static std::once_flag ssl;std::call_once(ssl,[]{if(!webrtc::InitializeSSL())throw std::runtime_error("SSL initialization failed");});
@@ -206,7 +213,11 @@ struct rpv_session {
  clock=std::thread([this]{while(!clock_stop.load()){std::this_thread::sleep_for(100ms);if(!clock_stop.load())post([this]{tick();});}});
  }
  std::string sdp_attributes(std::string s){
-auto at=s.find("\r\nm=");if(at==std::string::npos)throw std::runtime_error("SDP has no media section");std::string display;DEVMODEW mode{};mode.dmSize=sizeof(mode);/* Physical pixels of the primary screen, independent of DPI awareness; the host encodes no larger than this. */if(EnumDisplaySettingsW(nullptr,ENUM_CURRENT_SETTINGS,&mode)&&mode.dmPelsWidth&&mode.dmPelsHeight){auto w=std::max(mode.dmPelsWidth,mode.dmPelsHeight),h=std::min(mode.dmPelsWidth,mode.dmPelsHeight);display="a=x-rdpplus-display:"+std::to_string(w)+"x"+std::to_string(h)+"\r\n";}
+auto at=s.find("\r\nm=");if(at==std::string::npos)throw std::runtime_error("SDP has no media section");std::string display;
+if(viewer_width>0&&viewer_height>0){
+  display="a=x-rdpplus-display:"+std::to_string(viewer_width)+"x"+std::to_string(viewer_height)+"\r\n";
+  if(match_display)display+="a=x-rdpplus-match-display:1\r\n";
+}
 s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n"+display+(network_mode=="cellular"?std::string("a=x-rdpplus-network:cellular\r\n"):std::string()));return s;}
  uint64_t request(const std::string& action,const std::string& sdp=""){if(requests.size()>=8)throw std::runtime_error("Too many signaling requests");uint64_t id=++request_sequence;requests[id]=action;std::string body="{\"action\":"+j::quote(action)+",\"handle\":"+j::quote(handle);if(!sdp.empty())body+=",\"sdp\":"+j::quote(sdp);body+='}';rpv_signal_request req{sizeof(req),id,bytes(body)};if(!cb.on_signal_request)throw std::runtime_error("Signaling callback missing");cb.on_signal_request(cb.user,&req);event("HTTP "+action);return id;}
  bool has_request(const std::string& action){for(auto& [id,a]:requests)if(a==action)return true;return false;}
@@ -239,7 +250,7 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
  void retire(int id){if(!id||!peers.contains(id))return;for(auto it=channels.begin();it!=channels.end();){if(it->peer==id){it->dc->UnregisterObserver();it->dc->Close();it=channels.erase(it);}else ++it;}peers[id]->close();peers.erase(id);}
  bool send(rp::Type type,const std::vector<uint8_t>& payload){
  auto movement=pointer;
- if(type==rp::Type::move&&open(movement)&&!view_only){if(movement->buffered_amount()>512)return false;auto p=payload;rp::put(p,now(),8);auto b=rp::encode(rp::Type::pointer,epoch,++pointer_sequence,p);return movement->Send(webrtc::DataBuffer(webrtc::CopyOnWriteBuffer(b.data(),b.size()),true));}
+ if(type==rp::Type::move&&open(movement)&&!view_only){if(movement->buffered_amount()>8192)return false;auto p=payload;rp::put(p,now(),8);auto b=rp::encode(rp::Type::pointer,epoch,++pointer_sequence,p);return movement->Send(webrtc::DataBuffer(webrtc::CopyOnWriteBuffer(b.data(),b.size()),true));}
  if(!epoch||closed||(view_only&&type!=rp::Type::ping&&type!=rp::Type::cursor_subscribe&&type!=rp::Type::release_all))return false;auto b=rp::encode(type,epoch,++sequence,payload);if(b.empty())throw std::runtime_error("Invalid input payload");bool sent=open(input)&&input->buffered_amount()<65536&&input->Send(webrtc::DataBuffer(webrtc::CopyOnWriteBuffer(b.data(),b.size()),true));if(sent&&type!=rp::Type::ping&&type!=rp::Type::cursor_subscribe){input_times[sequence]=now();while(input_times.size()>1024)input_times.erase(input_times.begin());}return sent;}
  void release(){if(epoch&&(!view_only)){if(!send(rp::Type::release_all,{}))event("RELEASE_ALL delivery unavailable");}}
  void deliver(const webrtc::scoped_refptr<webrtc::DataChannelInterface>& d,const webrtc::DataBuffer& b){
@@ -250,13 +261,15 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
  // Android InputLatency measures every PONG copy before wire deduplication.
  if(msg->type==rp::Type::pong){auto arrived=now();auto stamp=rp::get(msg->payload,0,8);if(stamp<=uint64_t(arrived)){auto rtt=double(arrived-int64_t(stamp));input_pongs.push_back({arrived,rtt});latest_input=rtt;}while(!input_pongs.empty()&&input_pongs.front().received<=arrived-5000)input_pongs.pop_front();}
  if(msg->type!=rp::Type::welcome&&msg->sequence<=last_delivered)return;last_delivered=msg->sequence;
- if(msg->type==rp::Type::cursor){uint64_t applied=rp::get(msg->payload,0,8);last_applied=applied;auto it=input_times.find(applied);if(it!=input_times.end()){input_samples.push_back(double(now()-it->second));if(input_samples.size()>1024)input_samples.pop_front();input_times.erase(input_times.begin(),std::next(it));}auto capabilities=rp::get(msg->payload,18,2);if((capabilities&16)&&!view_only&&!pointer_created){pointer_created=true;create_channel(primary,"rdpplus-pointer-v1");}if((capabilities&4)&&!cursor_subscribed){cursor_subscribed=true;send(rp::Type::cursor_subscribe,{});}if(!(capabilities&64)){event("RDPT_GIVE_UP reason=host_no_capability");fail("这台电脑的主机端版本过旧或不支持抗丢包线路，请升级主机端。");return;}if(!rdpt_channel_created){rdpt_channel_created=true;rdpt_channel_at=now();create_channel(primary,"rdpplus-rdpt-v1");}}
+ if(msg->type==rp::Type::cursor){uint64_t applied=rp::get(msg->payload,0,8);last_applied=applied;auto it=input_times.find(applied);if(it!=input_times.end()){input_samples.push_back(double(now()-it->second));if(input_samples.size()>1024)input_samples.pop_front();input_times.erase(input_times.begin(),std::next(it));}auto capabilities=rp::get(msg->payload,18,2);if((capabilities&16)&&!view_only&&!pointer_created){pointer_created=true;create_channel(primary,"rdpplus-pointer-v1");}if((capabilities&4)&&(view_only||cursor_images_requested)&&!cursor_subscribed){
+     cursor_subscribed=send(rp::Type::cursor_subscribe,{});
+ }if(!(capabilities&64)){event("RDPT_GIVE_UP reason=host_no_capability");fail("这台电脑的主机端版本过旧或不支持抗丢包线路，请升级主机端。");return;}if(!rdpt_channel_created){rdpt_channel_created=true;rdpt_channel_at=now();create_channel(primary,"rdpplus-rdpt-v1");}}
  if(msg->type==rp::Type::pong){auto stamp=rp::get(msg->payload,0,8);auto it=pings.find(stamp);if(it!=pings.end()){latest_rtt=double(now()-it->second);pings.erase(it);}}
  if(cb.on_wire_message){std::string raw(reinterpret_cast<const char*>(b.data.data()),b.size());cb.on_wire_message(cb.user,bytes(raw));}
  }
  struct InputPong {int64_t received;double rtt;};
  std::deque<InputPong> input_pongs;
- bool cursor_subscribed=false,pointer_created=false;uint64_t pointer_sequence=0;
+ bool cursor_images_requested=false,cursor_subscribed=false,pointer_created=false;uint64_t pointer_sequence=0;
  std::deque<InputPong> pointer_pongs;
   void on_frame(int id,uint64_t generation,const webrtc::VideoFrame& f){const bool fallback_frame=viewer_rdpt::accepts_video_frame(id,rdpt_peer,active_video.load(),rdpt_fallback_active.load(std::memory_order_acquire),rdpt_fallback_ready.load(std::memory_order_acquire));if(!lifetime->load()||generation!=video_generation.load()||!fallback_frame)return;auto i=f.video_frame_buffer()->ToI420();if(!i||i->width()<1||i->height()<1||i->width()>16384||i->height()>16384)return;
   auto conversion_started=viewer_mf::Clock::now();auto out=new rpv_frame;out->peer=id;out->generation=generation;out->width=i->width();out->height=i->height();out->timestamp=f.timestamp_us();out->rgba.resize(size_t(out->width)*out->height*4);if(libyuv::I420ToABGR(i->DataY(),i->StrideY(),i->DataU(),i->StrideU(),i->DataV(),i->StrideV(),out->rgba.data(),out->width*4,out->width,out->height)){delete out;post([this,generation]{if(generation==video_generation.load())fail("视频颜色转换失败");});return;}received++;{std::lock_guard lock(metrics->mutex);viewer_mf::record(metrics->samples.convert_ms,viewer_mf::ms(conversion_started),unsigned(received.load()));}
@@ -313,7 +326,14 @@ uint32_t rpv_abi_version(){return 1;}
 rpv_result rpv_create(const rpv_config* c,rpv_session** out){if(!c||!out||c->struct_size!=sizeof(*c)||c->abi_version!=1||c->callbacks.struct_size!=sizeof(rpv_callbacks))return RPV_INVALID_ARGUMENT;*out=nullptr;try{auto s=std::make_unique<rpv_session>();s->init(*c);*out=s.release();return RPV_OK;}catch(const std::exception& e){if(c->callbacks.on_state){std::string error=e.what();c->callbacks.on_state(c->callbacks.user,RPV_FAILED,bytes(error));}return RPV_MEDIA_FAILED;}}
 rpv_result rpv_start(rpv_session* s){if(!s)return RPV_INVALID_ARGUMENT;s->post([s]{s->start();});return RPV_OK;}
 rpv_result rpv_signal_reply(rpv_session* s,uint64_t id,uint32_t status,rpv_bytes b){if(!s)return RPV_INVALID_ARGUMENT;try{auto v=copy(b);s->post([s,id,status,v=std::move(v)]{s->reply(id,status,v);});return RPV_OK;}catch(const std::exception&){return RPV_INVALID_ARGUMENT;}}
-rpv_result rpv_send_wire(rpv_session* s,rpv_bytes b){if(!s)return RPV_INVALID_ARGUMENT;try{auto raw=copy(b);auto m=rp::decode({reinterpret_cast<const uint8_t*>(raw.data()),raw.size()});if(!m)return RPV_INVALID_ARGUMENT;if(s->view_only)return RPV_INVALID_STATE;auto type=m->type;std::vector<uint8_t> payload(m->payload.begin(),m->payload.end());s->post([s,type,payload=std::move(payload)]{if(!s->send(type,payload))s->event("INPUT_SEND unavailable");});return RPV_OK;}catch(const std::exception&){return RPV_INVALID_ARGUMENT;}}
+rpv_result rpv_send_wire(rpv_session* s,rpv_bytes b){if(!s)return RPV_INVALID_ARGUMENT;try{auto raw=copy(b);auto m=rp::decode({reinterpret_cast<const uint8_t*>(raw.data()),raw.size()});if(!m)return RPV_INVALID_ARGUMENT;if(s->view_only)return RPV_INVALID_STATE;auto type=m->type;std::vector<uint8_t> payload(m->payload.begin(),m->payload.end());s->post([s,type,payload=std::move(payload)]{
+    // Subscription lasts for the peer lifetime. Retry on capability updates after reconnect.
+    if(type==rp::Type::cursor_subscribe){
+        s->cursor_images_requested=true;
+        if(!s->cursor_subscribed)s->cursor_subscribed=s->send(type,payload);
+        return;
+    }
+    if(!s->send(type,payload))s->event("INPUT_SEND unavailable");});return RPV_OK;}catch(const std::exception&){return RPV_INVALID_ARGUMENT;}}
 rpv_result rpv_send_text(rpv_session* s,rpv_bytes b){if(!s||s->view_only)return RPV_INVALID_STATE;try{auto text=utf16(copy(b));s->post([s,text=std::move(text)]{for(size_t at=0;at<text.size();){size_t end=std::min(at+4096,text.size());if(end<text.size()&&text[end-1]>=0xd8&&text[end-1]<=0xdb)end-=2;if(!s->send(rp::Type::text,{text.begin()+at,text.begin()+end}))throw std::runtime_error("文字发送失败");at=end;}});return RPV_OK;}catch(const std::exception&){return RPV_INVALID_ARGUMENT;}}
 rpv_result rpv_set_clipboard(rpv_session* s,uint8_t enabled,rpv_bytes b){if(!s||s->view_only)return RPV_INVALID_STATE;try{auto value=utf16(copy(b));if(!value.empty()&&!rp::valid_clipboard(value))return RPV_INVALID_ARGUMENT;s->post([s,enabled,value=std::move(value)]{s->clipboard=enabled;if(rpv_session::open(s->clip)){if(!s->clip->Send(webrtc::DataBuffer(enabled?"on":"off")))throw std::runtime_error("剪贴板开关发送失败");if(enabled&&!value.empty()&&!s->clip->Send(webrtc::DataBuffer(webrtc::CopyOnWriteBuffer(value.data(),value.size()),true)))throw std::runtime_error("剪贴板发送失败");}});return RPV_OK;}catch(const std::exception&){return RPV_INVALID_ARGUMENT;}}
 rpv_result rpv_set_audio(rpv_session* s,uint8_t enabled){if(!s)return RPV_INVALID_ARGUMENT;s->post([s,enabled]{s->audio_enabled=enabled;s->sync_audio();});return RPV_OK;}

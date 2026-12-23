@@ -20,6 +20,36 @@ use windows::{
 unsafe extern "system" {
     fn PrintWindow(hwnd: HWND, hdc: HDC, flags: u32) -> i32;
 }
+#[link(name = "winmm")]
+unsafe extern "system" {
+    fn timeBeginPeriod(u_period: u32) -> u32;
+    fn timeEndPeriod(u_period: u32) -> u32;
+}
+#[link(name = "imm32")]
+unsafe extern "system" {
+    fn ImmAssociateContextEx(hwnd: HWND, himc: isize, flags: u32) -> i32;
+}
+pub struct HighResTimer(bool);
+impl HighResTimer {
+    pub fn new() -> Self {
+        Self(unsafe { timeBeginPeriod(1) == 0 })
+    }
+}
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+pub fn set_ime_enabled(hwnd: HWND, enabled: bool) {
+    unsafe {
+        // IACE_DEFAULT (0x0010) restores the default IME context; 0 detaches IME cleanly.
+        let _ = ImmAssociateContextEx(hwnd, 0, if enabled { 0x0010 } else { 0 });
+    }
+}
 #[link(name = "bcrypt")]
 unsafe extern "system" {
     fn BCryptOpenAlgorithmProvider(
