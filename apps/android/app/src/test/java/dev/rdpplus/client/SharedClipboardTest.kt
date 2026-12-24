@@ -28,4 +28,31 @@ class SharedClipboardTest {
         assertTrue(truncated.contains("...[已截断]..."))
         assertTrue(truncated.endsWith(tail))
     }
+
+    @Test fun classifyClipItemBlocksFileUrisAndAllowsPlainUrls() {
+        // File/content URI without text or with URI text must be rejected.
+        assertNull(SharedClipboard.classifyClipItem(false, null, "content", true, false))
+        assertNull(SharedClipboard.classifyClipItem(false, "file:///sdcard/a.apk", "file", false, false))
+        assertEquals("", SharedClipboard.classifyClipItem(false, null, "content", false, true))
+        assertEquals("", SharedClipboard.classifyClipItem(true, "content://media/external/file/123", "content", false, true))
+        assertEquals("", SharedClipboard.classifyClipItem(true, "file:///sdcard/a.apk", "file", false, true))
+
+        // Plain web URLs and normal text must pass through cleanly.
+        assertEquals(
+            "https://example.com/a?b=1",
+            SharedClipboard.classifyClipItem(true, "https://example.com/a?b=1", null, false, false)
+        )
+        assertEquals(
+            "中文多行\n测试🧪",
+            SharedClipboard.classifyClipItem(true, "中文多行\n测试🧪", null, false, false)
+        )
+    }
+
+    @Test fun sanitizeUserTextTruncatesWithoutSplittingSurrogatePairsOrAddingMarkers() {
+        val huge = "a".repeat(SharedClipboard.MAX_UNITS - 1) + "\uD83E\uDDEA"
+        val safe = SharedClipboard.sanitizeUserText(huge)
+        assertEquals(SharedClipboard.MAX_UNITS - 1, safe.length)
+        assertTrue(SharedClipboard.valid(safe))
+        assertFalse(safe.contains("...[已截断]..."))
+    }
 }

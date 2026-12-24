@@ -134,74 +134,12 @@ fn network_summary(rtt: f64, fps: f64) -> String {
     format!("{rtt} · {fps}")
 }
 
-enum ClipWork {
-    SetRemote(String),
-    MarkKnown(String),
-    Stop,
-}
-
-enum ClipEvent {
-    LocalChanged(String),
-    RemoteError(String),
-}
-
-fn spawn_clipboard_worker(
-    enabled: Arc<AtomicBool>,
-    closed: Arc<AtomicBool>,
-) -> (mpsc::Sender<ClipWork>, mpsc::Receiver<ClipEvent>) {
-    let (work_tx, work_rx) = mpsc::channel::<ClipWork>();
-    let (ev_tx, ev_rx) = mpsc::channel::<ClipEvent>();
-    let _ = std::thread::Builder::new()
-        .name("clipboard-worker".into())
-        .spawn(move || {
-            let mut last_clipboard = String::new();
-            loop {
-                match work_rx.recv_timeout(Duration::from_millis(250)) {
-                    Ok(ClipWork::SetRemote(text)) => {
-                        match clipboard_win::set_clipboard_string(&text) {
-                            Ok(()) => {
-                                last_clipboard =
-                                    clipboard_win::get_clipboard_string().unwrap_or(text);
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(ClipEvent::RemoteError(format!(
-                                    "接收剪贴板失败：{e}"
-                                )));
-                            }
-                        }
-                    }
-                    Ok(ClipWork::MarkKnown(text)) => {
-                        last_clipboard = text;
-                    }
-                    Ok(ClipWork::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if closed.load(Ordering::Acquire) {
-                            break;
-                        }
-                        if !enabled.load(Ordering::Acquire) {
-                            continue;
-                        }
-                        if let Ok(text) = clipboard_win::get_clipboard_string() {
-                            if text != last_clipboard {
-                                last_clipboard = text.clone();
-                                if !text.contains('\0') && text.encode_utf16().count() <= 32768 {
-                                    let _ = ev_tx.send(ClipEvent::LocalChanged(text));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    (work_tx, ev_rx)
-}
-
 pub struct Panel {
     ui: SessionWindow,
     timer: Timer,
     closed: Rc<Cell<bool>>,
     closed_signal: Arc<AtomicBool>,
-    clip_tx: Option<mpsc::Sender<ClipWork>>,
+    clip_sync: Option<Rc<RefCell<crate::clipboard::ClipboardSync>>>,
     cancel_hook: Rc<RefCell<Option<native::PointerCancelHook>>>,
     touch_hwnd: Rc<Cell<isize>>,
     manager: Option<Manager>,
@@ -1401,12 +1339,13 @@ impl Panel {
         }));
         let closed = Rc::new(Cell::new(false));
         let closed_signal = Arc::new(AtomicBool::new(false));
-        let clip_enabled = Arc::new(AtomicBool::new(ui.get_clipboard()));
-        let (clip_tx, clip_ev_rx) = if !fixture && !view_only {
-            let (tx_w, rx_e) = spawn_clipboard_worker(clip_enabled.clone(), closed_signal.clone());
-            (Some(tx_w), Some(rx_e))
+        let clip_sync = if !fixture && !view_only {
+            Some(Rc::new(RefCell::new(crate::clipboard::ClipboardSync::start(
+                ui.get_clipboard(),
+                tx.clone(),
+            ))))
         } else {
-            (None, None)
+            None
         };
         let cancel_hook: Rc<RefCell<Option<native::PointerCancelHook>>> = Rc::new(RefCell::new(None));
         let cancel_flags: Rc<RefCell<Option<Arc<AtomicU8>>>> = Rc::new(RefCell::new(None));
@@ -1424,8 +1363,7 @@ impl Panel {
         let command_tx = tx.clone();
         let command_closed = closed.clone();
         let command_closed_signal = closed_signal.clone();
-        let command_clip_enabled = clip_enabled.clone();
-        let command_clip_tx = clip_tx.clone();
+        let command_clip_sync = clip_sync.clone();
         let command_logger = logger.clone();
         let command_shared = shared.clone();
         let command_input = input.clone();
@@ -1514,12 +1452,14 @@ impl Panel {
                 }
                 "audio" => send(&command_tx, Command::Audio(u.get_audio()), &u),
                 "clipboard" => {
-                    command_clip_enabled.store(u.get_clipboard(), Ordering::Release);
-                    send(
-                        &command_tx,
-                        Command::Clipboard(u.get_clipboard(), String::new()),
-                        &u,
-                    );
+                    let enabled = u.get_clipboard();
+                    send(&command_tx, Command::Clipboard(enabled, None), &u);
+                    if let Some(ref sync) = command_clip_sync {
+                        sync.borrow().set_enabled(enabled);
+                        if enabled {
+                            sync.borrow().flush_before_paste();
+                        }
+                    }
                 }
                 "text" => {
                     send(&command_tx, Command::Text(u.get_message_text().to_string()), &u);
@@ -1540,12 +1480,13 @@ impl Panel {
                     if let Err(e) = clipboard_win::set_clipboard_string(&text) {
                         u.set_status(format!("复制诊断失败：{e}").into());
                     } else if !view_only && u.get_clipboard() {
-                        if let Some(ref c_tx) = command_clip_tx {
-                            let _ = c_tx.send(ClipWork::MarkKnown(text.clone()));
+                        let clamped = clamp_clipboard(&text);
+                        if let Some(ref sync) = command_clip_sync {
+                            sync.borrow().mark_known(clamped.clone());
                         }
                         send(
                             &command_tx,
-                            Command::Clipboard(true, clamp_clipboard(&text)),
+                            Command::Clipboard(true, Some(clamped)),
                             &u,
                         );
                         u.set_status("诊断已复制并同步到远端剪贴板".into());
@@ -1591,8 +1532,8 @@ impl Panel {
                     command_closed.set(true);
                     command_closed_signal.store(true, Ordering::Release);
                     command_shared.clear_frame_wake();
-                    if let Some(ref c_tx) = command_clip_tx {
-                        let _ = c_tx.send(ClipWork::Stop);
+                    if let Some(ref sync) = command_clip_sync {
+                        sync.borrow_mut().stop();
                     }
                     u.hide().expect("close session window");
                 }
@@ -1608,6 +1549,7 @@ impl Panel {
         let move_timer = Timer::default();
         let event_touch_move_timer = touch_move_timer.clone();
         let event_cancel_flags = cancel_flags.clone();
+        let event_clip_sync = clip_sync.clone();
         ui.window().on_winit_window_event(move |_, event| {
             let u = weak.unwrap();
             let flags = event_cancel_flags
@@ -1628,6 +1570,9 @@ impl Panel {
             }
             match event {
                 winit::event::WindowEvent::Focused(true) => {
+                    if let Some(ref sync) = event_clip_sync {
+                        sync.borrow().flush_before_paste();
+                    }
                     let enable_ime = u.get_text_open() || event_input.borrow().keyboard.pane.is_some();
                     native::set_ime_enabled(native::hwnd(&u), enable_ime);
                 }
@@ -1681,6 +1626,11 @@ impl Panel {
                         .and_then(keyboard::scancode_from_winit)
                     {
                         let down = event.state == winit::event::ElementState::Pressed;
+                        if down && (scan == 0x2F || scan == 0x152) {
+                            if let Some(ref sync) = event_clip_sync {
+                                sync.borrow().flush_before_paste();
+                            }
+                        }
                         let payload = keyboard::key_payload(scan, down, event.repeat);
                         send(&event_tx, Command::Wire(viewer::wire(5, &payload)), &u);
                         return EventResult::PreventDefault;
@@ -1866,7 +1816,7 @@ impl Panel {
         let close_flag = closed.clone();
         let close_signal = closed_signal.clone();
         let close_shared = shared.clone();
-        let close_clip_tx = clip_tx.clone();
+        let close_clip_sync = clip_sync.clone();
         let close_render_in_flight = render_in_flight.clone();
         let close_touch_move_timer = touch_move_timer.clone();
         let close_input = input.clone();
@@ -1885,8 +1835,8 @@ impl Panel {
             close_flag.set(true);
             close_signal.store(true, Ordering::Release);
             close_shared.clear_frame_wake();
-            if let Some(ref c_tx) = close_clip_tx {
-                let _ = c_tx.send(ClipWork::Stop);
+            if let Some(ref sync) = close_clip_sync {
+                sync.borrow_mut().stop();
             }
             u.hide().expect("hide session");
             slint::CloseRequestResponse::KeepWindowShown
@@ -2056,8 +2006,7 @@ impl Panel {
         let timer_upload_ms = upload_ms.clone();
         let timer_cancel_hook = cancel_hook.clone();
         let timer_cancel_flags = cancel_flags.clone();
-        let timer_clip_enabled = clip_enabled;
-        let timer_clip_tx = clip_tx.clone();
+        let timer_clip_sync = clip_sync.clone();
         let mut phase = Phase::Connecting;
         let mut last_state = None::<u32>;
         let mut last_path = "unknown".to_owned();
@@ -2318,7 +2267,7 @@ impl Panel {
             }
             let fixture_frames = timer_fixture_frames.load(Ordering::Relaxed);
             if fixture&&u.get_connected()&&fixture_frames>=30&&!fixture_sent{
-              let mut p=320i32.to_le_bytes().to_vec();p.extend_from_slice(&180i32.to_le_bytes());send(&tx,Command::Wire(viewer::wire(2,&p)),&u);for down in [1u8,0]{let mut button=p.clone();button.extend_from_slice(&[0,down]);send(&tx,Command::Wire(viewer::wire(3,&button)),&u);}send(&tx,Command::Text("Rust viewer 中文 🧪".into()),&u);send(&tx,Command::Clipboard(true,"Rust clipboard fixture".into()),&u);fixture_sent=true;
+              let mut p=320i32.to_le_bytes().to_vec();p.extend_from_slice(&180i32.to_le_bytes());send(&tx,Command::Wire(viewer::wire(2,&p)),&u);for down in [1u8,0]{let mut button=p.clone();button.extend_from_slice(&[0,down]);send(&tx,Command::Wire(viewer::wire(3,&button)),&u);}send(&tx,Command::Text("Rust viewer 中文 🧪".into()),&u);send(&tx,Command::Clipboard(true,Some("Rust clipboard fixture".into())),&u);fixture_sent=true;
             }
             if fixture && fixture_sent && u.get_connected() {
                 fixture_move_count += 1;
@@ -2357,24 +2306,16 @@ impl Panel {
             }
             if !fixture && !view_only {
                 let enabled = u.get_clipboard();
-                timer_clip_enabled.store(enabled, Ordering::Release);
                 if enabled {
                     if let Some(text) = shared.clipboard.lock().expect("clipboard mutex").take() {
-                        if let Some(ref c_tx) = timer_clip_tx {
-                            let _ = c_tx.send(ClipWork::SetRemote(text));
+                        if let Some(ref sync) = timer_clip_sync {
+                            sync.borrow().set_remote(text);
                         }
                     }
                 }
-                if let Some(ref ev_rx) = clip_ev_rx {
-                    while let Ok(ev) = ev_rx.try_recv() {
-                        match ev {
-                            ClipEvent::LocalChanged(text) => {
-                                if enabled {
-                                    send(&tx, Command::Clipboard(true, text), &u);
-                                }
-                            }
-                            ClipEvent::RemoteError(msg) => u.set_status(msg.into()),
-                        }
+                if let Some(ref sync) = timer_clip_sync {
+                    for msg in sync.borrow().take_errors() {
+                        u.set_status(msg.into());
                     }
                 }
             }
@@ -2384,7 +2325,7 @@ impl Panel {
             timer,
             closed,
             closed_signal,
-            clip_tx,
+            clip_sync,
             cancel_hook,
             touch_hwnd,
             manager: Some(manager),
@@ -2402,8 +2343,8 @@ impl Panel {
 impl Drop for Panel {
     fn drop(&mut self) {
         self.closed_signal.store(true, Ordering::Release);
-        if let Some(clip_tx) = self.clip_tx.take() {
-            let _ = clip_tx.send(ClipWork::Stop);
+        if let Some(clip_sync) = self.clip_sync.take() {
+            clip_sync.borrow_mut().stop();
         }
         self.timer.stop();
         self.cancel_hook.borrow_mut().take();

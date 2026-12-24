@@ -1,3 +1,4 @@
+param([switch]$SkipManifest)
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $version = (Get-Content -LiteralPath (Join-Path $projectRoot 'apps/windows-rust/VERSION') -Raw).Trim()
@@ -96,7 +97,9 @@ try {
         Write-Output $line
     }
     Write-Output "Verified $manifest"
-    & (Join-Path $PSScriptRoot 'write-release-manifest.ps1')
+    if (-not $SkipManifest) {
+        & (Join-Path $PSScriptRoot 'write-release-manifest.ps1')
+    }
 } finally {
     foreach ($key in $previous.Keys) {
         [Environment]::SetEnvironmentVariable($key, $previous[$key], 'Process')

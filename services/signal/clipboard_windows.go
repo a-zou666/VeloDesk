@@ -6,6 +6,7 @@ import (
 	"errors"
 	"golang.org/x/sys/windows"
 	"runtime"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 )
@@ -13,16 +14,58 @@ import (
 var clipboardUser32 = windows.NewLazySystemDLL("user32.dll")
 var clipboardKernel32 = windows.NewLazySystemDLL("kernel32.dll")
 var clipboardBusy = errors.New("剪贴板暂不可用")
+var clipboardHasFilesErr = errors.New("剪贴板包含文件，已跳过同步")
+
+const (
+	cfUnicodeText = 13
+	cfHDrop       = 15
+)
+
+func clipboardHasFiles() bool {
+	isAvail := clipboardUser32.NewProc("IsClipboardFormatAvailable")
+	if ok, _, _ := isAvail.Call(cfHDrop); ok != 0 {
+		return true
+	}
+	regFmt := clipboardUser32.NewProc("RegisterClipboardFormatW")
+	for _, name := range []string{"Shell IDList Array", "FileGroupDescriptorW", "FileGroupDescriptor", "FileNameW", "FileName"} {
+		ptr, err := windows.UTF16PtrFromString(name)
+		if err != nil {
+			continue
+		}
+		fmtID, _, _ := regFmt.Call(uintptr(unsafe.Pointer(ptr)))
+		if fmtID != 0 {
+			if ok, _, _ := isAvail.Call(fmtID); ok != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func openClipboardRetry(owner uintptr) bool {
+	open := clipboardUser32.NewProc("OpenClipboard")
+	for i := 0; i < 6; i++ {
+		if ok, _, _ := open.Call(owner); ok != 0 {
+			return true
+		}
+		if i < 5 {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	return false
+}
 
 func readClipboard() (string, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	ok, _, _ := clipboardUser32.NewProc("OpenClipboard").Call(0)
-	if ok == 0 {
+	if !openClipboardRetry(0) {
 		return "", clipboardBusy
 	}
 	defer clipboardUser32.NewProc("CloseClipboard").Call()
-	data, _, _ := clipboardUser32.NewProc("GetClipboardData").Call(13)
+	if clipboardHasFiles() {
+		return "", clipboardHasFilesErr
+	}
+	data, _, _ := clipboardUser32.NewProc("GetClipboardData").Call(cfUnicodeText)
 	if data == 0 {
 		return "", clipboardBusy
 	}
@@ -54,6 +97,7 @@ func readClipboard() (string, error) {
 	}
 	return "", errors.New("剪贴板只支持 32K 以内文字")
 }
+
 func writeClipboard(text string) error {
 	if !validClipboard(text) {
 		return errors.New("剪贴板文字无效")
@@ -66,6 +110,17 @@ func writeClipboard(text string) error {
 		return clipboardBusy
 	}
 	defer clipboardUser32.NewProc("DestroyWindow").Call(owner)
+	if !openClipboardRetry(owner) {
+		return clipboardBusy
+	}
+	defer clipboardUser32.NewProc("CloseClipboard").Call()
+	ok, _, _ := clipboardUser32.NewProc("EmptyClipboard").Call()
+	if ok == 0 {
+		return clipboardBusy
+	}
+	if text == "" {
+		return nil
+	}
 	units := append(utf16.Encode([]rune(text)), 0)
 	memory, _, _ := clipboardKernel32.NewProc("GlobalAlloc").Call(2, uintptr(len(units)*2))
 	if memory == 0 {
@@ -87,16 +142,7 @@ func writeClipboard(text string) error {
 	if e != nil || copied != uintptr(len(units)*2) {
 		return clipboardBusy
 	}
-	ok, _, _ := clipboardUser32.NewProc("OpenClipboard").Call(owner)
-	if ok == 0 {
-		return clipboardBusy
-	}
-	defer clipboardUser32.NewProc("CloseClipboard").Call()
-	ok, _, _ = clipboardUser32.NewProc("EmptyClipboard").Call()
-	if ok == 0 {
-		return clipboardBusy
-	}
-	ok, _, _ = clipboardUser32.NewProc("SetClipboardData").Call(13, memory)
+	ok, _, _ = clipboardUser32.NewProc("SetClipboardData").Call(cfUnicodeText, memory)
 	if ok == 0 {
 		return clipboardBusy
 	}

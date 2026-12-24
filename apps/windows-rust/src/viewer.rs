@@ -282,7 +282,7 @@ pub enum Command {
     Wire(Vec<u8>),
     Text(String),
     Audio(bool),
-    Clipboard(bool, String),
+    Clipboard(bool, Option<String>),
     Quality(String),
     /// Rebuild the media and input connections over the same authenticated handle.
     Reconnect,
@@ -428,7 +428,18 @@ impl Manager {
                         Command::Text(s) => rpv_send_text(session, Bytes::from_slice(s.as_bytes())),
                         Command::Audio(v) => rpv_set_audio(session, v as u8),
                         Command::Clipboard(v, s) => {
-                            rpv_set_clipboard(session, v as u8, Bytes::from_slice(s.as_bytes()))
+                            let bytes = match s.as_deref() {
+                                None => Bytes {
+                                    data: std::ptr::null(),
+                                    size: 0,
+                                },
+                                Some("") => Bytes {
+                                    data: std::ptr::NonNull::<u8>::dangling().as_ptr(),
+                                    size: 0,
+                                },
+                                Some(text) => Bytes::from_slice(text.as_bytes()),
+                            };
+                            rpv_set_clipboard(session, v as u8, bytes)
                         }
                         Command::Quality(s) => {
                             rpv_set_quality(session, Bytes::from_slice(s.as_bytes()))

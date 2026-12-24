@@ -1,7 +1,10 @@
 #include <cassert>
 #include <iostream>
+#include <shlobj.h>
 #include <string>
 #include <vector>
+#include "clipboard_files.hpp"
+#include "rdpplus/clipboard.hpp"
 #include "session_display.hpp"
 #include "touch_input.hpp"
 
@@ -124,6 +127,121 @@ int main() {
       }
     } else {
       std::cout << "LIVE_TOUCH_SKIPPED init_win32=" << GetLastError() << '\n';
+    }
+  }
+
+  // 5. Live Win32 clipboard isolation test: text round-trip, CF_HDROP blocking, and EmptyClipboard clearing.
+  {
+    HWND owner = CreateWindowExW(0, L"STATIC", L"VeloDeskClipboardTest", 0, 0, 0, 0, 0,
+                                 HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+    assert(owner != nullptr);
+
+    struct ClipboardGuard {
+      HWND owner;
+      bool had_text = false;
+      std::wstring saved_text;
+      explicit ClipboardGuard(HWND w) : owner(w) {
+        if (OpenClipboard(owner)) {
+          if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+            if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+              if (auto* p = static_cast<const wchar_t*>(GlobalLock(h))) {
+                size_t max_chars = GlobalSize(h) / sizeof(wchar_t);
+                size_t n = 0;
+                while (n < max_chars && p[n]) ++n;
+                saved_text.assign(p, n);
+                had_text = true;
+                GlobalUnlock(h);
+              }
+            }
+          }
+          CloseClipboard();
+        }
+      }
+      ~ClipboardGuard() {
+        if (OpenClipboard(owner)) {
+          EmptyClipboard();
+          if (had_text) {
+            size_t bytes = (saved_text.size() + 1) * sizeof(wchar_t);
+            if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+              if (void* dst = GlobalLock(mem)) {
+                memcpy(dst, saved_text.c_str(), bytes);
+                GlobalUnlock(mem);
+                if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
+              } else {
+                GlobalFree(mem);
+              }
+            }
+          }
+          CloseClipboard();
+        }
+        DestroyWindow(owner);
+      }
+    } guard(owner);
+
+    auto open_retry = [owner]() {
+      for (int i = 0; i < 10; ++i) {
+        if (OpenClipboard(owner)) return true;
+        Sleep(10);
+      }
+      return false;
+    };
+
+    if (open_retry()) {
+      // 5a. Multiline Chinese + Emoji text round-trip.
+      const std::wstring sample = L"你好 VeloDesk\r\n第二行 🧪";
+      EmptyClipboard();
+      size_t tbytes = (sample.size() + 1) * sizeof(wchar_t);
+      HGLOBAL tmem = GlobalAlloc(GMEM_MOVEABLE, tbytes);
+      assert(tmem != nullptr);
+      void* tdst = GlobalLock(tmem);
+      assert(tdst != nullptr);
+      memcpy(tdst, sample.c_str(), tbytes);
+      GlobalUnlock(tmem);
+      assert(SetClipboardData(CF_UNICODETEXT, tmem) != nullptr);
+      CloseClipboard();
+
+      assert(open_retry());
+      assert(!clipboard_has_files());
+      HANDLE hread = GetClipboardData(CF_UNICODETEXT);
+      assert(hread != nullptr);
+      auto* pread = static_cast<const wchar_t*>(GlobalLock(hread));
+      assert(pread != nullptr);
+      assert(std::wstring(pread) == sample);
+      GlobalUnlock(hread);
+
+      // 5b. CF_HDROP + CF_UNICODETEXT simultaneously must be blocked as files.
+      EmptyClipboard();
+      const wchar_t path[] = L"C:\\fake\\secret.docx\0";
+      const size_t df_bytes = sizeof(DROPFILES) + sizeof(path);
+      HGLOBAL dmem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, df_bytes);
+      assert(dmem != nullptr);
+      auto* df = static_cast<DROPFILES*>(GlobalLock(dmem));
+      assert(df != nullptr);
+      df->pFiles = sizeof(DROPFILES);
+      df->fWide = TRUE;
+      memcpy(reinterpret_cast<uint8_t*>(df) + sizeof(DROPFILES), path, sizeof(path));
+      GlobalUnlock(dmem);
+      assert(SetClipboardData(CF_HDROP, dmem) != nullptr);
+
+      HGLOBAL tmem2 = GlobalAlloc(GMEM_MOVEABLE, tbytes);
+      assert(tmem2 != nullptr);
+      void* tdst2 = GlobalLock(tmem2);
+      assert(tdst2 != nullptr);
+      memcpy(tdst2, sample.c_str(), tbytes);
+      GlobalUnlock(tmem2);
+      assert(SetClipboardData(CF_UNICODETEXT, tmem2) != nullptr);
+      CloseClipboard();
+
+      assert(open_retry());
+      assert(clipboard_has_files());
+
+      // 5c. Explicit clear leaves zero formats.
+      assert(EmptyClipboard() != FALSE);
+      assert(CountClipboardFormats() == 0);
+      CloseClipboard();
+      std::cout << "LIVE_CLIPBOARD_OK\n";
+    } else {
+      std::cout << "LIVE_CLIPBOARD_SKIPPED\n";
     }
   }
 

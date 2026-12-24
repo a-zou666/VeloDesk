@@ -986,7 +986,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   }
   const int64_t started_=now_ms();
   rp::ConnectionGrace connection_grace_;
-  ClipboardChannel clipboard_{media_test_host};
+  ClipboardChannel clipboard_{media_test_host,system_host};
   bool key(uint16_t code,bool down){INPUT in{};in.type=INPUT_KEYBOARD;in.ki.wScan=code&0xff;in.ki.dwFlags=KEYEVENTF_SCANCODE|(code&0x100?KEYEVENTF_EXTENDEDKEY:0)|(down?0:KEYEVENTF_KEYUP);return inject(1,&in);}
   bool mouse_button(unsigned index,bool down){
     static const DWORD downs[]={MOUSEEVENTF_LEFTDOWN,MOUSEEVENTF_RIGHTDOWN,MOUSEEVENTF_MIDDLEDOWN,MOUSEEVENTF_XDOWN,MOUSEEVENTF_XDOWN};

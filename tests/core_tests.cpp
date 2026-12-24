@@ -169,6 +169,32 @@ int main() {
   CHECK(!valid_clipboard(std::vector<uint8_t>{0x3d,0xd8}));
   CHECK(!valid_clipboard(std::vector<uint8_t>{0,0xde}));
   CHECK(!valid_clipboard(std::vector<uint8_t>(65538,1)));
+  {
+    const char16_t with_nul_and_bad[] = {
+      0x4F60, 0x597D, 0xD83D, 0x4E16, 0x754C, 0xDC00, 0xD83E, 0xDDEA, 0x0000, u'i', u'g'
+    };
+    auto clean = sanitize_clipboard_utf16(std::u16string_view(with_nul_and_bad, 11));
+    CHECK(valid_clipboard(clean));
+    // Expected: U+4F60 U+597D + FFFD + U+4E16 U+754C + FFFD + U+1F9EA(2 units) = 8 units = 16 bytes
+    CHECK(clean.size() == 16);
+    CHECK((clean[4] == 0xfd && clean[5] == 0xff));
+    CHECK((clean[10] == 0xfd && clean[11] == 0xff));
+    CHECK((clean[12] == 0x3e && clean[13] == 0xd8 && clean[14] == 0xea && clean[15] == 0xdd));
+
+    std::u16string huge(kMaxClipboardUnits - 1, u'a');
+    huge.push_back(char16_t(0xD83E));
+    huge.push_back(char16_t(0xDDEA));
+    auto truncated = sanitize_clipboard_utf16(huge);
+    CHECK(valid_clipboard(truncated));
+    CHECK(truncated.size() == (kMaxClipboardUnits - 1) * 2);
+
+    std::u16string lf_text = u"line1\nline2\r\nline3\n";
+    auto lf_bytes = sanitize_clipboard_utf16(lf_text);
+    auto crlf_bytes = normalize_clipboard_crlf_utf16(lf_bytes);
+    auto expected_crlf = sanitize_clipboard_utf16(std::u16string_view(u"line1\r\nline2\r\nline3\r\n"));
+    CHECK(crlf_bytes == expected_crlf);
+    CHECK(normalize_clipboard_crlf_utf16(expected_crlf) == expected_crlf);
+  }
   CHECK(quality_from_offer("v=0\r\na=x-rdpplus-quality:saver\r\n").width==1280);
   CHECK(quality_from_offer("v=0\r\na=x-rdpplus-quality:balanced\r\n").fps==30);
   CHECK(quality_from_offer("v=0\r\na=x-rdpplus-quality:smooth\r\n").fps==60);

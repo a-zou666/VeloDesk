@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 mod backend;
 mod bridge;
+mod clipboard;
 mod diagnostics;
 mod keyboard;
 mod native;
