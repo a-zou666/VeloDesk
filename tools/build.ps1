@@ -1,4 +1,4 @@
-param([switch]$Android, [switch]$Windows, [switch]$CoreOnly, [switch]$Offline, [switch]$PublicRelease, [string]$InnoCompiler, [ValidateSet('x64','arm64')][string]$Arch = 'x64')
+param([switch]$Android, [switch]$Windows, [switch]$CoreOnly, [switch]$Offline, [switch]$PublicRelease, [switch]$SkipManifest, [string]$InnoCompiler, [ValidateSet('x64','arm64')][string]$Arch = 'x64')
 $ErrorActionPreference = 'Stop'
 # When the build's error output is captured by a caller (tools\autobuild.ps1), progress that cargo,
 # Gradle and others print on stderr reaches the caller as PowerShell error records and stops it.
@@ -96,9 +96,9 @@ if ($CoreOnly -or $Windows) {
     Invoke-Checked { & $cmake --build $nativeBuildDir }
     if ($Arch -eq 'x64') {
         Invoke-Checked { & $ctest --test-dir $nativeBuildDir --output-on-failure }
+        Push-Location services/signal
+        try { Invoke-Checked { go test ./... } } finally { Pop-Location }
     }
-    Push-Location services/signal
-    try { Invoke-Checked { go test ./... } } finally { Pop-Location }
 }
 if ($Windows) {
     New-Item -ItemType Directory -Force -Path $windowsOutDir | Out-Null
@@ -107,10 +107,13 @@ if ($Windows) {
     Copy-Item -LiteralPath "$nativeBuildDir/apps/windows-host/rdpplus-service.exe" -Destination "$windowsOutDir/"
     $desktopServerAsset = Join-Path $projectRoot 'services/signal/desktop/default-server.json'
     $localDesktopConfig = Join-Path $projectRoot 'default-server.local.json'
-    $savedDesktopServer = $null
+    $goOverlayPath = $null
+    $goOverlayArgs = @()
     if (-not $PublicRelease -and (Test-Path -LiteralPath $localDesktopConfig)) {
-        $savedDesktopServer = [System.IO.File]::ReadAllBytes($desktopServerAsset)
-        Copy-Item -LiteralPath $localDesktopConfig -Destination $desktopServerAsset -Force
+        $goOverlayPath = Join-Path $env:TEMP "velodesk-go-overlay-$Arch-$PID.json"
+        $overlay = @{ Replace = @{ ([System.IO.Path]::GetFullPath($desktopServerAsset)) = ([System.IO.Path]::GetFullPath($localDesktopConfig)) } }
+        [System.IO.File]::WriteAllText($goOverlayPath, ($overlay | ConvertTo-Json -Compress), [Text.UTF8Encoding]::new($false))
+        $goOverlayArgs = @("-overlay=$goOverlayPath")
     }
     $oldGoOs = $env:GOOS; $oldGoArch = $env:GOARCH; $oldCgo = $env:CGO_ENABLED
     Push-Location services/signal
@@ -118,12 +121,12 @@ if ($Windows) {
         $env:GOOS = 'windows'
         $env:GOARCH = if ($Arch -eq 'arm64') { 'arm64' } else { 'amd64' }
         if ($Arch -eq 'arm64') { $env:CGO_ENABLED = '0' }
-        Invoke-Checked { go build -trimpath "-ldflags=-s -w -X main.version=$windowsVersion" -o "../../$windowsOutDir/rdpplus-signal.exe" . }
+        Invoke-Checked { go build @goOverlayArgs -trimpath "-ldflags=-s -w -X main.version=$windowsVersion" -o "../../$windowsOutDir/rdpplus-signal.exe" . }
     } finally {
         $env:GOOS = $oldGoOs; $env:GOARCH = $oldGoArch; $env:CGO_ENABLED = $oldCgo
         Pop-Location
-        if ($null -ne $savedDesktopServer) {
-            [System.IO.File]::WriteAllBytes($desktopServerAsset, $savedDesktopServer)
+        if ($null -ne $goOverlayPath -and (Test-Path -LiteralPath $goOverlayPath)) {
+            Remove-Item -LiteralPath $goOverlayPath -Force -ErrorAction SilentlyContinue
         }
     }
     Copy-Item -LiteralPath tools/start-host.ps1 -Destination "$windowsOutDir/"
@@ -131,7 +134,7 @@ if ($Windows) {
     Get-Content -LiteralPath deps/nvcodec/nvEncodeAPI.h -TotalCount 26 | Set-Content -Encoding utf8 "$windowsOutDir/NVENC-NOTICE.txt"
     Invoke-Checked { python tools/collect_signal_licenses.py --output "$windowsOutDir/Signal-NOTICE.txt" }
     . ./tools/rust-env.ps1 -Arch $Arch
-    $env:CARGO_TARGET_DIR = Join-Path $projectRoot '.cache/rust-target'
+    $env:CARGO_TARGET_DIR = Join-Path $projectRoot $(if ($Arch -eq 'arm64') { '.cache/rust-target-arm64' } else { '.cache/rust-target' })
     # Remove the machine-specific checkout path from Rust and MSVC source locations embedded in the viewer.
     $pathMap = "$projectRoot=."
     $env:RUSTFLAGS = (@($env:RUSTFLAGS, "--remap-path-prefix=$pathMap") | Where-Object { $_ }) -join ' '
@@ -146,7 +149,7 @@ if ($Windows) {
           Invoke-Checked { cargo test --locked --offline --release --bin rdpplus }
       }
     } finally {Pop-Location}
-    Copy-Item -LiteralPath ".cache/rust-target/$rustTarget/release/rdpplus.exe" -Destination "$windowsOutDir/RDPPlus.exe"
+    Copy-Item -LiteralPath "$env:CARGO_TARGET_DIR/$rustTarget/release/rdpplus.exe" -Destination "$windowsOutDir/RDPPlus.exe"
     if ($Arch -eq 'x64') {
         Invoke-Checked {python tools/verify-r1b.py}
         # Layout screenshots for review (synthetic fixtures only); a capture problem does not fail the build.
@@ -207,5 +210,7 @@ if ($Android) {
 }
 if ($Windows -or $Android) {
     if ($installArtifacts.Count -eq 0) { throw 'No install packages were produced for the selected build targets' }
-    & (Join-Path $PSScriptRoot 'write-release-manifest.ps1')
+    if (-not $SkipManifest) {
+        & (Join-Path $PSScriptRoot 'write-release-manifest.ps1')
+    }
 }

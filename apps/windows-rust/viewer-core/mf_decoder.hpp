@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <iostream>
 #include <mutex>
 #include <sstream>
@@ -36,6 +37,38 @@ inline std::mutex metrics_mutex;
 inline Metrics metrics;
 struct MetricsWindow{std::mutex mutex;Metrics samples;};
 inline void record(std::vector<double>& values,double value,unsigned count){if(values.size()<1024)values.push_back(value);else values[(count-1)%1024]=value;}
+
+// Small thread-safe buffer pool so 1080p/1600p RGBA frames avoid 500 MB/s VirtualAlloc/zero-fill churn.
+class RgbaPool {
+ public:
+  std::vector<uint8_t> acquire(size_t bytes) {
+    std::lock_guard lock(mutex_);
+    for (auto it = free_.begin(); it != free_.end(); ++it) {
+      if (it->capacity() >= bytes) {
+        std::vector<uint8_t> buf = std::move(*it);
+        free_.erase(it);
+        buf.resize(bytes);
+        return buf;
+      }
+    }
+    return std::vector<uint8_t>(bytes);
+  }
+  void release(std::vector<uint8_t>&& buf) {
+    if (buf.capacity() < 64 * 1024 || buf.capacity() > 64 * 1024 * 1024) return;
+    std::lock_guard lock(mutex_);
+    if (free_.size() < 4) {
+      buf.clear();
+      free_.push_back(std::move(buf));
+    }
+  }
+ private:
+  std::mutex mutex_;
+  std::vector<std::vector<uint8_t>> free_;
+};
+inline RgbaPool& rgba_pool() {
+  static RgbaPool pool;
+  return pool;
+}
 
 inline bool probe_hevc_available(){
   HRESULT co=CoInitializeEx(nullptr,COINIT_MULTITHREADED);const bool uninit=(co==S_OK||co==S_FALSE);if(FAILED(co)&&co!=RPC_E_CHANGED_MODE)return false;
@@ -127,7 +160,7 @@ class Decoder final:public webrtc::VideoDecoder {
       std::vector<uint8_t> rgba;
       if(rgba_callback_){
         if(width_<1||height_<1||width_>16384||height_>16384)throw std::runtime_error("Invalid NV12 output size");
-        rgba.resize(size_t(width_)*height_*4);
+        rgba=rgba_pool().acquire(size_t(width_)*height_*4);
       }
       const auto read_started=Clock::now();D3D11_TEXTURE2D_DESC stage=desc;stage.ArraySize=1;stage.MipLevels=1;stage.Usage=D3D11_USAGE_STAGING;stage.BindFlags=0;stage.CPUAccessFlags=D3D11_CPU_ACCESS_READ;stage.MiscFlags=0;
       if(!staging_||stage.Width!=stage_width_||stage.Height!=stage_height_){staging_.Reset();stage_width_=stage.Width;stage_height_=stage.Height;check(device_->CreateTexture2D(&stage,nullptr,&staging_),"staging texture");}
@@ -135,11 +168,30 @@ class Decoder final:public webrtc::VideoDecoder {
       D3D11_MAPPED_SUBRESOURCE mapped{};check(context_->Map(staging_.Get(),0,D3D11_MAP_READ,0,&mapped),"readback Map");
       if(width_<1||height_<1||width_>16384||height_>16384||desc.Height%2!=0||size_t(crop_x_)+width_>desc.Width||size_t(crop_x_)+width_>mapped.RowPitch||size_t(crop_y_)+height_>desc.Height){context_->Unmap(staging_.Get(),0);throw std::runtime_error("Invalid NV12 surface bounds");}
       auto y=static_cast<const uint8_t*>(mapped.pData);
+      const size_t y_stride=size_t(width_);
+      const size_t uv_h=(size_t(height_)+1)/2;
+      const size_t uv_offset=y_stride*height_;
+      const size_t uv_bytes=y_stride*uv_h;
+      const size_t cache_needed=uv_offset+uv_bytes;
       if(rgba_callback_){
-        const auto convert_started=Clock::now();
-        int converted=libyuv::NV12ToABGR(y+size_t(crop_y_)*mapped.RowPitch+crop_x_,mapped.RowPitch,y+size_t(mapped.RowPitch)*desc.Height+size_t(crop_y_/2)*mapped.RowPitch+crop_x_,mapped.RowPitch,rgba.data(),int(width_*4),int(width_),int(height_));
-        const double convert=ms(convert_started);
+        // Sequentially copy visible NV12 planes out of uncached write-combined staging memory
+        // so libyuv::NV12ToABGR reads from cached RAM (major win on Qualcomm Snapdragon ARM64).
+        if(nv12_cache_.size()<cache_needed)nv12_cache_.resize(cache_needed);
+        const auto* src_y=y+size_t(crop_y_)*mapped.RowPitch+crop_x_;
+        uint8_t* dst_y=nv12_cache_.data();
+        for(UINT row=0;row<height_;++row){
+          std::memcpy(dst_y+size_t(row)*y_stride,src_y+size_t(row)*mapped.RowPitch,y_stride);
+        }
+        const auto* src_uv=y+size_t(mapped.RowPitch)*desc.Height+size_t(crop_y_/2)*mapped.RowPitch+crop_x_;
+        uint8_t* dst_uv=nv12_cache_.data()+uv_offset;
+        const size_t uv_copy=std::min<size_t>(y_stride,mapped.RowPitch-crop_x_);
+        for(size_t row=0;row<uv_h;++row){
+          std::memcpy(dst_uv+row*y_stride,src_uv+row*mapped.RowPitch,uv_copy);
+        }
         context_->Unmap(staging_.Get(),0);
+        const auto convert_started=Clock::now();
+        int converted=libyuv::NV12ToABGR(dst_y,int(y_stride),dst_uv,int(y_stride),rgba.data(),int(width_*4),int(width_),int(height_));
+        const double convert=ms(convert_started);
         if(converted)throw std::runtime_error("NV12ToABGR failed");
         const double readback=std::max(0.0,ms(read_started)-convert);
         {auto& mutex=window_?window_->mutex:metrics_mutex;auto& metrics=window_?window_->samples:viewer_mf::metrics;std::lock_guard lock(mutex);if(metrics.frames==0){ComPtr<IDXGIResource1> shared;hr=texture.As(&shared);HANDLE handle=nullptr;if(SUCCEEDED(hr))hr=shared->CreateSharedHandle(nullptr,DXGI_SHARED_RESOURCE_READ,nullptr,&handle);metrics.direct_shared=hr;if(handle)CloseHandle(handle);metrics.bind=desc.BindFlags;metrics.misc=desc.MiscFlags;metrics.array=desc.ArraySize;}metrics.frames++;metrics.d3d11=true;record(metrics.decode_ms,decode,metrics.frames);record(metrics.readback_ms,readback,metrics.frames);record(metrics.convert_ms,convert,metrics.frames);}
@@ -157,6 +209,7 @@ class Decoder final:public webrtc::VideoDecoder {
   ComPtr<IMFTransform> transform_;ComPtr<IMFActivate> active_hevc_;ComPtr<IMFDXGIDeviceManager> manager_;ComPtr<ID3D11Device> device_;ComPtr<ID3D11DeviceContext> context_;ComPtr<ID3D11Texture2D> staging_;
   UINT crop_x_=0,crop_y_=0,width_=0,height_=0,stage_width_=0,stage_height_=0;bool com_=false,configured_=false,hardware_=false,codec_locked_=false;Codec codec_=Codec::h264;
   std::map<LONGLONG,std::pair<uint32_t,Clock::time_point>> pending_;
+  std::vector<uint8_t> nv12_cache_;
 };
 class Factory final:public webrtc::VideoDecoderFactory {
  public:

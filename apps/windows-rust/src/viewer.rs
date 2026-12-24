@@ -137,8 +137,11 @@ impl Frame {
         }
         let len = (info.width * info.height * 4) as usize;
         let src = unsafe { std::slice::from_raw_parts(info.planes[0], len) };
-        let mut buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(info.width, info.height);
-        buffer.make_mut_bytes().copy_from_slice(src);
+        let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+            src,
+            info.width,
+            info.height,
+        );
         Ok((info.width, info.height, slint::Image::from_rgba8(buffer)))
     }
 }
@@ -159,6 +162,7 @@ pub struct Shared {
     frame_wake_pending: std::sync::atomic::AtomicBool,
     pub state: Mutex<Option<(u32, String)>>,
     pub stats: Mutex<Option<Stats>>,
+    pub stats_dirty: std::sync::atomic::AtomicBool,
     pub wire: Mutex<Vec<Vec<u8>>>,
     pub clipboard: Mutex<Option<String>>,
     signals: mpsc::Sender<(u64, Vec<u8>)>,
@@ -271,6 +275,7 @@ unsafe extern "C" fn on_stats(u: *mut c_void, b: *const CStats) {
         hardware: b.hardware != 0,
         relayed: b.relayed != 0,
     });
+    s.stats_dirty.store(true, std::sync::atomic::Ordering::Release);
 }
 pub enum Command {
     Diagnostic(String),
@@ -299,7 +304,7 @@ impl Manager {
         view_only: bool,
         audio_enabled: bool,
         diagnostics_upload: crate::diagnostics::Upload,
-        display: mpsc::Receiver<Result<(u32, u32), String>>,
+        display: mpsc::Receiver<Result<(u32, u32, u32), String>>,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let (signals, signal_rx) = mpsc::channel();
@@ -310,6 +315,7 @@ impl Manager {
             frame_wake_pending: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(None),
             stats: Mutex::new(None),
+            stats_dirty: std::sync::atomic::AtomicBool::new(false),
             wire: Mutex::new(Vec::new()),
             clipboard: Mutex::new(None),
             signals,
@@ -328,7 +334,7 @@ impl Manager {
             let dimensions = display.recv()
                 .map_err(|_| "全屏窗口已关闭".to_string())
                 .and_then(|result| result);
-            let (width, height) = match dimensions {
+            let (width, height, dpi) = match dimensions {
                 Ok(size) => size,
                 Err(reason) => {
                     *owner_shared.state.lock().expect("state mutex") = Some((3, reason));
@@ -340,6 +346,7 @@ impl Manager {
             };
             info["viewerWidth"] = width.into();
             info["viewerHeight"] = height.into();
+            info["viewerDpi"] = dpi.into();
             let info_bytes = serde_json::to_vec(&info).expect("viewer info JSON");
             let mut diagnostics_file = match std::fs::OpenOptions::new().create_new(true).write(true).open(&log_path) {
                 Ok(file) => file,

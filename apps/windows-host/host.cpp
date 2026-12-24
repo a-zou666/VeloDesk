@@ -197,8 +197,22 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
     if(const char* mode=std::getenv("RDPPLUS_CAPTURE");mode&&std::string(mode)=="cpu"){std::cout<<"CAPTURE cpu reason=forced\n";return false;}
     if(!allow_directx){std::cout<<"CAPTURE cpu reason=remote_session\n";return false;}
     if(!NvEncoder::available()){std::cout<<"CAPTURE cpu reason=no_nvenc\n";return false;}
-    GpuDesktop gpu;auto reason=gpu.open(quality_.width,quality_.height);
-    if(!reason.empty()){if(reason=="duplicate_failed")allow_directx=false;std::cout<<"CAPTURE cpu reason="<<reason<<'\n';return false;}
+    GpuDesktop gpu;
+    std::string reason;
+    int open_attempt = 0;
+    for (; open_attempt < 30; ++open_attempt) {
+      reason = gpu.open(quality_.width, quality_.height);
+      if (reason.empty()) break;
+      if (reason != "duplicate_failed" && reason != "empty_display") break;
+      if (stopping_) return false;
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (!reason.empty()) {
+      if (reason == "duplicate_failed") allow_directx = false;
+      std::cout << "CAPTURE cpu reason=" << reason << " retries=" << open_attempt << '\n';
+      return false;
+    }
+    if (open_attempt > 0) std::cout << "CAPTURE gpu_open_retry count=" << open_attempt << '\n';
     {std::lock_guard lock(geometry_mutex_);geometry_={gpu.width,gpu.height,gpu.origin_x,gpu.origin_y,gpu.source_width,gpu.source_height};}
     cursor_embedded=false;
     std::cout<<"CAPTURE gpu "<<gpu.width<<"x"<<gpu.height<<" from "<<gpu.source_width<<"x"<<gpu.source_height<<'\n';
@@ -1233,9 +1247,11 @@ int main(int argc,char** argv){
   bool relayTest=argc==3&&std::string(argv[1])=="--relay-self-test";
   bool managed=argc==4&&std::string(argv[2])=="--managed-parent";
   if(argc!=2&&!relayTest&&!managed){std::cerr<<"Usage: rdpplus-host.exe <session/host.conf> [--managed-parent PID] | --version | --self-test | --desktop-self-test | --gpu-capture-check | --cursor-check | --relay-self-test <ice.conf>\n";return 2;}
+  std::filesystem::path display_restore_file;
   if(managed) {
     auto launch=managed_launch(std::filesystem::path(argv[1]),argv[3]);if(!launch)return 2;
     const auto& dir=launch->directory;
+    display_restore_file=launch->directory.parent_path()/L"display-restore.txt";
     if(!SetEnvironmentVariableW(L"RDPPLUS_PARENT_PID",std::to_wstring(launch->parent).c_str()) ||
        !SetEnvironmentVariableW(L"RDPPLUS_STOP_FILE",(dir/L"stop").c_str()) ||
        !SetEnvironmentVariableW(L"RDPPLUS_STATUS_FILE",(dir/L"host-status.txt").c_str()))return 2;
@@ -1300,6 +1316,10 @@ int main(int argc,char** argv){
       signal->Stop();worker->Stop();network->Stop();webrtc::CleanupSSL();return ok?0:1;
     }
     Http http(argv[1]);
+    if(!media_test_host){
+      if(display_restore_file.empty())display_restore_file=std::filesystem::temp_directory_path()/L"rdpplus-display-restore.txt";
+      rp::SessionDisplay::recover_previous(display_restore_file,system_host);
+    }
     controller.status("waiting");
     std::cout<<"VeloDesk relay host: waiting for a paired client. Ctrl+C stops control.\n";
     std::cout<<"Media path: DesktopCapturer + I420 conversion; NVENC H264 when available, software codec fallback.\n";
@@ -1326,7 +1346,7 @@ int main(int argc,char** argv){
         if(!media_test_host&&system_host&&reattach_disconnected_session_to_console(true))
           std::this_thread::sleep_for(std::chrono::milliseconds(300));
         std::optional<rp::SessionDisplay> display;
-        if(!media_test_host)display.emplace(rp::requested_display(std::string_view(pending).substr(split+1)));
+        if(!media_test_host)display.emplace(rp::requested_display(std::string_view(pending).substr(split+1),quality.width,quality.height),display_restore_file,system_host);
         auto desktop=webrtc::make_ref_counted<DesktopSource>(media_test_host,quality);desktop->start();
         std::cout<<"CLIENT kind="<<quality.client<<'\n';
         std::cout<<"Video target "<<quality.width<<"x"<<quality.height<<" "<<quality.fps<<" fps, "<<quality.bitrate<<" bps"<<(quality.cellular?", cellular client":"")<<"\n";

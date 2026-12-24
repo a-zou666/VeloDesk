@@ -28,7 +28,10 @@ int main() {
   const std::string match="a=x-rdpplus-match-display:1\r\n";
   const std::string portrait="a=x-rdpplus-display:1080x1920\r\n";
   const std::string windowsClient="a=x-rdpplus-client:windows\r\n";
-  CHECK(requested_display(windowsClient+match+portrait)==DisplaySize(1080,1920));
+  const DisplayRequest expected_portrait{1080, 1920, 0};
+  const DisplayRequest expected_portrait_dpi{1080, 1920, 125};
+  CHECK(requested_display(windowsClient+match+portrait)==expected_portrait);
+  CHECK(requested_display(windowsClient+match+portrait+"a=x-rdpplus-dpi:125\r\n")==expected_portrait_dpi);
   CHECK(!requested_display(windowsClient+portrait));
   CHECK(!requested_display("a=x-rdpplus-client:android\r\n"+match+portrait));
   CHECK(!requested_display(windowsClient+match+portrait+portrait));
@@ -317,7 +320,8 @@ int main() {
     TouchInjector ordered;
     ordered.build_frame({{7, kTouchDown, 100, 200}}, g);
     auto pair = ordered.build_frame({{9, kTouchDown, 300, 400}, {7, kTouchUpdate, 110, 210}}, g);
-    CHECK(pair.size() == 2 && (pair[0].pointerInfo.pointerFlags & POINTER_FLAG_PRIMARY) != 0 &&
+    CHECK(pair.size() == 2 && (pair[0].pointerInfo.pointerFlags & POINTER_FLAG_PRIMARY) == 0 &&
+          pair[0].pointerInfo.ptPixelLocation.x == g.native_x(110) &&
           (pair[0].pointerInfo.pointerFlags & POINTER_FLAG_UPDATE) != 0);
     ordered.build_cancel_all();
 

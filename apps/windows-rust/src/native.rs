@@ -16,9 +16,67 @@ use windows::{
     },
     core::PCWSTR,
 };
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinPoint {
+    x: i32,
+    y: i32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinPointerInfo {
+    pointer_type: u32,
+    pointer_id: u32,
+    frame_id: u32,
+    pointer_flags: u32,
+    source_device: isize,
+    hwnd_target: isize,
+    pt_pixel_location: WinPoint,
+    pt_himetric_location: WinPoint,
+    pt_pixel_location_raw: WinPoint,
+    pt_himetric_location_raw: WinPoint,
+    dw_time: u32,
+    history_count: u32,
+    input_data: i32,
+    dw_key_states: u32,
+    performance_count: u64,
+    button_change_type: i32,
+}
+const _: () = assert!(std::mem::size_of::<WinPointerInfo>() == 96);
+const _: () = assert!(std::mem::offset_of!(WinPointerInfo, pt_pixel_location) == 32);
+
 #[link(name = "user32")]
 unsafe extern "system" {
     fn PrintWindow(hwnd: HWND, hdc: HDC, flags: u32) -> i32;
+    fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+    fn GetDpiForWindow(hwnd: HWND) -> u32;
+    fn GetPointerType(pointer_id: u32, pointer_type: *mut u32) -> i32;
+    fn GetPointerInfo(pointer_id: u32, pointer_info: *mut WinPointerInfo) -> i32;
+    fn ScreenToClient(hwnd: HWND, point: *mut WinPoint) -> i32;
+    fn ClientToScreen(hwnd: HWND, point: *mut WinPoint) -> i32;
+    fn GetSystemMetrics(index: i32) -> i32;
+}
+
+pub fn enable_per_monitor_dpi() {
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(-4isize);
+    }
+}
+
+pub fn has_integrated_touch() -> bool {
+    // SM_DIGITIZER = 94; NID_INTEGRATED_TOUCH = 0x01, NID_EXTERNAL_TOUCH = 0x02
+    unsafe { (GetSystemMetrics(94) & 0x03) != 0 }
+}
+
+pub fn client_origin_and_scale(hwnd: HWND) -> Option<(f64, f64, f64)> {
+    let mut pt = WinPoint { x: 0, y: 0 };
+    if unsafe { ClientToScreen(hwnd, &mut pt) } == 0 {
+        return None;
+    }
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let scale = if dpi >= 48 { dpi as f64 / 96.0 } else { 1.0 };
+    Some((pt.x as f64, pt.y as f64, scale))
 }
 #[link(name = "winmm")]
 unsafe extern "system" {
@@ -61,10 +119,35 @@ pub fn touch_keyboard(hwnd: HWND) -> windows::core::Result<windows::UI::ViewMana
 }
 pub const FLAG_POINTER_CANCEL: u8 = 1 << 0;
 pub const FLAG_APP_DEACTIVATE: u8 = 1 << 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeTouchPhase {
+    Started,
+    Moved,
+    Ended,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NativeTouchEvent {
+    pub id: u64,
+    pub phase: NativeTouchPhase,
+    pub phys_x: f64,
+    pub phys_y: f64,
+    pub scale: f64,
+}
+
+pub type NativeTouchQueue =
+    std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<NativeTouchEvent>>>;
+pub type NativeTouchWake = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 static NEXT_CANCEL_HOOK_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 struct CancelHookEntry {
     prev_wndproc: isize,
     cancel_flags: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    touch_queue: NativeTouchQueue,
+    touch_wake: Option<NativeTouchWake>,
+    active_touch_ids: std::collections::HashSet<u32>,
     generation: u64,
     detached: bool,
 }
@@ -80,11 +163,111 @@ unsafe extern "system" fn pointer_cancel_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
+    const WM_POINTERUPDATE_MSG: u32 = 0x0245;
+    const WM_POINTERDOWN_MSG: u32 = 0x0246;
+    const WM_POINTERUP_MSG: u32 = 0x0247;
     const WM_POINTERCAPTURECHANGED_MSG: u32 = 0x024C;
     const WM_CANCELMODE_MSG: u32 = 0x001F;
     const WM_ACTIVATEAPP_MSG: u32 = 0x001C;
     const WM_NCDESTROY_MSG: u32 = 0x0082;
+    const PT_TOUCH: u32 = 2;
+    const POINTER_FLAG_CANCELED: u32 = 0x0000_8000;
+
     let key = hwnd.0 as isize;
+    if msg == WM_POINTERDOWN_MSG || msg == WM_POINTERUPDATE_MSG || msg == WM_POINTERUP_MSG {
+        let pointer_id = (wparam.0 & 0xFFFF) as u32;
+        let mut ptype = 0u32;
+        if unsafe { GetPointerType(pointer_id, &mut ptype) } != 0 && ptype == PT_TOUCH {
+            let mut info = std::mem::MaybeUninit::<WinPointerInfo>::zeroed();
+            if unsafe { GetPointerInfo(pointer_id, info.as_mut_ptr()) } != 0 {
+                let info = unsafe { info.assume_init() };
+                let mut pt = info.pt_pixel_location;
+                if unsafe { ScreenToClient(hwnd, &mut pt) } != 0 {
+                    let dpi = unsafe { GetDpiForWindow(hwnd) };
+                    let scale = if dpi >= 48 { dpi as f64 / 96.0 } else { 1.0 };
+                    let phase = if (info.pointer_flags & POINTER_FLAG_CANCELED) != 0 {
+                        NativeTouchPhase::Cancelled
+                    } else if msg == WM_POINTERDOWN_MSG {
+                        NativeTouchPhase::Started
+                    } else if msg == WM_POINTERUP_MSG {
+                        NativeTouchPhase::Ended
+                    } else {
+                        NativeTouchPhase::Moved
+                    };
+                    let wake = if let Ok(mut map) = cancel_hooks().lock() {
+                        if let Some(entry) = map.get_mut(&key) {
+                            if !entry.detached {
+                                match phase {
+                                    NativeTouchPhase::Started | NativeTouchPhase::Moved => {
+                                        entry.active_touch_ids.insert(pointer_id);
+                                    }
+                                    NativeTouchPhase::Ended | NativeTouchPhase::Cancelled => {
+                                        entry.active_touch_ids.remove(&pointer_id);
+                                    }
+                                }
+                                if let Ok(mut q) = entry.touch_queue.lock() {
+                                    if q.len() < 256 {
+                                        q.push_back(NativeTouchEvent {
+                                            id: pointer_id as u64,
+                                            phase,
+                                            phys_x: pt.x as f64,
+                                            phys_y: pt.y as f64,
+                                            scale,
+                                        });
+                                    }
+                                }
+                                entry.touch_wake.clone()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(wake) = wake {
+                        wake();
+                    }
+                    // Consume PT_TOUCH so winit's ptHimetricLocation conversion and
+                    // legacy synthesized mouse messages never run for this touch contact.
+                    return windows::Win32::Foundation::LRESULT(0);
+                }
+            }
+        }
+    } else if msg == WM_POINTERCAPTURECHANGED_MSG {
+        let pointer_id = (wparam.0 & 0xFFFF) as u32;
+        let mut ptype = 0u32;
+        let is_touch = unsafe { GetPointerType(pointer_id, &mut ptype) } != 0 && ptype == PT_TOUCH;
+        let wake = if let Ok(mut map) = cancel_hooks().lock() {
+            if let Some(entry) = map.get_mut(&key) {
+                if !entry.detached && (entry.active_touch_ids.remove(&pointer_id) || is_touch) {
+                    let dpi = unsafe { GetDpiForWindow(hwnd) };
+                    let scale = if dpi >= 48 { dpi as f64 / 96.0 } else { 1.0 };
+                    if let Ok(mut q) = entry.touch_queue.lock() {
+                        q.push_back(NativeTouchEvent {
+                            id: pointer_id as u64,
+                            phase: NativeTouchPhase::Cancelled,
+                            phys_x: 0.0,
+                            phys_y: 0.0,
+                            scale,
+                        });
+                    }
+                    entry.touch_wake.clone()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
     let (prev, flags) = if msg == WM_NCDESTROY_MSG {
         match cancel_hooks().lock() {
             Ok(mut map) => match map.remove(&key) {
@@ -119,7 +302,7 @@ unsafe extern "system" fn pointer_cancel_wndproc(
         }
     } else if let Some(flags) = flags {
         let bits = match msg {
-            WM_POINTERCAPTURECHANGED_MSG | WM_CANCELMODE_MSG => FLAG_POINTER_CANCEL,
+            WM_CANCELMODE_MSG => FLAG_POINTER_CANCEL,
             WM_ACTIVATEAPP_MSG if wparam.0 == 0 => FLAG_APP_DEACTIVATE,
             _ => 0,
         };
@@ -140,10 +323,15 @@ unsafe extern "system" fn pointer_cancel_wndproc(
 pub struct PointerCancelHook {
     hwnd: HWND,
     flags: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    touch_queue: NativeTouchQueue,
     generation: u64,
 }
 impl PointerCancelHook {
-    pub fn install(hwnd: HWND) -> Self {
+    pub fn install(
+        hwnd: HWND,
+        touch_queue: NativeTouchQueue,
+        touch_wake: Option<NativeTouchWake>,
+    ) -> Self {
         let flags = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let generation = NEXT_CANCEL_HOOK_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let key = hwnd.0 as isize;
@@ -152,9 +340,17 @@ impl PointerCancelHook {
             let mut map = cancel_hooks().lock().expect("cancel hooks mutex");
             if let Some(existing) = map.get_mut(&key) {
                 existing.cancel_flags = flags.clone();
+                existing.touch_queue = touch_queue.clone();
+                existing.touch_wake = touch_wake;
+                existing.active_touch_ids.clear();
                 existing.generation = generation;
                 existing.detached = false;
-                return Self { hwnd, flags, generation };
+                return Self {
+                    hwnd,
+                    flags,
+                    touch_queue,
+                    generation,
+                };
             }
         }
         let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, new_proc) };
@@ -165,15 +361,26 @@ impl PointerCancelHook {
                 CancelHookEntry {
                     prev_wndproc: prev,
                     cancel_flags: flags.clone(),
+                    touch_queue: touch_queue.clone(),
+                    touch_wake,
+                    active_touch_ids: std::collections::HashSet::new(),
                     generation,
                     detached: false,
                 },
             );
         }
-        Self { hwnd, flags, generation }
+        Self {
+            hwnd,
+            flags,
+            touch_queue,
+            generation,
+        }
     }
     pub fn flags(&self) -> std::sync::Arc<std::sync::atomic::AtomicU8> {
         self.flags.clone()
+    }
+    pub fn touch_queue(&self) -> NativeTouchQueue {
+        self.touch_queue.clone()
     }
 }
 impl Drop for PointerCancelHook {
@@ -190,6 +397,8 @@ impl Drop for PointerCancelHook {
             if entry.generation != self.generation {
                 return;
             }
+            entry.touch_wake = None;
+            entry.active_touch_ids.clear();
             let current = unsafe { GetWindowLongPtrW(self.hwnd, GWLP_WNDPROC) };
             if current == new_proc && entry.prev_wndproc != 0 {
                 map.remove(&key).map(|entry| entry.prev_wndproc)
@@ -317,8 +526,8 @@ pub fn correct(saved: Option<&Placement>, area: [i32; 4], scale: f32) -> Placeme
             p.height.min(ah).max(500f32.min(ah)),
         ),
         None => (
-            (aw * 0.76).clamp(1040., 1180.).min(aw),
-            (ah * 0.76).clamp(660., 760.).min(ah),
+            (aw * 0.72).clamp(860., 1120.).min(aw),
+            (ah * 0.74).clamp(560., 720.).min(ah),
         ),
     };
     let w = (width * scale).round() as i32;
@@ -521,8 +730,8 @@ mod tests {
     #[test]
     fn default_and_restored_bounds() {
         let p = correct(None, [0, 0, 2560, 1560], 1.5);
-        assert_eq!(p.width, 1180.);
-        assert_eq!(p.height, 760.);
+        assert_eq!(p.width, 1120.);
+        assert_eq!(p.height, 720.);
         let old = Placement {
             width: 1050.,
             height: 680.,

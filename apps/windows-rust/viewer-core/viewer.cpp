@@ -192,7 +192,7 @@ struct rpv_session {
  void notify(rpv_state s,const std::string& e=""){state=s;event(e.empty()?"STATE "+std::to_string(s):e);if(s==RPV_FAILED)std::cerr<<"VIEWER_FAILED elapsed_ms="<<now()-connect_at<<" reason="<<e<<'\n';if(cb.on_state)cb.on_state(cb.user,s,bytes(e));}
  void fail(const std::string& e){if(closed||state==RPV_FAILED)return;answer_at=0;notify(RPV_FAILED,e);release();}
  void post(std::function<void()> f){auto live=lifetime;signaling->PostTask([this,live,f=std::move(f)]{if(!live->load()||closed)return;try{f();}catch(const std::exception& e){fail(e.what());}});}
- int viewer_width=0,viewer_height=0;
+ int viewer_width=0,viewer_height=0,viewer_dpi=0;
  bool match_display=false;
  void init(const rpv_config& c){
  cb=c.callbacks;quality=copy(c.quality);if(quality.empty())quality="smooth";if(c.quality.size>32)throw std::runtime_error("Invalid quality");clipboard=c.clipboard_enabled;audio_enabled=c.audio_enabled;view_only=c.view_only;
@@ -200,6 +200,7 @@ struct rpv_session {
  if(info.has("viewerWidth")&&info.has("viewerHeight")){
    viewer_width=info.at("viewerWidth").integer();
    viewer_height=info.at("viewerHeight").integer();
+   if(info.has("viewerDpi"))viewer_dpi=std::clamp(int(info.at("viewerDpi").integer()),0,500);
    match_display=!view_only&&info.has("matchDisplay")&&info.at("matchDisplay").flag;
  }
  const auto& servers=info.at("iceServers");if(servers.kind!=j::Value::array)throw std::runtime_error("iceServers must be array");for(const auto& server:servers.items){webrtc::PeerConnectionInterface::IceServer cfg;const auto& urls=server.at("urls");if(urls.kind==j::Value::string)cfg.urls.push_back(urls.str());else if(urls.kind==j::Value::array){for(auto& u:urls.items)cfg.urls.push_back(u.str());}else throw std::runtime_error("Invalid ICE URLs");if(server.has("username"))cfg.username=server.at("username").str();if(server.has("credential"))cfg.password=server.at("credential").str();ice.push_back(std::move(cfg));}
@@ -217,6 +218,7 @@ struct rpv_session {
 auto at=s.find("\r\nm=");if(at==std::string::npos)throw std::runtime_error("SDP has no media section");std::string display;
 if(viewer_width>0&&viewer_height>0){
   display="a=x-rdpplus-display:"+std::to_string(viewer_width)+"x"+std::to_string(viewer_height)+"\r\n";
+  if(viewer_dpi>=100&&viewer_dpi<=500)display+="a=x-rdpplus-dpi:"+std::to_string(viewer_dpi)+"\r\n";
   if(match_display)display+="a=x-rdpplus-match-display:1\r\n";
 }
 s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n"+display+(network_mode=="cellular"?std::string("a=x-rdpplus-network:cellular\r\n"):std::string()));return s;}
@@ -303,7 +305,7 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
   enqueue_frame(generation,out);
   }
   void on_frame(int id,uint64_t generation,const webrtc::VideoFrame& f){const bool fallback_frame=viewer_rdpt::accepts_video_frame(id,rdpt_peer,active_video.load(),rdpt_fallback_active.load(std::memory_order_acquire),rdpt_fallback_ready.load(std::memory_order_acquire));if(!lifetime->load()||generation!=video_generation.load()||!fallback_frame)return;auto i=f.video_frame_buffer()->ToI420();if(!i||i->width()<1||i->height()<1||i->width()>16384||i->height()>16384)return;
-  auto conversion_started=viewer_mf::Clock::now();auto out=new rpv_frame;out->peer=id;out->generation=generation;out->width=i->width();out->height=i->height();out->timestamp=f.timestamp_us();out->rgba.resize(size_t(out->width)*out->height*4);if(libyuv::I420ToABGR(i->DataY(),i->StrideY(),i->DataU(),i->StrideU(),i->DataV(),i->StrideV(),out->rgba.data(),out->width*4,out->width,out->height)){delete out;post([this,generation]{if(generation==video_generation.load())fail("视频颜色转换失败");});return;}received++;{std::lock_guard lock(metrics->mutex);viewer_mf::record(metrics->samples.convert_ms,viewer_mf::ms(conversion_started),unsigned(received.load()));}
+  auto conversion_started=viewer_mf::Clock::now();auto out=new rpv_frame;out->peer=id;out->generation=generation;out->width=i->width();out->height=i->height();out->timestamp=f.timestamp_us();out->rgba=viewer_mf::rgba_pool().acquire(size_t(out->width)*out->height*4);if(libyuv::I420ToABGR(i->DataY(),i->StrideY(),i->DataU(),i->StrideU(),i->DataV(),i->StrideV(),out->rgba.data(),out->width*4,out->width,out->height)){viewer_mf::rgba_pool().release(std::move(out->rgba));delete out;post([this,generation]{if(generation==video_generation.load())fail("视频颜色转换失败");});return;}received++;{std::lock_guard lock(metrics->mutex);viewer_mf::record(metrics->samples.convert_ms,viewer_mf::ms(conversion_started),unsigned(received.load()));}
   enqueue_frame(generation,out);
  }
  void reply(uint64_t id,uint32_t status,const std::string& body){auto it=requests.find(id);if(it==requests.end())return;auto action=it->second;requests.erase(it);if(status!=200){fail("信令请求失败："+action);return;}auto v=j::parse(body);
@@ -377,6 +379,6 @@ rpv_result rpv_presented_peer(rpv_session* s,uint32_t id){if(!s||!id)return RPV_
 uint32_t rpv_frame_peer(const rpv_frame* f){return f?f->peer:0;}
 rpv_result rpv_close(rpv_session* s){if(!s)return RPV_INVALID_ARGUMENT;s->post([s]{s->close();});return RPV_OK;}
 void rpv_destroy(rpv_session* s){delete s;}
-void rpv_frame_retain(rpv_frame* f){if(f)f->references++;}void rpv_frame_release(rpv_frame* f){if(f&&!--f->references)delete f;}
+void rpv_frame_retain(rpv_frame* f){if(f)f->references++;}void rpv_frame_release(rpv_frame* f){if(f&&!--f->references){viewer_mf::rgba_pool().release(std::move(f->rgba));delete f;}}
 rpv_result rpv_frame_describe(const rpv_frame* f,rpv_frame_info* out){if(!f||!out||out->struct_size!=sizeof(*out))return RPV_INVALID_ARGUMENT;*out={};out->struct_size=sizeof(*out);out->width=f->width;out->height=f->height;out->timestamp_us=f->timestamp;out->format=RPV_RGBA8;out->storage=RPV_CPU_PLANES;out->planes[0]=f->rgba.data();out->strides[0]=f->width*4;return RPV_OK;}
 }

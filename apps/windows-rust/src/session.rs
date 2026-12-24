@@ -23,6 +23,10 @@ use std::{
 };
 use winit::platform::scancode::PhysicalKeyExtScancode;
 
+thread_local! {
+    static NATIVE_TOUCH_DRAINS: RefCell<BTreeMap<isize, Rc<dyn Fn()>>> = RefCell::new(BTreeMap::new());
+}
+
 const VIEWER_LOG_LIMIT: u64 = 4 * 1024 * 1024;
 const VIEWER_LOG_RETENTION_DAYS: i64 = 7;
 
@@ -199,6 +203,7 @@ pub struct Panel {
     closed_signal: Arc<AtomicBool>,
     clip_tx: Option<mpsc::Sender<ClipWork>>,
     cancel_hook: Rc<RefCell<Option<native::PointerCancelHook>>>,
+    touch_hwnd: Rc<Cell<isize>>,
     manager: Option<Manager>,
     diagnostics: crate::diagnostics::Upload,
     _high_res_timer: native::HighResTimer,
@@ -496,13 +501,38 @@ impl TouchKeyboard {
         match pane.OccludedRect() {
             Ok(r) if r.Height > 0. && r.Width > 0. => {
                 self.visible = true;
+                let hwnd = native::hwnd(ui);
+                let (origin_x, origin_y, scale) = native::client_origin_and_scale(hwnd)
+                    .unwrap_or((0.0, 0.0, ui.window().scale_factor() as f64));
+                let vh = ui.get_viewport_height();
+                let vw = ui.get_viewport_width();
+                // InputPane::OccludedRect is reported in screen coordinates. Convert into
+                // window-local logical coordinates while handling both DIP and physical returns.
+                let bottom_dip = (origin_y / scale) as f32 + vh;
+                let bottom_phys = origin_y as f32 + vh * scale as f32;
+                let rect_is_phys = scale > 1.05
+                    && ((r.Y + r.Height) - bottom_phys).abs() + 24.0
+                        < ((r.Y + r.Height) - bottom_dip).abs();
+                let (rx, ry, rw) = if rect_is_phys && scale > 0.0 {
+                    (
+                        ((r.X as f64 - origin_x) / scale) as f32,
+                        ((r.Y as f64 - origin_y) / scale) as f32,
+                        (r.Width as f64 / scale) as f32,
+                    )
+                } else {
+                    (
+                        r.X - (origin_x / scale) as f32,
+                        r.Y - (origin_y / scale) as f32,
+                        r.Width,
+                    )
+                };
                 if let (Some((x, y)), Some((ox, oy, sx, sy))) = (self.anchor, geometry(ui, size)) {
-                    let x = (ox + sx * x as f64) as f32;
-                    let y = (oy + sy * y as f64) as f32;
-                    let lift = if x >= r.X && x <= r.X + r.Width {
-                        keyboard_lift(y, r.Y, ui.get_viewport_height())
+                    let ax = (ox + sx * x as f64) as f32;
+                    let ay = (oy + sy * y as f64) as f32;
+                    let lift = if ax >= rx && ax <= rx + rw {
+                        keyboard_lift(ay, ry, vh)
                     } else { 0. };
-                    if lift != ui.get_keyboard_lift() { ui.set_keyboard_lift(lift); }
+                    if (lift - ui.get_keyboard_lift()).abs() > 0.5 { ui.set_keyboard_lift(lift); }
                 }
             }
             Ok(_) => {
@@ -565,16 +595,41 @@ fn compute_geometry(vw: f64, vh: f64, size: (u32, u32)) -> Option<(f64, f64, f64
     ))
 }
 
-fn session_monitor(ui: &SessionWindow) -> Result<winit::dpi::PhysicalSize<u32>, String> {
-    ui.window()
-        .with_winit_window(|w| w.current_monitor().map(|m| m.size()))
+fn session_monitor(
+    ui: &SessionWindow,
+    target_monitor: Option<&winit::monitor::MonitorHandle>,
+) -> Result<(u32, u32, u32), String> {
+    let monitor = ui
+        .window()
+        .with_winit_window(|w| w.current_monitor().or_else(|| target_monitor.cloned()))
         .flatten()
-        .ok_or_else(|| "无法读取全屏窗口所在显示器的分辨率".to_string())
+        .or_else(|| target_monitor.cloned())
+        .ok_or_else(|| "无法读取全屏窗口所在显示器的分辨率".to_string())?;
+    let size = monitor.size();
+    let dpi_percent = (monitor.scale_factor() * 100.0).round().clamp(100.0, 500.0) as u32;
+    Ok((size.width, size.height, dpi_percent))
 }
 
-fn show_session(ui: &SessionWindow) -> Result<(), String> {
-    ui.window().set_fullscreen(true);
-    ui.show().map_err(|e| e.to_string())
+fn show_session(
+    ui: &SessionWindow,
+    target_monitor: Option<winit::monitor::MonitorHandle>,
+) -> Result<(), String> {
+    if let Some(ref m) = target_monitor {
+        ui.window().with_winit_window(|w| {
+            w.set_fullscreen(Some(winit::window::Fullscreen::Borderless(Some(m.clone()))));
+        });
+    } else {
+        ui.window().set_fullscreen(true);
+    }
+    ui.show().map_err(|e| e.to_string())?;
+    if let Some(m) = target_monitor {
+        ui.window().with_winit_window(|w| {
+            w.set_fullscreen(Some(winit::window::Fullscreen::Borderless(Some(m))));
+        });
+    } else {
+        ui.window().set_fullscreen(true);
+    }
+    Ok(())
 }
 
 fn geometry(ui: &SessionWindow, size: (u32, u32)) -> Option<(f64, f64, f64, f64)> {
@@ -764,6 +819,255 @@ fn handle_cancel_flags(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_touch_event(
+    u: &SessionWindow,
+    event_input: &Rc<RefCell<Input>>,
+    event_tx: &mpsc::Sender<Command>,
+    event_touch_move_timer: &Rc<Timer>,
+    move_timer: Option<&Timer>,
+    info_event: &Rc<RefCell<InfoPanel>>,
+    id: u64,
+    phase: winit::event::TouchPhase,
+    lx: f64,
+    ly: f64,
+    from_native: bool,
+) -> EventResult {
+    if !u.get_surface() {
+        u.set_surface(true);
+    }
+    let dispatch_local = |p: winit::event::TouchPhase, x: f64, y: f64| {
+        if !from_native {
+            return;
+        }
+        let pos = slint::LogicalPosition::new(x as f32, y as f32);
+        match p {
+            winit::event::TouchPhase::Started => {
+                u.window().dispatch_event(slint::platform::WindowEvent::PointerMoved { position: pos });
+                u.window().dispatch_event(slint::platform::WindowEvent::PointerPressed {
+                    position: pos,
+                    button: slint::platform::PointerEventButton::Left,
+                });
+            }
+            winit::event::TouchPhase::Moved => {
+                u.window().dispatch_event(slint::platform::WindowEvent::PointerMoved { position: pos });
+            }
+            winit::event::TouchPhase::Ended => {
+                u.window().dispatch_event(slint::platform::WindowEvent::PointerReleased {
+                    position: pos,
+                    button: slint::platform::PointerEventButton::Left,
+                });
+            }
+            winit::event::TouchPhase::Cancelled => {
+                u.window().dispatch_event(slint::platform::WindowEvent::PointerExited {});
+            }
+        }
+    };
+    if !u.get_connected() || u.get_view_only() {
+        if from_native {
+            dispatch_local(phase, lx, ly);
+            return EventResult::PreventDefault;
+        }
+        return EventResult::Propagate;
+    }
+    let mut i = event_input.borrow_mut();
+    let route = if phase == winit::event::TouchPhase::Started {
+        if over_toolbar(ly, u.get_bar_height())
+            || over_hud_handle(lx, ly, u.get_viewport_width(), u.get_bar_height())
+        {
+            i.touch_routes.insert(id, TouchRoute::LocalUi);
+            drop(i);
+            dispatch_local(phase, lx, ly);
+            return if from_native { EventResult::PreventDefault } else { EventResult::Propagate };
+        }
+        if u.get_hud_visible() && !u.get_text_open() {
+            u.set_hud_visible(false);
+            u.set_more_open(false);
+            if !u.get_surface() {
+                i.touch_routes.insert(id, TouchRoute::Ignored);
+                return EventResult::PreventDefault;
+            }
+        }
+        if u.get_status_open() {
+            u.set_status_open(false);
+            info_event.borrow_mut().close_status();
+            i.touch_routes.insert(id, TouchRoute::LocalUi);
+            return EventResult::PreventDefault;
+        }
+        u.set_keyboard_error("".into());
+        if let Some(mt) = move_timer {
+            mt.stop();
+        }
+        i.moves = Moves::default();
+        let size = i.size;
+        if size.0 == 0 || size.1 == 0 {
+            i.touch_routes.insert(id, TouchRoute::Ignored);
+            return EventResult::PreventDefault;
+        }
+        let Some(_) = point_strict(u, size, lx, ly) else {
+            i.touch_routes.insert(id, TouchRoute::Ignored);
+            return EventResult::PreventDefault;
+        };
+        let r = if i.touch_supported {
+            TouchRoute::Native
+        } else {
+            TouchRoute::MouseFallback
+        };
+        i.touch_routes.insert(id, r);
+        r
+    } else {
+        match i.touch_routes.get(&id).copied() {
+            Some(r) => r,
+            None => return EventResult::PreventDefault,
+        }
+    };
+    let ending = matches!(
+        phase,
+        winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled
+    );
+    if ending {
+        i.touch_routes.remove(&id);
+    }
+    match route {
+        TouchRoute::LocalUi => {
+            drop(i);
+            dispatch_local(phase, lx, ly);
+            return if from_native { EventResult::PreventDefault } else { EventResult::Propagate };
+        }
+        TouchRoute::Ignored => return EventResult::PreventDefault,
+        TouchRoute::Native => {
+            let size = i.size;
+            if size.0 == 0 || size.1 == 0 {
+                return EventResult::PreventDefault;
+            }
+            let state = match phase {
+                winit::event::TouchPhase::Started => TOUCH_DOWN,
+                winit::event::TouchPhase::Moved => TOUCH_UPDATE,
+                winit::event::TouchPhase::Ended => TOUCH_UP,
+                winit::event::TouchPhase::Cancelled => TOUCH_CANCEL,
+            };
+            let pt = if state == TOUCH_DOWN {
+                match point_strict(u, size, lx, ly) {
+                    Some(p) => p,
+                    None => return EventResult::PreventDefault,
+                }
+            } else if !i.touches.contains(id) {
+                return EventResult::PreventDefault;
+            } else {
+                point_clamped(u, size, lx, ly)
+                    .or_else(|| i.touches.last_pos(id))
+                    .unwrap_or((0, 0))
+            };
+            let first = i.touches.is_empty();
+            if i.keyboard.contact(id, state, lx, ly, first) {
+                i.keyboard.tap(pt);
+            }
+            if state == TOUCH_UPDATE {
+                if let Some(payload) = i.touches.update(id, state, pt.0, pt.1, size) {
+                    let now = Instant::now();
+                    let ready = i
+                        .last_touch_move_sent
+                        .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(6));
+                    if ready {
+                        event_touch_move_timer.stop();
+                        i.pending_touch_payload = None;
+                        i.last_touch_move_sent = Some(now);
+                        send(event_tx, Command::Wire(viewer::wire(14, &payload)), u);
+                    } else {
+                        let delay = Duration::from_millis(6)
+                            - now.duration_since(i.last_touch_move_sent.unwrap());
+                        i.pending_touch_payload = Some(payload);
+                        if !event_touch_move_timer.running() {
+                            let input_t = event_input.clone();
+                            let tx_t = event_tx.clone();
+                            let weak_t = u.as_weak();
+                            event_touch_move_timer.start(TimerMode::SingleShot, delay, move || {
+                                let Some(u) = weak_t.upgrade() else { return };
+                                let mut i = input_t.borrow_mut();
+                                if let Some(payload) = i.pending_touch_payload.take() {
+                                    if u.get_connected() && !u.get_view_only() {
+                                        i.last_touch_move_sent = Some(Instant::now());
+                                        send(&tx_t, Command::Wire(viewer::wire(14, &payload)), &u);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            } else {
+                event_touch_move_timer.stop();
+                i.pending_touch_payload = None;
+                i.last_touch_move_sent = None;
+                if let Some(payload) = i.touches.update(id, state, pt.0, pt.1, size) {
+                    send(event_tx, Command::Wire(viewer::wire(14, &payload)), u);
+                }
+            }
+        }
+        TouchRoute::MouseFallback => {
+            let size = i.size;
+            if size.0 == 0 || size.1 == 0 {
+                return EventResult::PreventDefault;
+            }
+            match phase {
+                winit::event::TouchPhase::Started => {
+                    if i.fallback_touch.is_none() && i.buttons.iter().all(Option::is_none) {
+                        if let Some(pt) = point_strict(u, size, lx, ly) {
+                            // Do NOT hold left button on touch down: swipe must scroll, not select text.
+                            i.fallback_touch = Some(FallbackTouch {
+                                id,
+                                down: pt,
+                                last: pt,
+                                scrolled: false,
+                            });
+                            send_move(event_tx, u, pt);
+                        }
+                    }
+                }
+                winit::event::TouchPhase::Moved => {
+                    if let Some(ft) = i.fallback_touch.as_mut() {
+                        if ft.id == id {
+                            if let Some(pt) = point_clamped(u, size, lx, ly) {
+                                let total_dx = (pt.0 - ft.down.0) as f64;
+                                let total_dy = (pt.1 - ft.down.1) as f64;
+                                if !ft.scrolled && total_dx.hypot(total_dy) >= 8.0 {
+                                    ft.scrolled = true;
+                                }
+                                if ft.scrolled {
+                                    let step_dx = pt.0 - ft.last.0;
+                                    let step_dy = pt.1 - ft.last.1;
+                                    if step_dx != 0 || step_dy != 0 {
+                                        // Natural touch scrolling: dragging finger down (dy>0) scrolls content down/page up (+wheel).
+                                        send_wheel(event_tx, u, ft.down, -step_dx * 3, step_dy * 3);
+                                        ft.last = pt;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                winit::event::TouchPhase::Ended => {
+                    if i.fallback_touch.map(|ft| ft.id) == Some(id) {
+                        let ft = i.fallback_touch.take().unwrap();
+                        if !ft.scrolled {
+                            let pt = point_clamped(u, size, lx, ly).unwrap_or(ft.down);
+                            i.keyboard.tap(pt);
+                            send_move(event_tx, u, pt);
+                            send_mouse_button(event_tx, u, pt, 0, true);
+                            send_mouse_button(event_tx, u, pt, 0, false);
+                        }
+                    }
+                }
+                winit::event::TouchPhase::Cancelled => {
+                    if i.fallback_touch.map(|ft| ft.id) == Some(id) {
+                        i.fallback_touch = None;
+                    }
+                }
+            }
+        }
+    }
+    EventResult::PreventDefault
 }
 
 fn point(ui: &SessionWindow, input: &Input) -> Option<(i32, i32)> {
@@ -1025,6 +1329,7 @@ impl Panel {
         name: String,
         quality: String,
         view_only: bool,
+        target_monitor: Option<winit::monitor::MonitorHandle>,
     ) -> Result<Self, String> {
         let fixture = info["fixture"].as_bool() == Some(true);
         info["handle"].as_str().ok_or("会话缺少 handle")?;
@@ -1041,7 +1346,7 @@ impl Panel {
         let ui = SessionWindow::new().map_err(|e| e.to_string())?;
         ui.set_brand_image(crate::icon());
         ui.set_device_name(name.into());
-        ui.set_surface(cfg!(target_arch = "aarch64"));
+        ui.set_surface(cfg!(target_arch = "aarch64") || native::has_integrated_touch());
         ui.set_view_only(view_only);
         // One catalog for every surface (services/signal/desktop/quality-tiers.json); a stored
         // value from a retired tier maps onto its replacement instead of failing the connection.
@@ -1105,6 +1410,8 @@ impl Panel {
         };
         let cancel_hook: Rc<RefCell<Option<native::PointerCancelHook>>> = Rc::new(RefCell::new(None));
         let cancel_flags: Rc<RefCell<Option<Arc<AtomicU8>>>> = Rc::new(RefCell::new(None));
+        let touch_queue: native::NativeTouchQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let touch_hwnd: Rc<Cell<isize>> = Rc::new(Cell::new(0));
         let render_in_flight = Arc::new(AtomicBool::new(false));
         let last_upload_at = Arc::new(Mutex::new(None::<Instant>));
         let touch_move_timer = Rc::new(Timer::default());
@@ -1394,199 +1701,21 @@ impl Panel {
                     release_all_input(&event_tx, &u, &mut i, u.get_connected() && !u.get_view_only());
                 }
                 winit::event::WindowEvent::Touch(touch) => {
-                    if !u.get_connected() || u.get_view_only() {
-                        return EventResult::Propagate;
-                    }
                     let scale = u.window().scale_factor() as f64;
                     let (lx, ly) = (touch.location.x / scale, touch.location.y / scale);
-                    let mut i = event_input.borrow_mut();
-                    let route = if touch.phase == winit::event::TouchPhase::Started {
-                        if over_toolbar(ly, u.get_bar_height())
-                            || over_hud_handle(lx, ly, u.get_viewport_width(), u.get_bar_height())
-                        {
-                            i.touch_routes.insert(touch.id, TouchRoute::LocalUi);
-                            return EventResult::Propagate;
-                        }
-                        if u.get_hud_visible() && !u.get_text_open() {
-                            u.set_hud_visible(false);
-                            u.set_more_open(false);
-                            if !u.get_surface() {
-                                i.touch_routes.insert(touch.id, TouchRoute::Ignored);
-                                return EventResult::PreventDefault;
-                            }
-                        }
-                        if u.get_status_open() {
-                            u.set_status_open(false);
-                            info_event.borrow_mut().close_status();
-                            i.touch_routes.insert(touch.id, TouchRoute::LocalUi);
-                            return EventResult::PreventDefault;
-                        }
-                        u.set_keyboard_error("".into());
-                        move_timer.stop();
-                        i.moves = Moves::default();
-                        let size = i.size;
-                        if size.0 == 0 || size.1 == 0 {
-                            i.touch_routes.insert(touch.id, TouchRoute::Ignored);
-                            return EventResult::PreventDefault;
-                        }
-                        let Some(_) = point_strict(&u, size, lx, ly) else {
-                            i.touch_routes.insert(touch.id, TouchRoute::Ignored);
-                            return EventResult::PreventDefault;
-                        };
-                        let r = if i.touch_supported {
-                            TouchRoute::Native
-                        } else {
-                            TouchRoute::MouseFallback
-                        };
-                        i.touch_routes.insert(touch.id, r);
-                        r
-                    } else {
-                        match i.touch_routes.get(&touch.id).copied() {
-                            Some(r) => r,
-                            None => return EventResult::PreventDefault,
-                        }
-                    };
-                    let ending = matches!(
+                    return process_touch_event(
+                        &u,
+                        &event_input,
+                        &event_tx,
+                        &event_touch_move_timer,
+                        Some(&move_timer),
+                        &info_event,
+                        touch.id,
                         touch.phase,
-                        winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled
+                        lx,
+                        ly,
+                        false,
                     );
-                    if ending {
-                        i.touch_routes.remove(&touch.id);
-                    }
-                    match route {
-                        TouchRoute::LocalUi => return EventResult::Propagate,
-                        TouchRoute::Ignored => return EventResult::PreventDefault,
-                        TouchRoute::Native => {
-                            let size = i.size;
-                            if size.0 == 0 || size.1 == 0 {
-                                return EventResult::PreventDefault;
-                            }
-                            let state = match touch.phase {
-                                winit::event::TouchPhase::Started => TOUCH_DOWN,
-                                winit::event::TouchPhase::Moved => TOUCH_UPDATE,
-                                winit::event::TouchPhase::Ended => TOUCH_UP,
-                                winit::event::TouchPhase::Cancelled => TOUCH_CANCEL,
-                            };
-                            let pt = if state == TOUCH_DOWN {
-                                match point_strict(&u, size, lx, ly) {
-                                    Some(p) => p,
-                                    None => return EventResult::PreventDefault,
-                                }
-                            } else if !i.touches.contains(touch.id) {
-                                return EventResult::PreventDefault;
-                            } else {
-                                point_clamped(&u, size, lx, ly)
-                                    .or_else(|| i.touches.last_pos(touch.id))
-                                    .unwrap_or((0, 0))
-                            };
-                            let first = i.touches.is_empty();
-                            if i.keyboard.contact(touch.id, state, lx, ly, first) {
-                                i.keyboard.tap(pt);
-                            }
-                            if state == TOUCH_UPDATE {
-                                if let Some(payload) = i.touches.update(touch.id, state, pt.0, pt.1, size) {
-                                    let now = Instant::now();
-                                    let ready = i
-                                        .last_touch_move_sent
-                                        .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(6));
-                                    if ready {
-                                        event_touch_move_timer.stop();
-                                        i.pending_touch_payload = None;
-                                        i.last_touch_move_sent = Some(now);
-                                        send(&event_tx, Command::Wire(viewer::wire(14, &payload)), &u);
-                                    } else {
-                                        let delay = Duration::from_millis(6)
-                                            - now.duration_since(i.last_touch_move_sent.unwrap());
-                                        i.pending_touch_payload = Some(payload);
-                                        if !event_touch_move_timer.running() {
-                                            let input_t = event_input.clone();
-                                            let tx_t = event_tx.clone();
-                                            let weak_t = u.as_weak();
-                                            event_touch_move_timer.start(TimerMode::SingleShot, delay, move || {
-                                                let Some(u) = weak_t.upgrade() else { return };
-                                                let mut i = input_t.borrow_mut();
-                                                if let Some(payload) = i.pending_touch_payload.take() {
-                                                    if u.get_connected() && !u.get_view_only() {
-                                                        i.last_touch_move_sent = Some(Instant::now());
-                                                        send(&tx_t, Command::Wire(viewer::wire(14, &payload)), &u);
-                                                    }
-                                                }
-                                            });
-                                        }
-                                    }
-                                }
-                            } else {
-                                event_touch_move_timer.stop();
-                                i.pending_touch_payload = None;
-                                i.last_touch_move_sent = None;
-                                if let Some(payload) = i.touches.update(touch.id, state, pt.0, pt.1, size) {
-                                    send(&event_tx, Command::Wire(viewer::wire(14, &payload)), &u);
-                                }
-                            }
-                        }
-                        TouchRoute::MouseFallback => {
-                            let size = i.size;
-                            if size.0 == 0 || size.1 == 0 {
-                                return EventResult::PreventDefault;
-                            }
-                            match touch.phase {
-                                winit::event::TouchPhase::Started => {
-                                    if i.fallback_touch.is_none() && i.buttons.iter().all(Option::is_none) {
-                                        if let Some(pt) = point_strict(&u, size, lx, ly) {
-                                            // Do NOT hold left button on touch down: swipe must scroll, not select text.
-                                            i.fallback_touch = Some(FallbackTouch {
-                                                id: touch.id,
-                                                down: pt,
-                                                last: pt,
-                                                scrolled: false,
-                                            });
-                                            send_move(&event_tx, &u, pt);
-                                        }
-                                    }
-                                }
-                                winit::event::TouchPhase::Moved => {
-                                    if let Some(ft) = i.fallback_touch.as_mut() {
-                                        if ft.id == touch.id {
-                                            if let Some(pt) = point_clamped(&u, size, lx, ly) {
-                                                let total_dx = (pt.0 - ft.down.0) as f64;
-                                                let total_dy = (pt.1 - ft.down.1) as f64;
-                                                if !ft.scrolled && total_dx.hypot(total_dy) >= 8.0 {
-                                                    ft.scrolled = true;
-                                                }
-                                                if ft.scrolled {
-                                                    let step_dx = pt.0 - ft.last.0;
-                                                    let step_dy = pt.1 - ft.last.1;
-                                                    if step_dx != 0 || step_dy != 0 {
-                                                        // Natural touch scrolling: dragging finger down (dy>0) scrolls content down/page up (+wheel).
-                                                        send_wheel(&event_tx, &u, ft.down, -step_dx * 3, step_dy * 3);
-                                                        ft.last = pt;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                winit::event::TouchPhase::Ended => {
-                                    if i.fallback_touch.map(|ft| ft.id) == Some(touch.id) {
-                                        let ft = i.fallback_touch.take().unwrap();
-                                        if !ft.scrolled {
-                                            let pt = point_clamped(&u, size, lx, ly).unwrap_or(ft.down);
-                                            i.keyboard.tap(pt);
-                                            send_move(&event_tx, &u, pt);
-                                            send_mouse_button(&event_tx, &u, pt, 0, true);
-                                            send_mouse_button(&event_tx, &u, pt, 0, false);
-                                        }
-                                    }
-                                }
-                                winit::event::TouchPhase::Cancelled => {
-                                    if i.fallback_touch.map(|ft| ft.id) == Some(touch.id) {
-                                        i.fallback_touch = None;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    return EventResult::PreventDefault;
                 }
                 winit::event::WindowEvent::CursorMoved { position, .. } => {
                     if native::is_touch_synthesized_mouse() {
@@ -1800,7 +1929,7 @@ impl Panel {
                     && last_upload_at
                         .lock()
                         .expect("last upload mutex")
-                        .is_some_and(|at| at.elapsed() < Duration::from_millis(32))
+                        .is_some_and(|at| at.elapsed() < Duration::from_millis(20))
                 {
                     return;
                 }
@@ -1867,7 +1996,53 @@ impl Panel {
                 }
             })
             .map_err(|e| e.to_string())?;
-        show_session(&ui)?;
+        show_session(&ui, target_monitor.clone())?;
+        let drain_native_touches = {
+            let weak = ui.as_weak();
+            let input = input.clone();
+            let tx = tx.clone();
+            let touch_move_timer = touch_move_timer.clone();
+            let info = info.clone();
+            let queue = touch_queue.clone();
+            let closed = closed.clone();
+            Rc::new(move || {
+                if closed.get() {
+                    return;
+                }
+                let Some(u) = weak.upgrade() else { return };
+                loop {
+                    let ev = queue.lock().expect("touch queue mutex").pop_front();
+                    let Some(ev) = ev else { break };
+                    let phase = match ev.phase {
+                        native::NativeTouchPhase::Started => winit::event::TouchPhase::Started,
+                        native::NativeTouchPhase::Moved => winit::event::TouchPhase::Moved,
+                        native::NativeTouchPhase::Ended => winit::event::TouchPhase::Ended,
+                        native::NativeTouchPhase::Cancelled => winit::event::TouchPhase::Cancelled,
+                    };
+                    let scale = if ev.scale > 0.1 { ev.scale } else { u.window().scale_factor() as f64 };
+                    let (lx, ly) = (ev.phys_x / scale, ev.phys_y / scale);
+                    let _ = process_touch_event(
+                        &u,
+                        &input,
+                        &tx,
+                        &touch_move_timer,
+                        None,
+                        &info,
+                        ev.id,
+                        phase,
+                        lx,
+                        ly,
+                        true,
+                    );
+                }
+            })
+        };
+        let touch_wake_pending = Arc::new(AtomicBool::new(false));
+        let timer_touch_wake_pending = touch_wake_pending.clone();
+        let timer_touch_hwnd = touch_hwnd.clone();
+        let timer_drain_touches = drain_native_touches.clone();
+        let timer_touch_queue = touch_queue.clone();
+        let timer_target_monitor = target_monitor.clone();
         let timer = Timer::default();
         let weak = ui.as_weak();
         let timer_info = info.clone();
@@ -1886,9 +2061,14 @@ impl Panel {
         let mut phase = Phase::Connecting;
         let mut last_state = None::<u32>;
         let mut last_path = "unknown".to_owned();
+        let mut last_ui_path = String::new();
+        let mut last_ui_network = String::new();
+        let mut last_duration_sec = u64::MAX;
         let mut last_rtt = None::<f64>;
         let mut last_fps = None::<f64>;
         let mut last_health = 0i32;
+        let mut last_ui_health = -1i32;
+        let mut cached_stats: Option<viewer::Stats> = None;
         let mut next_health_sample = Instant::now() + Duration::from_secs(10);
         let start = Instant::now();
         let mut fixture_sent = false;
@@ -1901,14 +2081,42 @@ impl Panel {
             }
             let u = weak.unwrap();
             if display_tx.is_some() {
-                let result = match session_monitor(&u) {
-                    Ok(size) => native::decorate(&u).map(|_| {
+                let result = match session_monitor(&u, timer_target_monitor.as_ref()) {
+                    Ok((w, h, dpi)) => native::decorate(&u).map(|_| {
                         let hwnd = native::hwnd(&u);
+                        let hwnd_key = hwnd.0 as isize;
+                        timer_touch_hwnd.set(hwnd_key);
+                        let drain_rc: Rc<dyn Fn()> = drain_native_touches.clone();
+                        NATIVE_TOUCH_DRAINS.with(|map| {
+                            map.borrow_mut().insert(hwnd_key, drain_rc);
+                        });
+                        let pending_for_wake = timer_touch_wake_pending.clone();
+                        let closed_for_wake = timer_closed_signal.clone();
+                        let wake: native::NativeTouchWake = Arc::new(move || {
+                            if closed_for_wake.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if !pending_for_wake.swap(true, Ordering::AcqRel) {
+                                let p = pending_for_wake.clone();
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    p.store(false, Ordering::Release);
+                                    NATIVE_TOUCH_DRAINS.with(|map| {
+                                        if let Some(f) = map.borrow().get(&hwnd_key).cloned() {
+                                            f();
+                                        }
+                                    });
+                                });
+                            }
+                        });
                         native::set_ime_enabled(hwnd, u.get_text_open());
-                        let hook = native::PointerCancelHook::install(hwnd);
+                        let hook = native::PointerCancelHook::install(
+                            hwnd,
+                            timer_touch_queue.clone(),
+                            Some(wake),
+                        );
                         *timer_cancel_flags.borrow_mut() = Some(hook.flags());
                         *timer_cancel_hook.borrow_mut() = Some(hook);
-                        (size.width, size.height)
+                        (w, h, dpi)
                     }),
                     Err(_) if start.elapsed() < Duration::from_secs(3) => return,
                     Err(error) => Err(error),
@@ -1919,6 +2127,7 @@ impl Panel {
                     return;
                 }
             }
+            timer_drain_touches();
             let flags = timer_cancel_flags
                 .borrow()
                 .as_ref()
@@ -2021,15 +2230,24 @@ impl Panel {
                 }
             }
             timer_drain();
-            let stats = shared.stats.lock().expect("stats mutex").clone();
-            if let Some(stats) = stats.as_ref() {
-                last_rtt = Some(stats.rtt);
-                last_fps = Some(stats.fps);
-                u.set_path(stats.path.clone().into());
-                u.set_network(network_summary(stats.rtt, stats.fps).into());
-                if stats.relayed && last_path != "relay" {
-                    last_path = "relay".to_owned();
-                    queue_viewer_log(&timer_logger, "VIEWER_RELAY_READY", match phase { Phase::Connecting => "connecting", Phase::Connected => "connected", Phase::Reconnecting => "reconnecting", Phase::Failed => "failed", Phase::Ended => "ended" }, &last_path, last_health, last_rtt, last_fps, false, timer_retry.borrow().attempt(), "relay_ready");
+            if shared.stats_dirty.swap(false, Ordering::AcqRel) {
+                cached_stats = shared.stats.lock().expect("stats mutex").clone();
+                if let Some(stats) = cached_stats.as_ref() {
+                    last_rtt = Some(stats.rtt);
+                    last_fps = Some(stats.fps);
+                    if stats.path != last_ui_path {
+                        last_ui_path = stats.path.clone();
+                        u.set_path(stats.path.clone().into());
+                    }
+                    let net_text = network_summary(stats.rtt, stats.fps);
+                    if net_text != last_ui_network {
+                        last_ui_network = net_text.clone();
+                        u.set_network(net_text.into());
+                    }
+                    if stats.relayed && last_path != "relay" {
+                        last_path = "relay".to_owned();
+                        queue_viewer_log(&timer_logger, "VIEWER_RELAY_READY", match phase { Phase::Connecting => "connecting", Phase::Connected => "connected", Phase::Reconnecting => "reconnecting", Phase::Failed => "failed", Phase::Ended => "ended" }, &last_path, last_health, last_rtt, last_fps, false, timer_retry.borrow().attempt(), "relay_ready");
+                    }
                 }
             }
             {
@@ -2064,7 +2282,7 @@ impl Panel {
             let reconnect = sessioninfo::reconnect_visible(phase, frozen) || timer_retry.borrow().pending();
             let network_health = if reconnect || phase == Phase::Reconnecting || frozen {
                 2
-            } else if let Some(stats) = stats.as_ref() {
+            } else if let Some(stats) = cached_stats.as_ref() {
                 if stats.rtt >= 160. || stats.fps < 12. {
                     2
                 } else if stats.rtt >= 80. || stats.fps < 25. {
@@ -2075,7 +2293,10 @@ impl Panel {
             } else {
                 0
             };
-            u.set_network_health(network_health);
+            if network_health != last_ui_health {
+                last_ui_health = network_health;
+                u.set_network_health(network_health);
+            }
             let phase_label = match phase { Phase::Connecting => "connecting", Phase::Connected => "connected", Phase::Reconnecting => "reconnecting", Phase::Failed => "failed", Phase::Ended => "ended" };
             if network_health != last_health {
                 if network_health == 1 || network_health == 2 {
@@ -2117,7 +2338,10 @@ impl Panel {
               let result=std::fs::write(report,serde_json::to_vec_pretty(&value).expect("fixture JSON"));if let Err(e)=result{u.set_status(e.to_string().into());}if let Ok(pixels)=u.window().take_snapshot(){if let Err(e)=crate::save_png(&report.with_file_name("session.png"),pixels){u.set_status(e.into());}}if let Err(e)=native::whole_window(&u,&report.with_file_name("whole-session.png")){u.set_status(e.into());}
             }timer_closed.set(true);timer_closed_signal.store(true, Ordering::Release);u.hide().expect("fixture session ended");return;}
             let elapsed = start.elapsed().as_secs();
-            u.set_duration(format!("{:02}:{:02}", elapsed / 60, elapsed % 60).into());
+            if elapsed != last_duration_sec {
+                last_duration_sec = elapsed;
+                u.set_duration(format!("{:02}:{:02}", elapsed / 60, elapsed % 60).into());
+            }
             let messages = std::mem::take(&mut *shared.wire.lock().expect("wire mutex"));
             for raw in messages {
                 let result = {
@@ -2162,6 +2386,7 @@ impl Panel {
             closed_signal,
             clip_tx,
             cancel_hook,
+            touch_hwnd,
             manager: Some(manager),
             diagnostics,
             _high_res_timer: high_res_timer,
@@ -2182,6 +2407,12 @@ impl Drop for Panel {
         }
         self.timer.stop();
         self.cancel_hook.borrow_mut().take();
+        let hwnd_key = self.touch_hwnd.get();
+        if hwnd_key != 0 {
+            NATIVE_TOUCH_DRAINS.with(|map| {
+                map.borrow_mut().remove(&hwnd_key);
+            });
+        }
         if let Some(manager) = self.manager.take() {
             manager.shared.clear_frame_wake();
             manager.finish();
@@ -2382,17 +2613,18 @@ mod tests {
             .with_winit_event_loop_builder(builder)
             .select().unwrap();
         let ui = SessionWindow::new().unwrap();
-        show_session(&ui).unwrap();
+        show_session(&ui, None).unwrap();
         let window = ui.as_weak();
         Timer::single_shot(Duration::from_millis(600), move || {
             let u = window.unwrap();
-            let detected = session_monitor(&u).unwrap();
+            let detected = session_monitor(&u, None).unwrap();
             u.window().with_winit_window(|w| {
                 let monitor = w.current_monitor().unwrap();
                 println!("client {:?}, monitor {:?}", w.inner_size(), monitor.size());
                 assert!(w.fullscreen().is_some());
                 assert_eq!(w.inner_size(), monitor.size());
-                assert_eq!(detected, monitor.size());
+                let expected_dpi = (monitor.scale_factor() * 100.0).round().clamp(100.0, 500.0) as u32;
+                assert_eq!(detected, (monitor.size().width, monitor.size().height, expected_dpi));
                 assert_eq!(w.inner_position().unwrap(), monitor.position());
             }).unwrap();
             assert_eq!(u.get_bar_height(), 0.);

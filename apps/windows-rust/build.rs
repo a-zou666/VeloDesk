@@ -123,9 +123,31 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={file}");
     }
+    let manifest = out.join("rdpplus.manifest");
+    fs::write(
+        &manifest,
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="1.0.0.0" name="VeloDesk.Viewer" type="win32"/>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>
+"#,
+    )
+    .unwrap();
+    let manifest_path = manifest.display().to_string().replace('\\', "/").replace("//?/", "");
     let rc = out.join("rdpplus.rc");
     let res = out.join("rdpplus.res");
-    fs::write(&rc,format!("1 ICON \"{icon}\"\n1 VERSIONINFO\n FILEVERSION {numeric_version}\n PRODUCTVERSION {numeric_version}\n FILETYPE 1\n BEGIN\n BLOCK \"StringFileInfo\"\n BEGIN\n BLOCK \"040904b0\"\n BEGIN\n VALUE \"FileDescription\", \"VeloDesk\"\n VALUE \"FileVersion\", \"{}\"\n VALUE \"ProductName\", \"VeloDesk\"\n VALUE \"ProductVersion\", \"{}\"\n END\n END\n BLOCK \"VarFileInfo\"\n BEGIN\n VALUE \"Translation\", 0x409, 1200\n END\n END\n",version.trim(),version.trim())).unwrap();
+    fs::write(&rc,format!("1 ICON \"{icon}\"\n1 24 \"{manifest_path}\"\n1 VERSIONINFO\n FILEVERSION {numeric_version}\n PRODUCTVERSION {numeric_version}\n FILETYPE 1\n BEGIN\n BLOCK \"StringFileInfo\"\n BEGIN\n BLOCK \"040904b0\"\n BEGIN\n VALUE \"FileDescription\", \"VeloDesk\"\n VALUE \"FileVersion\", \"{}\"\n VALUE \"ProductName\", \"VeloDesk\"\n VALUE \"ProductVersion\", \"{}\"\n END\n END\n BLOCK \"VarFileInfo\"\n BEGIN\n VALUE \"Translation\", 0x409, 1200\n END\n END\n",version.trim(),version.trim())).unwrap();
     assert!(
         Command::new("rc.exe")
             .arg("/nologo")

@@ -277,8 +277,10 @@ class TouchInjector {
     radius_ = contact_radius(g);
   }
 
-  POINTER_FLAGS touch_flags(uint16_t id, POINTER_FLAGS flags) const {
-    if (primary_id_ && *primary_id_ == id) flags |= POINTER_FLAG_PRIMARY;
+  POINTER_FLAGS touch_flags(uint16_t /*id*/, POINTER_FLAGS flags) const {
+    // InjectTouchInput treats POINTER_FLAG_PRIMARY as output-only and rejects
+    // frames that set it with ERROR_INVALID_PARAMETER (87). Windows assigns
+    // primary status automatically to the first contact in the sequence.
     return flags;
   }
 
@@ -291,14 +293,16 @@ class TouchInjector {
     info.pointerInfo.ptPixelLocation.x = px;
     info.pointerInfo.ptPixelLocation.y = py;
     info.touchFlags = TOUCH_FLAG_NONE;
-    info.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
+    const bool lifting = (flags & POINTER_FLAG_UP) != 0;
+    info.touchMask = lifting ? TOUCH_MASK_CONTACTAREA
+                             : (TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE);
     info.rcContact = RECT{px - radius, py - radius, px + radius, py + radius};
-    info.orientation = 90;
-    info.pressure = 32000;
+    info.orientation = lifting ? 0 : 90;
+    info.pressure = lifting ? 0 : 32000;
     return info;
   }
 
-  /** Keep the contact rect on the digitizer; a Surface never reports past its bezel. */
+  /** Keep the contact rect on the digitizer with a non-empty span. */
   POINTER_TOUCH_INFO bounded_touch(uint32_t win_id, int32_t px, int32_t py,
                                    POINTER_FLAGS flags, int radius) const {
     auto info = make_touch(win_id, px, py, flags, radius);
@@ -306,8 +310,14 @@ class TouchInjector {
     info.rcContact.top = std::max<LONG>(info.rcContact.top, native_top_);
     info.rcContact.right = std::min<LONG>(info.rcContact.right, native_right_);
     info.rcContact.bottom = std::min<LONG>(info.rcContact.bottom, native_bottom_);
-    if (info.rcContact.right < info.rcContact.left) info.rcContact.right = info.rcContact.left;
-    if (info.rcContact.bottom < info.rcContact.top) info.rcContact.bottom = info.rcContact.top;
+    if (info.rcContact.right <= info.rcContact.left) {
+      if (info.rcContact.left > native_left_) info.rcContact.left = info.rcContact.right - 1;
+      else if (info.rcContact.right < native_right_) info.rcContact.right = info.rcContact.left + 1;
+    }
+    if (info.rcContact.bottom <= info.rcContact.top) {
+      if (info.rcContact.top > native_top_) info.rcContact.top = info.rcContact.bottom - 1;
+      else if (info.rcContact.bottom < native_bottom_) info.rcContact.bottom = info.rcContact.top + 1;
+    }
     return info;
   }
 
