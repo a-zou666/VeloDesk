@@ -8,6 +8,7 @@
 #include "rdpplus/rdpt/control.hpp"
 #include "mf_decoder.hpp"
 #include "api/video/encoded_image.h"
+#include <algorithm>
 #include <condition_variable>
 #include <cmath>
 #include <deque>
@@ -21,13 +22,15 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
   struct Relay { std::vector<rdpplus::rdpt::Candidate> entries; std::string username, password; };
   struct Hooks {
     std::function<bool(const std::string&)> send;              // control text on the RDPT channel
-    std::function<void(const webrtc::VideoFrame&)> frame;      // decode thread
+    std::function<void(const webrtc::VideoFrame&)> frame;      // decode thread (I420 fallback)
+    std::function<void(uint32_t, uint32_t, int64_t, std::vector<uint8_t>)> rgba_frame;  // direct NV12->ABGR on decode thread
     std::function<void(const std::string&)> event;             // diagnostics line
   };
   enum class State { offered, probing, starting, active, stopped };
-  RdptViewer(Relay relay, Hooks hooks)
+  RdptViewer(Relay relay, Hooks hooks, std::shared_ptr<viewer_mf::MetricsWindow> metrics = nullptr)
       : relay_(std::move(relay)), hooks_(std::move(hooks)),
-        key_(random_key()), session_(random_session()), link_(key_, rdpplus::rdpt::to_host, rdpplus::rdpt::to_client), receiver_(session_) {
+        key_(random_key()), session_(random_session()), link_(key_, rdpplus::rdpt::to_host, rdpplus::rdpt::to_client),
+        mf_decoder_(std::move(metrics)), receiver_(session_) {
     std::random_device rd;
     for (auto& b : token_) b = uint8_t(rd());
   }
@@ -39,7 +42,7 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
   void begin() {
     started_ms_ = ms();
     if (!use_relay()) { stop("no_relay", false); return; }
-    if (!link_.open([this](const uint8_t* p, size_t n) { on_packet(p, n); })) { stop("socket", true); return; }
+    if (!link_.open_ex([this](const uint8_t* p, size_t n, bool recovered) { on_packet(p, n, recovered); })) { stop("socket", true); return; }
     if (!link_.set_relay(relay_.entries, token_, rdpplus::rdpt::relay_client, relay_.username, relay_.password)) { stop("no_relay", false); return; }
     running_ = true;
     rdpplus::rdpt::Offer offer;offer.key=key_;offer.session=session_;offer.rfi=true;offer.prio=true;offer.t1=true;offer.deliv=true;offer.swfec=true;offer.hevc=viewer_mf::Decoder::hevc_available();offer.relay_token=token_;offer.relays=relay_.entries;
@@ -178,7 +181,7 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
     std::lock_guard lock(rx_mutex_);
     s << "RDPT_SAMPLE path=" << link_.path_kind() << " relay=" << (!use_relay() ? "-" : link_.relay_refused() ? "refused" : link_.relay_bound() ? (link_.relay_peer_bound() ? "ready" : "bound") : "binding")
       << " rtt_ms=" << int(link_.rtt_ms()) << " packets=" << packets_ << " lost=" << lost_ << " recovered=" << receiver_.recovered_shards()
-      << " dropped=" << receiver_.dropped_frames() << " t1_drops=" << receiver_.t1_dropped() << " swfec_rec=" << link_.swfec_recovered() << " codec=" << (codec_locked_hevc_ ? "hevc" : "h264") << " queue_ms=" << delay_.value() << " frames=" << frames_.load() << " decode_errors=" << decode_errors_.load();
+      << " dropped=" << receiver_.dropped_frames() << " t1_drops=" << receiver_.t1_dropped() << " t1_q_drops=" << t1_queue_drops_.load() << " swfec_rec=" << link_.swfec_recovered() << " codec=" << (codec_locked_hevc_ ? "hevc" : "h264") << " queue_ms=" << delay_.value() << " frames=" << frames_.load() << " decode_errors=" << decode_errors_.load();
     return s.str();
   }
 
@@ -203,37 +206,73 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
     for (char c : t) { if (out.size() >= 32) break; if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') out += c; }
     return out.empty() ? "unknown" : out;
   }
-  void on_packet(const uint8_t* p, size_t n) {
+  struct QueuedFrame {
+    rdpplus::rdpt::Frame frame;
+    int64_t enqueued_us = 0;
+    bool droppable = false;
+  };
+  static constexpr int64_t kSoftBackpressureUs = 70000;   // 70 ms: shed confirmed T1 frames first
+  static constexpr int64_t kHardBackpressureUs = 180000;  // 180 ms: unrecoverable backlog -> IDR reset
+  static constexpr size_t kMaxDecodeQueue = 24;           // memory safety cap
+
+  void on_packet(const uint8_t* p, size_t n, bool recovered = false) {
     std::vector<rdpplus::rdpt::Frame> done;
     {
       std::lock_guard lock(rx_mutex_);
       ++packets_; bytes_ += n + rdpplus::rdpt::envelope_overhead + 48;
-      if (auto h = rdpplus::rdpt::decode_shard(p, n)) {
-        delay_.arrival(rdpplus::rdpt::link_now_us() / 1000, h->capture_ms);
-        receiver_.set_queue_delay_ms(delay_.value());
-        const int64_t arrival = rdpplus::rdpt::link_now_us() / 1000;
-        if (jitter_initialized_) {
-          const double transit_delta = double((arrival - last_arrival_ms_) - (h->capture_ms - last_capture_ms_));
-          jitter_ms_ += (std::abs(transit_delta) - jitter_ms_) / 16.0;
-        } else jitter_initialized_ = true;
-        last_arrival_ms_ = arrival; last_capture_ms_ = h->capture_ms;
-        receiver_.set_jitter_ms(jitter_ms_);
+      const int64_t now_us = rdpplus::rdpt::link_now_us();
+      if (auto h = rdpplus::rdpt::decode_shard(p, n); h && h->session == session_) {
+        if (!recovered) {
+          const int64_t arrival = now_us / 1000;
+          delay_.arrival(arrival, h->capture_ms);
+          receiver_.set_queue_delay_ms(delay_.value());
+          if (jitter_initialized_) {
+            const double transit_delta = double((arrival - last_arrival_ms_) - (h->capture_ms - last_capture_ms_));
+            jitter_ms_ += (std::abs(transit_delta) - jitter_ms_) / 16.0;
+          } else jitter_initialized_ = true;
+          last_arrival_ms_ = arrival; last_capture_ms_ = h->capture_ms;
+          receiver_.set_jitter_ms(jitter_ms_);
+        }
       }
-      done = receiver_.on_packet(rdpplus::rdpt::link_now_us(), p, n);
+      done = receiver_.on_packet(now_us, p, n, !recovered);
+      // Enqueue while holding rx_mutex_ so on_packet() and feedback_loop() cannot reorder frames.
+      if (!done.empty()) queue_locked(std::move(done), now_us);
     }
-    if (!done.empty()) queue(std::move(done));
   }
-  void queue(std::vector<rdpplus::rdpt::Frame> frames) {
-    std::lock_guard lock(decode_mutex_);
+  // Caller must hold rx_mutex_.
+  void queue_locked(std::vector<rdpplus::rdpt::Frame> frames, int64_t now_us) {
+    std::vector<QueuedFrame> batch;
+    batch.reserve(frames.size());
     for (auto& f : frames) {
-      if (waiting_key_ && !f.key) continue;
-      // A new IDR supersedes every undecoded frame, even at queue capacity.
-      if (f.key) decode_queue_.clear();
-      waiting_key_ = false;
-      decode_queue_.push_back(std::move(f));
+      const bool droppable = f.droppable && !f.key && !f.recovery;
+      batch.push_back(QueuedFrame{std::move(f), now_us, droppable});
     }
-    // The decoder fell behind: show the newest picture instead of a growing delay.
-    if (decode_queue_.size() > 6) { decode_queue_.clear(); waiting_key_ = true; key_wanted_ = true; }
+    std::lock_guard lock(decode_mutex_);
+    for (auto& qf : batch) {
+      if (waiting_key_ && !qf.frame.key) continue;
+      // A new IDR supersedes every undecoded frame before it, even at queue capacity.
+      if (qf.frame.key) decode_queue_.clear();
+      waiting_key_ = false;
+      decode_queue_.push_back(std::move(qf));
+    }
+    // Soft backpressure (~70 ms): shed confirmed droppable (T1) frames that are themselves aged enough.
+    while (!decode_queue_.empty() && now_us - decode_queue_.front().enqueued_us >= kSoftBackpressureUs) {
+      auto drop_it = std::find_if(decode_queue_.begin(), decode_queue_.end(),
+          [now_us](const QueuedFrame& q) {
+            return q.droppable && !q.frame.key && !q.frame.recovery &&
+                   now_us - q.enqueued_us >= kSoftBackpressureUs;
+          });
+      if (drop_it == decode_queue_.end()) break;
+      decode_queue_.erase(drop_it);
+      t1_queue_drops_.fetch_add(1, std::memory_order_relaxed);
+    }
+    // Hard reset only when unrecoverable backlog exceeds ~180 ms or memory safety cap (24 frames).
+    if (!decode_queue_.empty() &&
+        (now_us - decode_queue_.front().enqueued_us >= kHardBackpressureUs || decode_queue_.size() > kMaxDecodeQueue)) {
+      decode_queue_.clear();
+      waiting_key_ = true;
+      key_wanted_ = true;
+    }
     decode_cv_.notify_one();
   }
   void feedback_loop() {
@@ -249,16 +288,31 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
           receiver_.set_rtt_ms(link_.rtt_ms());
           receiver_.set_queue_delay_ms(delay_.value());
           freed = receiver_.poll(now_us);
+          if (!freed.empty()) queue_locked(std::move(freed), now_us);
           fb = receiver_.feedback(now_us);
           fb.delay_ms = delay_.value();
           lost_ += fb.lost;
         }
-        if (!freed.empty()) queue(std::move(freed));
         link_.send_now(rdpplus::rdpt::encode_feedback(fb));
         // Repairs are only asked for while something is missing; otherwise a light heartbeat.
         next = now_us + (fb.nacks.empty() && !fb.key_request && !fb.ref_invalid ? 30000 : 10000);
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  }
+  void configure_decoder() {
+    mf_decoder_.Configure(webrtc::VideoDecoder::Settings());
+    if (hooks_.rgba_frame) {
+      mf_decoder_.RegisterDecodeCompleteCallback(nullptr);
+      mf_decoder_.set_rgba_callback([this](uint32_t width, uint32_t height, uint32_t, int64_t timestamp_us, std::vector<uint8_t> rgba) {
+        frames_++;
+        last_frame_ms_ = ms();
+        hooks_.rgba_frame(width, height, timestamp_us, std::move(rgba));
+        first_shown_ = true;
+      });
+    } else {
+      mf_decoder_.set_rgba_callback(nullptr);
+      mf_decoder_.RegisterDecodeCompleteCallback(this);
     }
   }
   void decode_loop() {
@@ -271,11 +325,20 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
         std::unique_lock lock(decode_mutex_);
         decode_cv_.wait_for(lock, std::chrono::milliseconds(50), [&] { return !running_ || !decode_queue_.empty(); });
         if (!running_ || decode_queue_.empty()) continue;
-        f = std::move(decode_queue_.front()); decode_queue_.pop_front();
+        const int64_t now_us = rdpplus::rdpt::link_now_us();
+        while (decode_queue_.size() > 1 &&
+               decode_queue_.front().droppable &&
+               !decode_queue_.front().frame.key &&
+               !decode_queue_.front().frame.recovery &&
+               now_us - decode_queue_.front().enqueued_us >= kSoftBackpressureUs) {
+          decode_queue_.pop_front();
+          t1_queue_drops_.fetch_add(1, std::memory_order_relaxed);
+        }
+        f = std::move(decode_queue_.front().frame); decode_queue_.pop_front();
       }
       auto vh = rdpplus::rdpt::decode_video_header(f.data.data(), f.data.size());
       if (!vh || f.data.size() <= rdpplus::rdpt::video_header_size || vh->codec != (codec_locked_hevc_ ? 1 : 0)) continue;
-      if (!configured) { mf_decoder_.Configure(webrtc::VideoDecoder::Settings()); mf_decoder_.RegisterDecodeCompleteCallback(this); configured = true; }
+      if (!configured) { configure_decoder(); configured = true; }
       webrtc::EncodedImage image;
       image.SetEncodedData(webrtc::EncodedImageBuffer::Create(f.data.data() + rdpplus::rdpt::video_header_size, f.data.size() - rdpplus::rdpt::video_header_size));
       timestamp += 1500;  // 90 kHz at 60 fps; only uniqueness matters to the decoder
@@ -288,7 +351,7 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
         { std::lock_guard lock(decode_mutex_); decode_queue_.clear(); waiting_key_ = true; }
         key_wanted_ = true;
         if (++errors >= 3) { decoder_failed_ = true; }
-        mf_decoder_.Release(); mf_decoder_.Configure(webrtc::VideoDecoder::Settings()); mf_decoder_.RegisterDecodeCompleteCallback(this);
+        mf_decoder_.Release(); configure_decoder();
       } else if (vh->key) errors = 0;
     }
     mf_decoder_.Release();
@@ -327,8 +390,9 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
   int64_t last_arrival_ms_ = 0, last_capture_ms_ = 0;
   double jitter_ms_ = 0;
   uint64_t packets_ = 0, lost_ = 0;
+  std::atomic<uint64_t> t1_queue_drops_{0};
   std::mutex decode_mutex_;
   std::condition_variable decode_cv_;
-  std::deque<rdpplus::rdpt::Frame> decode_queue_;
+  std::deque<QueuedFrame> decode_queue_;
   bool waiting_key_ = false;
 };

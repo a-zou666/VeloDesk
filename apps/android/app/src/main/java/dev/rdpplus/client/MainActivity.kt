@@ -19,6 +19,44 @@ import android.widget.*
 import java.util.concurrent.atomic.AtomicBoolean
 import org.webrtc.SurfaceViewRenderer
 
+enum class ButtonSource { FLOATING, TOUCHPAD_TAP, DRAG_LOCK, DIRECT_FALLBACK, PHYSICAL }
+
+/** Per-button ownership tracking for left (0), right (1), and middle (2) mouse buttons. */
+internal class MouseButtonOwnership {
+    private val owners = Array(3) { mutableSetOf<ButtonSource>() }
+
+    /** Adds [source] to button [index]. Returns true only when the first owner is added (send wire DOWN). */
+    fun press(index: Int, source: ButtonSource): Boolean {
+        if (index !in owners.indices) return true
+        val set = owners[index]
+        val wasEmpty = set.isEmpty()
+        set.add(source)
+        return wasEmpty
+    }
+
+    /** Removes [source] from button [index]. Returns true only when the last owner is removed (send wire UP). */
+    fun release(index: Int, source: ButtonSource): Boolean {
+        if (index !in owners.indices) return true
+        val set = owners[index]
+        if (!set.remove(source)) return false
+        return set.isEmpty()
+    }
+
+    /** Returns true when a tap from [source] does not conflict with an existing button hold. */
+    fun canTap(index: Int, source: ButtonSource): Boolean {
+        if (index !in owners.indices) return true
+        return owners[index].isEmpty()
+    }
+
+    fun isHeld(index: Int): Boolean = index in owners.indices && owners[index].isNotEmpty()
+
+    fun isHeldBy(index: Int, source: ButtonSource): Boolean = index in owners.indices && source in owners[index]
+
+    fun clear() {
+        owners.forEach { it.clear() }
+    }
+}
+
 class MainActivity : Activity(), InputManager.InputDeviceListener {
     private val diagnosticUploadInProgress = AtomicBoolean(false)
     private val main = Handler(Looper.getMainLooper())
@@ -30,6 +68,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     private var quality = QualityTiers.DEFAULT
     private var previousQuality: String? = null
     private var autoCapture = true
+    private var drawerSuspendedCapture = false
     private var landscape = true
     private var clipboardSync:SharedClipboard?=null
     private var audioEnabled=true
@@ -57,8 +96,9 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             fallbackLongPressed = true
             directTapEligible = false
             locate(directTapDownX, directTapDownY)
-            button(1, true); button(1, false)
-            inputSurface.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            if (buttonTap(1, ButtonSource.DIRECT_FALLBACK)) {
+                inputSurface.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            }
         }
     }
     private var touchDragging = false
@@ -117,6 +157,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     private var x = 0f
     private var y = 0f
     private var mouseButtons = 0
+    private val buttonOwnership = MouseButtonOwnership()
     private var wheelX = 0f
     private var wheelY = 0f
     // Any message from the host proves the path is alive, not only pongs.
@@ -189,11 +230,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                     if (silent > 4500 && !silenceReleased) {
                         silenceReleased = true
                         connectionDiagnostics?.event("HEARTBEAT_STALL release")
-                        // Reset queued moves before RELEASE_ALL so send() does not flush stale deltas.
-                        pointerMoves.reset(); main.removeCallbacks(pointerMoveTick)
-                        relativeMoves.reset(); main.removeCallbacks(relativeMoveTick)
-                        send(Wire.RELEASE_ALL)
-                        heldKeys.clear(); mouseButtons = 0; touchDragging = false; directTouch.clear(); clearPendingTouchMove(); updateWinButton()
+                        releaseAllInput(sendReleaseAll = true)
                     } else if (silent <= 4500) silenceReleased = false
                     send(Wire.PING, Wire.payload(8).putLong(android.os.SystemClock.elapsedRealtime()).array())
                     main.postDelayed(this, 1000)
@@ -222,7 +259,19 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         ui.camera.setOnClickListener { toggleCamera() }
         ui.switchCam.setOnClickListener { switchCameraFacing() }
         ui.clipboard.setOnClickListener {clipboardEnabled=!clipboardEnabled;session?.setClipboardEnabled(clipboardEnabled);if(clipboardEnabled)clipboardSync?.start() else clipboardSync?.stop();ui.clipboard.text=if(clipboardEnabled)"剪贴板：开" else "剪贴板：关"}
-        ui.capture.setOnClickListener { if(captureRequested || surfaceCapture()) { autoCapture=false;releaseCapture() } else { autoCapture=true;ui.showTools(false);capture() } }
+        ui.capture.setOnClickListener {
+            if (captureActiveOrSuspended()) {
+                autoCapture = false
+                drawerSuspendedCapture = false
+                releaseCapture()
+                if (epoch != 0L) ui.message("鼠标已释放 · 可继续触摸操作，或重新捕获鼠标")
+            } else {
+                autoCapture = true
+                drawerSuspendedCapture = false
+                ui.showTools(false)
+                capture()
+            }
+        }
         ui.fullscreen.setOnClickListener { setFullscreen(!fullscreen) }
         val displayPrefs=getSharedPreferences("connection",MODE_PRIVATE)
         desktopTransform.mode=DesktopDisplayMode.valueOf(displayPrefs.getString("desktopDisplayMode",DesktopDisplayMode.FIT.name)!!)
@@ -259,7 +308,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             override fun onDoubleTap(e:MotionEvent):Boolean { desktopTransform.reset();layoutDesktop();drawCursor();return true }
             override fun onSingleTapConfirmed(e:MotionEvent):Boolean {
                 if(epoch!=0L && !zoomViewing && !touchpadMode && geometry().contains(e.x,e.y)) {
-                    locate(e.x,e.y);button(0,true);button(0,false)
+                    locate(e.x,e.y);buttonTap(0, ButtonSource.DIRECT_FALLBACK)
                 };return true
             }
         })
@@ -329,31 +378,53 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         ui.mouseLeft.setOnClickListener {
             if (epoch != 0L) {
                 surface.requestFocus()
-                if (touchDragging) { touchDragging=false; ui.selected(ui.drag,false) } else button(0, true)
-                button(0, false)
+                if (touchDragging) {
+                    touchDragging = false; ui.selected(ui.drag, false)
+                    button(0, false, ButtonSource.DRAG_LOCK)
+                } else {
+                    buttonTap(0, ButtonSource.TOUCHPAD_TAP)
+                }
             }
+        }
+        ui.onDrawerOpened = {
+            if (surfaceCapture() || captureRequested || immersive) {
+                drawerSuspendedCapture = true
+                releaseCapture(preserveDrawerSuspension = true)
+            } else {
+                releaseAllInput(sendReleaseAll = true)
+            }
+            syncCaptureButton()
         }
         ui.onTouchpadLeftChanged = { down ->
             if (epoch != 0L) {
                 surface.requestFocus()
                 if (down) {
-                    if (touchDragging) { touchDragging = false; ui.selected(ui.drag, false) }
-                    button(0, true)
+                    button(0, true, ButtonSource.FLOATING)
+                    if (touchDragging) {
+                        touchDragging = false; ui.selected(ui.drag, false)
+                        button(0, false, ButtonSource.DRAG_LOCK)
+                    }
                 } else {
-                    button(0, false)
+                    button(0, false, ButtonSource.FLOATING)
                 }
             }
         }
         ui.onTouchpadRightChanged = { down ->
             if (epoch != 0L) {
                 surface.requestFocus()
-                button(1, down)
+                button(1, down, ButtonSource.FLOATING)
+            }
+        }
+        ui.onTouchpadMiddleChanged = { down ->
+            if (epoch != 0L) {
+                surface.requestFocus()
+                button(2, down, ButtonSource.FLOATING)
             }
         }
         ui.onTouchpadMiddleClick = {
             if (epoch != 0L) {
                 surface.requestFocus()
-                button(2, true); button(2, false)
+                buttonTap(2, ButtonSource.FLOATING)
             }
         }
         ui.onTouchpadWheelDelta = { delta ->
@@ -365,13 +436,15 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         ui.floatingMouseToggle.setOnClickListener {
             val next = !ui.isFloatingMouseEnabled()
             ui.setFloatingMouseEnabled(next)
-            ui.message(if (next) "悬浮鼠标已开启 · 左/右键与中间滚轮可拖动位置" else "悬浮鼠标已收起")
+            ui.message(if (next) "悬浮鼠标按钮已开启" else "悬浮鼠标按钮已隐藏")
             ui.showTools(false)
         }
         ui.mouseRight.setOnClickListener { ui.rightClick.performClick() }
         ui.mouseDrag.setOnClickListener { ui.drag.performClick() }
         ui.touchMode.setOnClickListener {
-            releaseCapture(); cancelDirectTouch(); touchpadMode = !touchpadMode; ui.setTouchMode(touchpadMode)
+            exitRelativeMode("mode-switch")
+            releaseAllInput(sendReleaseAll = true, cancelCapture = true)
+            touchpadMode = !touchpadMode; ui.setTouchMode(touchpadMode)
             if (!touchpadMode && !ui.hasHardwareMouse() && ::cursor.isInitialized) { cursor.visible = false; drawCursor() }
             if (!touchpadMode && epoch != 0L) {
                 ui.hint(if (touchSupported)
@@ -379,10 +452,10 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                     else "直接触摸：点击或拖动；双指捏合缩放")
             }
         }
-        ui.rightClick.setOnClickListener { if (epoch != 0L) { surface.requestFocus(); button(1,true); button(1,false) } }
+        ui.rightClick.setOnClickListener { if (epoch != 0L) { surface.requestFocus(); buttonTap(1, ButtonSource.TOUCHPAD_TAP) } }
         ui.drag.setOnClickListener {
             if (epoch != 0L) {
-                surface.requestFocus(); touchDragging = !touchDragging; button(0,touchDragging)
+                surface.requestFocus(); touchDragging = !touchDragging; button(0, touchDragging, ButtonSource.DRAG_LOCK)
                 ui.selected(ui.drag,touchDragging)
                 ui.message(if (touchDragging) "拖动已开启 · 移动光标后，再点“拖动”松开" else "拖动已结束")
             }
@@ -477,13 +550,15 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         gestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent) = true
             override fun onSingleTapUp(e: MotionEvent): Boolean {
-                if (!touchMoved && !touchMulti && !touchDragging) { button(0,true); button(0,false) }
+                if (!touchMoved && !touchMulti && !touchDragging) { buttonTap(0, ButtonSource.TOUCHPAD_TAP) }
                 return true
             }
             override fun onLongPress(e: MotionEvent) {
                 if (epoch != 0L && !touchMoved && !touchMulti && !touchDragging) {
                     touchMoved = true
-                    button(1,true); button(1,false); surface.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    if (buttonTap(1, ButtonSource.TOUCHPAD_TAP)) {
+                        surface.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    }
                 }
             }
         })
@@ -585,6 +660,10 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     }
     private fun leaveSession(reason:String) { disconnect(reason);finish() }
     private fun surfaceCapture() = ::surface.isInitialized && surface.hasPointerCapture()
+    private fun captureActiveOrSuspended() = surfaceCapture() || captureRequested || immersive || drawerSuspendedCapture
+    private fun syncCaptureButton() {
+        if (::ui.isInitialized) ui.setCapture(captureActiveOrSuspended())
+    }
     private fun openPhoneKeyboard(auto: Boolean) {
         if (!::ui.isInitialized || !textSupported || hardwareKeyboard) return
         if (!auto) imeController.onManualKeyboardToggle(true)
@@ -746,7 +825,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             phoneKeyboardOpen -> closePhoneKeyboard()
             ui.keyboardShown() -> { releaseCapture(); ui.showKeyboard(false) }
             ui.mouseShown() -> { releaseCapture(); ui.showMouse(false) }
-            epoch != 0L && !ui.toolsShown() -> { releaseCapture(); ui.showTools(true) }
+            epoch != 0L && !ui.toolsShown() -> ui.showTools(true)
             epoch != 0L -> {
                 releaseCapture()
                 ThemedDialogs.showMessage(
@@ -817,7 +896,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             MotionEvent.ACTION_POINTER_DOWN -> {
                 touchContacts.changedPointers(count);cancelTouchGesture()
                 scrollDiagnostics.begin(event.eventTime,touchScroll.mode.label);scrollDiagnostics.touch(count)
-                if(touchDragging){button(0,false);touchDragging=false}
+                if(touchDragging){touchDragging=false;ui.selected(ui.drag,false);button(0,false,ButtonSource.DRAG_LOCK)}
                 resetScrollTracker()
                 touchLastX=cx;touchLastY=cy
             }
@@ -887,7 +966,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             directTapEligible = false
         }
         if(!viewingGesture) {
-            if(directTouchActive){button(0,false);directTouchActive=false}
+            if(directTouchActive){button(0,false,ButtonSource.DIRECT_FALLBACK);directTouchActive=false}
             cancelDirectTouch();cancelTouchGesture();stopTouchScroll();viewingGesture=true
         }
         viewTaps.onTouchEvent(event);viewScale.onTouchEvent(event)
@@ -976,11 +1055,14 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 systemMouseVisible=!hasCapture;absoluteMouseOwnsPosition=false
                 immersive = hasCapture && epoch != 0L
                 syncRelativeMode("capture=$hasCapture")
-                if (hasCapture) warnAbsoluteMouse()
+                if (hasCapture) {
+                    drawerSuspendedCapture = false
+                    warnAbsoluteMouse()
+                }
                 if (!hasCapture) { captureRequested = false; releaseKeys() }
-                ui.setCapture(immersive)
+                syncCaptureButton()
                 drawCursor()
-                if (epoch != 0L) ui.message(if (immersive)
+                if (epoch != 0L && !drawerSuspendedCapture) ui.message(if (immersive)
                     "鼠标已捕获 · 点击“释放鼠标”或 Ctrl+Alt+Backspace 退出"
                     else "鼠标已释放 · 可继续触摸操作，或重新捕获鼠标")
             }
@@ -1053,20 +1135,33 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) finishDirectTap(event)
                 if (event.actionMasked == MotionEvent.ACTION_DOWN) {
                     directTouchActive = geometry().contains(event.x, event.y)
-                    if (directTouchActive) main.postDelayed(fallbackLongPress, ViewConfiguration.getLongPressTimeout().toLong())
+                    if (directTouchActive) {
+                        touchLastX = event.x; touchLastY = event.y
+                        locate(event.x, event.y)
+                        main.postDelayed(fallbackLongPress, ViewConfiguration.getLongPressTimeout().toLong())
+                    }
                 }
                 if (!directTouchActive) return@setOnTouchListener true
-                locate(event.x,event.y)
                 when (event.actionMasked) {
                     MotionEvent.ACTION_MOVE -> {
+                        val dx = event.x - touchLastX
+                        val dy = event.y - touchLastY
                         if (directTapEligible && kotlin.math.hypot((event.x-directTapDownX).toDouble(),(event.y-directTapDownY).toDouble()) >= ViewConfiguration.get(this).scaledTouchSlop) {
-                            directTapEligible=false; fallbackDragging=true; main.removeCallbacks(fallbackLongPress); button(0,true)
+                            directTapEligible=false; fallbackDragging=true; main.removeCallbacks(fallbackLongPress)
+                            locate(directTapDownX, directTapDownY)
                         }
-                        if (fallbackDragging) move()
+                        if (fallbackDragging) {
+                            // Natural touch scrolling instead of left-button text selection drag.
+                            val wx = (-dx * 3f).toInt().coerceIn(-12000, 12000)
+                            val wy = (dy * 3f).toInt().coerceIn(-12000, 12000)
+                            if (wx != 0 || wy != 0) emitScroll(TouchpadScroll.Delta(wx, wy))
+                        }
+                        touchLastX = event.x; touchLastY = event.y
                     }
                     MotionEvent.ACTION_UP -> {
-                        if (fallbackDragging) button(0,false)
-                        else if (!fallbackLongPressed && directTapEligible && event.eventTime-directTapDownAt < 450L) { button(0,true); button(0,false) }
+                        if (!fallbackDragging && !fallbackLongPressed && directTapEligible && event.eventTime-directTapDownAt < 450L) {
+                            locate(event.x, event.y); buttonTap(0, ButtonSource.DIRECT_FALLBACK)
+                        }
                         finishDirectTap(event);directTouchActive=false;fallbackDragging=false
                     }
                 };true
@@ -1106,6 +1201,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     }
     private fun capture() {
         if (epoch == 0L) return
+        drawerSuspendedCapture = false
         releaseKeys()
         captureRequested = true;surface.requestFocus();surface.requestPointerCapture()
         ui.message("正在捕获鼠标…")
@@ -1113,12 +1209,14 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         main.postDelayed({
             if (epoch != 0L && surface === requestedSurface && captureRequested && !surface.hasPointerCapture()) {
                 captureRequested = false
+                syncCaptureButton()
                 ui.message("未检测到可捕获的鼠标，可使用触控板或直接触摸。")
             }
         }, 1000)
     }
-    private fun releaseCapture() {
-        exitRelativeMode("release");releaseKeys();immersive=false;captureRequested=false;ui.setCapture(false)
+    private fun releaseCapture(preserveDrawerSuspension: Boolean = false) {
+        if (!preserveDrawerSuspension) drawerSuspendedCapture = false
+        exitRelativeMode("release");releaseKeys();immersive=false;captureRequested=false;syncCaptureButton()
         if (::surface.isInitialized) surface.releasePointerCapture()
     }
     private fun syncRelativeMode(reason: String) {
@@ -1173,16 +1271,41 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     private fun key(scan: Int, down: Boolean, repeat: Boolean): Boolean =
         send(Wire.KEY,Wire.payload(4).putShort(scan.toShort()).put(if(down) 1.toByte() else 0).put(if(repeat) 1.toByte() else 0).array())
     private fun releaseKeys() {
-        cancelTouchGesture()
-        // Reset queued moves before RELEASE_ALL so send() does not flush stale deltas.
-        pointerMoves.reset();main.removeCallbacks(pointerMoveTick)
-        relativeMoves.reset();main.removeCallbacks(relativeMoveTick)
-        if (epoch != 0L) send(Wire.RELEASE_ALL)
-        mouseButtons=0;wheelX=0f;wheelY=0f;heldKeys.clear();touchDragging=false;updateWinButton()
-        directTouchActive=false
-        directTouch.clear()
-        clearPendingTouchMove()
-        if (::ui.isInitialized) { ui.selected(ui.drag,false); ui.keyboardPanel.clearModifiers() }
+        releaseAllInput(sendReleaseAll = true)
+    }
+    private var releasingInput = false
+    private fun releaseAllInput(sendReleaseAll: Boolean = true, cancelCapture: Boolean = false) {
+        if (releasingInput) return
+        releasingInput = true
+        try {
+            cancelTouchGesture()
+            // Reset queued moves before RELEASE_ALL so send() does not flush stale deltas.
+            pointerMoves.reset();main.removeCallbacks(pointerMoveTick)
+            relativeMoves.reset();main.removeCallbacks(relativeMoveTick)
+            main.removeCallbacks(fallbackLongPress); directTapEligible = false; fallbackDragging = false; fallbackLongPressed = false
+            directTouchActive=false
+            val cancelTouch = directTouch.cancelPayload()
+            directTouch.clear()
+            clearPendingTouchMove()
+            if (cancelTouch != null && epoch != 0L) send(Wire.TOUCH, cancelTouch)
+            if (sendReleaseAll && epoch != 0L) send(Wire.RELEASE_ALL)
+            buttonOwnership.clear()
+            mouseButtons=0;wheelX=0f;wheelY=0f;heldKeys.clear();touchDragging=false;updateWinButton()
+            if (::ui.isInitialized) {
+                ui.clearFloatingMouseButtons(sendReleases = false)
+                ui.cancelActiveTouches()
+                ui.selected(ui.drag,false)
+                ui.keyboardPanel.clearModifiers()
+            }
+            if (cancelCapture) {
+                drawerSuspendedCapture = false
+                immersive = false; captureRequested = false
+                syncCaptureButton()
+                if (::surface.isInitialized) surface.releasePointerCapture()
+            }
+        } finally {
+            releasingInput = false
+        }
     }
     private fun flushTouchMove() {
         val p = pendingTouchMove ?: return
@@ -1229,9 +1352,18 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         if (!touchpadMode && !ui.hasHardwareMouse()) cursor.visible=false
         drawCursor()
     }
-    private fun button(index: Int, down: Boolean) {
-        if (send(Wire.BUTTON,Wire.payload(10).putInt(x.toInt()).putInt(y.toInt()).put(index.toByte()).put(if(down) 1.toByte() else 0).array())) latestMove=sequence
+    private fun button(index: Int, down: Boolean, source: ButtonSource) {
+        val shouldSend = if (down) buttonOwnership.press(index, source) else buttonOwnership.release(index, source)
+        if (shouldSend) {
+            if (send(Wire.BUTTON,Wire.payload(10).putInt(x.toInt()).putInt(y.toInt()).put(index.toByte()).put(if(down) 1.toByte() else 0).array())) latestMove=sequence
+        }
         if (index==0 && !down && ui.keyboardOcclusion>0) { keyboardAnchorY=y; layoutDesktop(); drawCursor() }
+    }
+    private fun buttonTap(index: Int, source: ButtonSource): Boolean {
+        if (!buttonOwnership.canTap(index, source)) return false
+        button(index, true, source)
+        button(index, false, source)
+        return true
     }
     private fun mouse(event: MotionEvent, captured: Boolean, entry: String): Boolean {
         if (epoch == 0L) return false
@@ -1290,7 +1422,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
             if(moving && (relativeDx!=0f||relativeDy!=0f) && relativeMoves.offer(relativeDx,relativeDy)) scheduleRelativeMove()
         } else if ((x.toInt()!=oldX.toInt() || y.toInt()!=oldY.toInt()) && moving) move()
         val changes=MouseButtons.changes(mouseButtons,event.buttonState)
-        changes.forEach { button(it.index,it.down) }
+        changes.forEach { button(it.index,it.down,ButtonSource.PHYSICAL) }
         mouseButtons=event.buttonState
         if (event.actionMasked==MotionEvent.ACTION_SCROLL) {
             wheelX+=event.getAxisValue(MotionEvent.AXIS_HSCROLL)*120f
@@ -1304,7 +1436,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         if(epoch==0L || !PointerRouting.isMouseSource(event.source))return false
         val state=if(event.actionMasked==MotionEvent.ACTION_CANCEL)0 else event.buttonState
         val changes=MouseButtons.sideChanges(mouseButtons,state)
-        changes.forEach { button(it.index,it.down) }
+        changes.forEach { button(it.index,it.down,ButtonSource.PHYSICAL) }
         if(epoch!=0L)mouseButtons=MouseButtons.withSideState(mouseButtons,state)
         return changes.isNotEmpty()&&epoch!=0L
     }
@@ -1542,7 +1674,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         landscape=newConfig.orientation==Configuration.ORIENTATION_LANDSCAPE;ui.setLandscape(landscape)
         viewport.post { layoutDesktop(); drawCursor();maybeCapture() }
     }
-    override fun onPause() { cancelDirectTouch();releaseCapture();super.onPause() }
+    override fun onPause() { exitRelativeMode("release"); releaseAllInput(sendReleaseAll = true, cancelCapture = true); super.onPause() }
     override fun onInputDeviceAdded(deviceId: Int) { refreshHardware();main.postDelayed({maybeCapture()},200) }
     override fun onInputDeviceChanged(deviceId: Int) { refreshHardware();main.postDelayed({maybeCapture()},200) }
     override fun onInputDeviceRemoved(deviceId: Int) { releaseCapture();refreshHardware() }
@@ -1601,16 +1733,16 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         absoluteMouseOwnsPosition=false;systemMouseVisible=false
         val old=session
         if (epoch != 0L) old?.send(Wire.RELEASE_ALL,epoch,sequence+1)
-        session=null;epoch=0;sequence=0;immersive=false;captureRequested=false;mouseButtons=0
+        session=null;epoch=0;sequence=0;immersive=false;captureRequested=false;drawerSuspendedCapture=false
         micEnabled=false;cameraEnabled=false;updateAvControls()
         viewingGesture=false;zoomViewing=false;desktopTransform.reset();ui.selected(ui.zoomView,false)
         keyOnce.clear()
         clipboardSync?.stop();clipboardSync=null
-        textSupported=false; touchSupported=false; imeController.reset(); directTouch.clear(); clearPendingTouchMove(); closePhoneKeyboard(manual = false)
+        textSupported=false; touchSupported=false; imeController.reset()
+        releaseAllInput(sendReleaseAll = false)
+        closePhoneKeyboard(manual = false)
         cursorSubscribed=false;cursorImages.clear();pointerIconCache=null
         if (::cursor.isInitialized) cursor.setImage(null)
-        wheelX=0f;wheelY=0f;heldKeys.clear();touchDragging=false;updateWinButton()
-        if (::ui.isInitialized) ui.selected(ui.drag,false)
         main.removeCallbacks(heartbeat)
         lowLatency.exit()
         if (::surface.isInitialized) surface.releasePointerCapture()

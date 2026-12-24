@@ -44,10 +44,168 @@ impl Drop for HighResTimer {
         }
     }
 }
+pub fn is_touch_synthesized_mouse() -> bool {
+    // MSDN MI_WP_SIGNATURE (0xFF515700) marks mouse messages synthesized from touch/pen input.
+    unsafe { ((GetMessageExtraInfo().0 as usize) & 0xFFFF_FF00) == 0xFF51_5700 }
+}
 pub fn set_ime_enabled(hwnd: HWND, enabled: bool) {
     unsafe {
         // IACE_DEFAULT (0x0010) restores the default IME context; 0 detaches IME cleanly.
         let _ = ImmAssociateContextEx(hwnd, 0, if enabled { 0x0010 } else { 0 });
+    }
+}
+pub fn touch_keyboard(hwnd: HWND) -> windows::core::Result<windows::UI::ViewManagement::InputPane> {
+    use windows::{UI::ViewManagement::InputPane, Win32::System::WinRT::IInputPaneInterop};
+    let interop = windows::core::factory::<InputPane, IInputPaneInterop>()?;
+    unsafe { interop.GetForWindow(hwnd) }
+}
+pub const FLAG_POINTER_CANCEL: u8 = 1 << 0;
+pub const FLAG_APP_DEACTIVATE: u8 = 1 << 1;
+static NEXT_CANCEL_HOOK_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+struct CancelHookEntry {
+    prev_wndproc: isize,
+    cancel_flags: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    generation: u64,
+    detached: bool,
+}
+static CANCEL_HOOKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<isize, CancelHookEntry>>,
+> = std::sync::OnceLock::new();
+fn cancel_hooks() -> &'static std::sync::Mutex<std::collections::HashMap<isize, CancelHookEntry>> {
+    CANCEL_HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+unsafe extern "system" fn pointer_cancel_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    const WM_POINTERCAPTURECHANGED_MSG: u32 = 0x024C;
+    const WM_CANCELMODE_MSG: u32 = 0x001F;
+    const WM_ACTIVATEAPP_MSG: u32 = 0x001C;
+    const WM_NCDESTROY_MSG: u32 = 0x0082;
+    let key = hwnd.0 as isize;
+    let (prev, flags) = if msg == WM_NCDESTROY_MSG {
+        match cancel_hooks().lock() {
+            Ok(mut map) => match map.remove(&key) {
+                Some(entry) => (entry.prev_wndproc, None),
+                None => (0, None),
+            },
+            Err(_) => (0, None),
+        }
+    } else {
+        match cancel_hooks().lock() {
+            Ok(map) => match map.get(&key) {
+                Some(entry) => (
+                    entry.prev_wndproc,
+                    if entry.detached {
+                        None
+                    } else {
+                        Some(entry.cancel_flags.clone())
+                    },
+                ),
+                None => (0, None),
+            },
+            Err(_) => (0, None),
+        }
+    };
+    if msg == WM_NCDESTROY_MSG && prev != 0 {
+        let new_proc = pointer_cancel_wndproc as *const () as usize as isize;
+        let current = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
+        if current == new_proc {
+            unsafe {
+                let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, prev);
+            }
+        }
+    } else if let Some(flags) = flags {
+        let bits = match msg {
+            WM_POINTERCAPTURECHANGED_MSG | WM_CANCELMODE_MSG => FLAG_POINTER_CANCEL,
+            WM_ACTIVATEAPP_MSG if wparam.0 == 0 => FLAG_APP_DEACTIVATE,
+            _ => 0,
+        };
+        if bits != 0 {
+            flags.fetch_or(bits, std::sync::atomic::Ordering::Release);
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+    if prev != 0 {
+        let prev_fn: WNDPROC = unsafe { std::mem::transmute(prev) };
+        unsafe { CallWindowProcW(prev_fn, hwnd, msg, wparam, lparam) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
+pub struct PointerCancelHook {
+    hwnd: HWND,
+    flags: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    generation: u64,
+}
+impl PointerCancelHook {
+    pub fn install(hwnd: HWND) -> Self {
+        let flags = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let generation = NEXT_CANCEL_HOOK_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let key = hwnd.0 as isize;
+        let new_proc = pointer_cancel_wndproc as *const () as usize as isize;
+        {
+            let mut map = cancel_hooks().lock().expect("cancel hooks mutex");
+            if let Some(existing) = map.get_mut(&key) {
+                existing.cancel_flags = flags.clone();
+                existing.generation = generation;
+                existing.detached = false;
+                return Self { hwnd, flags, generation };
+            }
+        }
+        let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, new_proc) };
+        if prev != 0 && prev != new_proc {
+            let mut map = cancel_hooks().lock().expect("cancel hooks mutex");
+            map.insert(
+                key,
+                CancelHookEntry {
+                    prev_wndproc: prev,
+                    cancel_flags: flags.clone(),
+                    generation,
+                    detached: false,
+                },
+            );
+        }
+        Self { hwnd, flags, generation }
+    }
+    pub fn flags(&self) -> std::sync::Arc<std::sync::atomic::AtomicU8> {
+        self.flags.clone()
+    }
+}
+impl Drop for PointerCancelHook {
+    fn drop(&mut self) {
+        let key = self.hwnd.0 as isize;
+        let new_proc = pointer_cancel_wndproc as *const () as usize as isize;
+        let restore_prev = {
+            let Ok(mut map) = cancel_hooks().lock() else {
+                return;
+            };
+            let Some(entry) = map.get_mut(&key) else {
+                return;
+            };
+            if entry.generation != self.generation {
+                return;
+            }
+            let current = unsafe { GetWindowLongPtrW(self.hwnd, GWLP_WNDPROC) };
+            if current == new_proc && entry.prev_wndproc != 0 {
+                map.remove(&key).map(|entry| entry.prev_wndproc)
+            } else {
+                entry.detached = true;
+                None
+            }
+        };
+        if let Some(prev) = restore_prev {
+            let current = unsafe { GetWindowLongPtrW(self.hwnd, GWLP_WNDPROC) };
+            if current == new_proc {
+                unsafe {
+                    let _ = SetWindowLongPtrW(self.hwnd, GWLP_WNDPROC, prev);
+                }
+            }
+        }
     }
 }
 #[link(name = "bcrypt")]

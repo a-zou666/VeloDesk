@@ -102,6 +102,12 @@ class Sender {
     queued_bytes_ = queued_bytes;
   }
   void discard_pending_frames() { frames_.clear(); }
+  // Account for transport-level wire bytes sent outside Sender (e.g. UdpLink SWFEC parity)
+  // so encoder_budget_bps() stays aligned with total paced wire bytes.
+  void record_external_wire(int64_t now_us, size_t wire_bytes) {
+    if (wire_bytes == 0) return;
+    record_cost(now_us, 0, wire_bytes);
+  }
   uint32_t encoder_budget_bps(int64_t now_us, uint32_t pacing_bps) const {
     // Account for actual rounding to whole shards, key-frame protection, headers and
     // reactive repairs. The nominal cost covers startup and a sudden increase in loss.
@@ -234,7 +240,7 @@ class Sender {
       auto it = frames_.find(nack.frame);
       if (it == frames_.end()) continue;
       auto& st = it->second;
-      if (st.droppable && (skip_pframe_repairs || l > 0.10 || now_us > st.capture_us + 25000)) continue;
+      if (st.droppable && (nack.block == whole_frame || skip_pframe_repairs || l > 0.10 || now_us > st.capture_us + 25000)) continue;
       if (skip_pframe_repairs && !st.key && !st.recovery) continue;
       if (now_us > st.capture_us + horizon_us + (st.key || st.recovery ? queue_delay_us : 0)) continue;  // would arrive after the receiver gave up
       if (l > 0.50 && !st.key && !st.recovery) continue;  // extreme loss: save bandwidth for key/recovery frames

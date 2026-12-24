@@ -45,16 +45,16 @@ private fun Activity.drawerSectionTitle(text: String): LinearLayout {
     return LinearLayout(host).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(chromeDp(2), chromeDp(13), 0, chromeDp(7))
+        setPadding(chromeDp(2), chromeDp(12), 0, chromeDp(7))
         addView(View(host).apply {
-            background = UiTheme.shape(host, UiTheme.brand, 2)
+            background = UiTheme.shape(host, android.graphics.Color.rgb(47, 124, 246), 2)
         }, LinearLayout.LayoutParams(chromeDp(3), chromeDp(11)).apply { rightMargin = chromeDp(7) })
         addView(TextView(host).apply {
             this.text = text
-            textSize = 10.5f
-            setTextColor(UiTheme.muted)
+            textSize = 11f
+            setTextColor(android.graphics.Color.argb(190, 184, 196, 214))
             includeFontPadding = false
-            letterSpacing = .1f
+            letterSpacing = .06f
         })
     }
 }
@@ -65,15 +65,17 @@ private fun Activity.buildDrawerSections(
 ): LinearLayout {
     val column = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(chromeDp(16), 0, chromeDp(16), chromeDp(12))
+        setPadding(chromeDp(14), 0, chromeDp(14), chromeDp(12))
     }
-    val gap = chromeDp(8)
+    val gap = chromeDp(7)
+    val screenWidthDp = (resources.displayMetrics.widthPixels / resources.displayMetrics.density).toInt()
+    val cols = if (screenWidthDp < 380 || resources.configuration.fontScale > 1.2f) 2 else 3
     sections.forEachIndexed { sectionIndex, (title, buttons) ->
-        val visible = buttons.filter { it.visibility != View.GONE }
+        val visible = buttons.filter { it.visibility != View.GONE || it in fullWidthExtras }
         if (visible.isEmpty()) return@forEachIndexed
         if (sectionIndex > 0) {
-            column.addView(View(this).apply { setBackgroundColor(UiTheme.line) },
-                LinearLayout.LayoutParams(-1, maxOf(1, chromeDp(1))).apply { topMargin = chromeDp(12) })
+            column.addView(View(this).apply { setBackgroundColor(android.graphics.Color.argb(34, 255, 255, 255)) },
+                LinearLayout.LayoutParams(-1, maxOf(1, chromeDp(1))).apply { topMargin = chromeDp(11) })
         }
         column.addView(drawerSectionTitle(title))
 
@@ -86,22 +88,26 @@ private fun Activity.buildDrawerSections(
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            val first = normal[i]
-            val second = normal.getOrNull(i + 1)
-            row.addView(first, LinearLayout.LayoutParams(0, chromeDp(44), 1f).apply {
-                if (second != null) rightMargin = gap
-            })
-            if (second != null) {
-                row.addView(second, LinearLayout.LayoutParams(0, chromeDp(44), 1f))
+            for (c in 0 until cols) {
+                val btn = normal.getOrNull(i + c)
+                if (btn != null) {
+                    row.addView(btn, LinearLayout.LayoutParams(0, chromeDp(42), 1f).apply {
+                        if (c < cols - 1) rightMargin = gap
+                    })
+                } else {
+                    row.addView(View(this), LinearLayout.LayoutParams(0, chromeDp(42), 1f).apply {
+                        if (c < cols - 1) rightMargin = gap
+                    })
+                }
             }
             column.addView(row, LinearLayout.LayoutParams(-1, -2).apply {
                 if (i > 0) topMargin = gap
             })
-            i += 2
+            i += cols
         }
 
         for (extra in extras) {
-            column.addView(extra, LinearLayout.LayoutParams(-1, chromeDp(42)).apply {
+            column.addView(extra, LinearLayout.LayoutParams(-1, chromeDp(40)).apply {
                 topMargin = gap
             })
         }

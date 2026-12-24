@@ -169,9 +169,17 @@ impl Shared {
     pub fn set_frame_wake(&self, f: impl Fn() + Send + Sync + 'static) {
         *self.frame_wake.lock().expect("frame wake mutex") = Some(Arc::new(f));
     }
+    pub fn clear_frame_wake(&self) {
+        *self.frame_wake.lock().expect("frame wake mutex") = None;
+        self.frame.lock().expect("frame mutex").take();
+        self.clear_frame_wake_pending();
+    }
     pub fn clear_frame_wake_pending(&self) {
         self.frame_wake_pending
             .store(false, std::sync::atomic::Ordering::Release);
+    }
+    pub fn has_pending_frame(&self) -> bool {
+        self.frame.lock().expect("frame mutex").is_some()
     }
 }
 unsafe fn shared<'a>(u: *mut c_void) -> &'a Shared {

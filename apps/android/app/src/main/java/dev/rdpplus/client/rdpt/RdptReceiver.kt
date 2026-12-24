@@ -36,7 +36,14 @@ internal class RdptReceiver(private val session: Long) {
         private fun wrapDiff(a: Long, b: Long): Long = (a - b).toInt().toLong()
         private fun wrapBefore(a: Long, b: Long): Boolean = wrapDiff(a, b) < 0
     }
-    class Frame(val id: Long, val key: Boolean, val data: ByteArray, val captureMs: Long, val recovery: Boolean = false)
+    class Frame(
+        val id: Long,
+        val key: Boolean,
+        val data: ByteArray,
+        val captureMs: Long,
+        val recovery: Boolean = false,
+        val droppable: Boolean = false
+    )
     private class Block(val k: Int) { var shards: Array<ByteArray?>? = arrayOfNulls(ReedSolomon.MAX_SHARDS); var count = 0; var done = false; var data: Array<ByteArray>? = null }
     private class Pending(val size: Long, val layout: RdptWire.Layout, val key: Boolean, val recovery: Boolean, val droppable: Boolean, val captureMs: Long, val firstUs: Long) {
         var lastUs = firstUs; var done = false; var data: ByteArray? = null
@@ -208,7 +215,7 @@ internal class RdptReceiver(private val session: Long) {
                         continue
                     }
                     if (pf.key || pf.recovery) { keyNeeded = false; recoveryNeeded = false; recoveryRequestedAt = 0L }
-                    out.add(Frame(next, pf.key, pf.data!!, pf.captureMs, pf.recovery)); deliveredAny = true; lastDelivered = next; drop(next); continue
+                    out.add(Frame(next, pf.key, pf.data!!, pf.captureMs, pf.recovery, pf.droppable)); deliveredAny = true; lastDelivered = next; drop(next); continue
                 }
                 val newer = frames.higherEntry(next)
                 if (pf.droppable && newer != null && (nowUs-pf.firstUs >= 25_000L || (newer.value.done && nowUs-pf.firstUs >= 12_000L))) { t1Dropped++; droppedFrames++; drop(next); continue }

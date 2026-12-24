@@ -16,7 +16,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
         mpsc::{self, SyncSender},
     },
     time::{Duration, Instant},
@@ -130,11 +130,75 @@ fn network_summary(rtt: f64, fps: f64) -> String {
     format!("{rtt} · {fps}")
 }
 
+enum ClipWork {
+    SetRemote(String),
+    MarkKnown(String),
+    Stop,
+}
+
+enum ClipEvent {
+    LocalChanged(String),
+    RemoteError(String),
+}
+
+fn spawn_clipboard_worker(
+    enabled: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+) -> (mpsc::Sender<ClipWork>, mpsc::Receiver<ClipEvent>) {
+    let (work_tx, work_rx) = mpsc::channel::<ClipWork>();
+    let (ev_tx, ev_rx) = mpsc::channel::<ClipEvent>();
+    let _ = std::thread::Builder::new()
+        .name("clipboard-worker".into())
+        .spawn(move || {
+            let mut last_clipboard = String::new();
+            loop {
+                match work_rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(ClipWork::SetRemote(text)) => {
+                        match clipboard_win::set_clipboard_string(&text) {
+                            Ok(()) => {
+                                last_clipboard =
+                                    clipboard_win::get_clipboard_string().unwrap_or(text);
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(ClipEvent::RemoteError(format!(
+                                    "接收剪贴板失败：{e}"
+                                )));
+                            }
+                        }
+                    }
+                    Ok(ClipWork::MarkKnown(text)) => {
+                        last_clipboard = text;
+                    }
+                    Ok(ClipWork::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if closed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if !enabled.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        if let Ok(text) = clipboard_win::get_clipboard_string() {
+                            if text != last_clipboard {
+                                last_clipboard = text.clone();
+                                if !text.contains('\0') && text.encode_utf16().count() <= 32768 {
+                                    let _ = ev_tx.send(ClipEvent::LocalChanged(text));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    (work_tx, ev_rx)
+}
+
 pub struct Panel {
     ui: SessionWindow,
     timer: Timer,
     closed: Rc<Cell<bool>>,
     closed_signal: Arc<AtomicBool>,
+    clip_tx: Option<mpsc::Sender<ClipWork>>,
+    cancel_hook: Rc<RefCell<Option<native::PointerCancelHook>>>,
     manager: Option<Manager>,
     diagnostics: crate::diagnostics::Upload,
     _high_res_timer: native::HighResTimer,
@@ -170,6 +234,290 @@ fn send_move(tx: &mpsc::Sender<Command>, ui: &SessionWindow, (x, y): (i32, i32))
     send(tx, Command::Wire(viewer::wire(2, &p)), ui);
 }
 
+const TOUCH_UPDATE: u8 = 0;
+const TOUCH_DOWN: u8 = 1;
+const TOUCH_UP: u8 = 2;
+const TOUCH_CANCEL: u8 = 3;
+const MAX_TOUCH_CONTACTS: usize = 10;
+const CAPABILITY_TEXT_EDITABLE: u64 = 256;
+
+#[derive(Default)]
+struct TouchTracker {
+    active: BTreeMap<u64, (u16, i32, i32)>,
+}
+
+impl TouchTracker {
+    fn is_empty(&self) -> bool {
+        self.active.is_empty()
+    }
+
+    fn contains(&self, raw_id: u64) -> bool {
+        self.active.contains_key(&raw_id)
+    }
+
+    fn last_pos(&self, raw_id: u64) -> Option<(i32, i32)> {
+        self.active.get(&raw_id).map(|&(_, x, y)| (x, y))
+    }
+
+    fn alloc_id(&self) -> Option<u16> {
+        (1..=MAX_TOUCH_CONTACTS as u16)
+            .find(|cand| !self.active.values().any(|&(id, _, _)| id == *cand))
+    }
+
+    fn clamp(size: (u32, u32), x: i32, y: i32) -> Option<(i32, i32)> {
+        if size.0 == 0 || size.1 == 0 {
+            return None;
+        }
+        let max_x = size.0.saturating_sub(1).min(i32::MAX as u32) as i32;
+        let max_y = size.1.saturating_sub(1).min(i32::MAX as u32) as i32;
+        Some((x.clamp(0, max_x), y.clamp(0, max_y)))
+    }
+
+    fn encode_frame(entries: &[(u16, u8, i32, i32)]) -> Option<Vec<u8>> {
+        if entries.is_empty() || entries.len() > MAX_TOUCH_CONTACTS {
+            return None;
+        }
+        let mut out = Vec::with_capacity(1 + entries.len() * 12);
+        out.push(entries.len() as u8);
+        for &(id, state, x, y) in entries {
+            out.extend_from_slice(&id.to_le_bytes());
+            out.push(state);
+            out.push(0); // reserved: must be 0
+            out.extend_from_slice(&x.to_le_bytes());
+            out.extend_from_slice(&y.to_le_bytes());
+        }
+        Some(out)
+    }
+
+    fn update(
+        &mut self,
+        raw_id: u64,
+        state: u8,
+        x: i32,
+        y: i32,
+        size: (u32, u32),
+    ) -> Option<Vec<u8>> {
+        let (cx, cy) = Self::clamp(size, x, y)?;
+        match state {
+            TOUCH_DOWN => {
+                if let Some(entry) = self.active.get_mut(&raw_id) {
+                    entry.1 = cx;
+                    entry.2 = cy;
+                } else {
+                    let wire_id = self.alloc_id()?;
+                    self.active.insert(raw_id, (wire_id, cx, cy));
+                }
+            }
+            TOUCH_UPDATE => {
+                let entry = self.active.get_mut(&raw_id)?;
+                if entry.1 == cx && entry.2 == cy {
+                    return None;
+                }
+                entry.1 = cx;
+                entry.2 = cy;
+            }
+            TOUCH_UP | TOUCH_CANCEL => {
+                let entry = self.active.get_mut(&raw_id)?;
+                entry.1 = cx;
+                entry.2 = cy;
+            }
+            _ => return None,
+        }
+
+        let mut frame = Vec::with_capacity(self.active.len());
+        for (&k, &(wire_id, px, py)) in &self.active {
+            let s = if k == raw_id { state } else { TOUCH_UPDATE };
+            frame.push((wire_id, s, px, py));
+        }
+        if state == TOUCH_UP || state == TOUCH_CANCEL {
+            self.active.remove(&raw_id);
+        }
+        Self::encode_frame(&frame)
+    }
+
+    fn cancel_all(&mut self) -> Option<Vec<u8>> {
+        if self.active.is_empty() {
+            return None;
+        }
+        let frame: Vec<(u16, u8, i32, i32)> = self
+            .active
+            .values()
+            .map(|&(id, x, y)| (id, TOUCH_CANCEL, x, y))
+            .collect();
+        self.active.clear();
+        Self::encode_frame(&frame)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TouchRoute {
+    LocalUi,
+    Native,
+    MouseFallback,
+    Ignored,
+}
+
+#[derive(Clone, Copy)]
+struct FallbackTouch {
+    id: u64,
+    down: (i32, i32),
+    last: (i32, i32),
+    scrolled: bool,
+}
+
+#[derive(Default)]
+struct TouchKeyboard {
+    finger: Option<(u64, f64, f64)>,
+    pending: Option<Instant>,
+    editable: Option<bool>,
+    last_applied_seq: u64,
+    tap_baseline_seq: u64,
+    anchor: Option<(i32, i32)>,
+    pane: Option<windows::UI::ViewManagement::InputPane>,
+    opened: Option<Instant>,
+    next_check: Option<Instant>,
+    visible: bool,
+}
+
+fn keyboard_lift(y: f32, top: f32, height: f32) -> f32 {
+    (y + 56.0 - top).clamp(0.0, (height - top).max(0.0))
+}
+
+impl TouchKeyboard {
+    fn contact(&mut self, id: u64, state: u8, x: f64, y: f64, first: bool) -> bool {
+        if state == TOUCH_DOWN {
+            self.pending = None;
+            self.finger = first.then_some((id, x, y));
+            return false;
+        }
+        let Some((finger, sx, sy)) = self.finger else { return false };
+        if id != finger || state == TOUCH_CANCEL || (x - sx).hypot(y - sy) > 12.0 {
+            self.finger = None;
+            return false;
+        }
+        if state == TOUCH_UP {
+            self.finger = None;
+            return true;
+        }
+        false
+    }
+
+    fn tap(&mut self, pt: (i32, i32)) {
+        self.anchor = Some(pt);
+        self.pending = Some(Instant::now());
+        self.editable = None;
+        self.tap_baseline_seq = self.last_applied_seq;
+    }
+
+    fn on_cursor(&mut self, applied: u64, text_editable: bool) {
+        self.last_applied_seq = applied;
+        if self.pending.is_some() && applied > self.tap_baseline_seq {
+            self.editable = Some(text_editable);
+        }
+    }
+
+    fn decision(&mut self, now: Instant) -> Option<bool> {
+        let age = now.duration_since(self.pending?);
+        // Allow the host's asynchronous UI Automation focus check to settle.
+        if age > Duration::from_secs(3) {
+            self.pending = None;
+            return None;
+        }
+        let editable = self.editable?;
+        if age < Duration::from_millis(if editable { 150 } else { 450 }) {
+            return None;
+        }
+        self.pending = None;
+        Some(editable)
+    }
+
+    fn close(&mut self, ui: &SessionWindow, hide: bool) {
+        if let Some(pane) = self.pane.take() {
+            if hide {
+                match pane.TryHide() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let already_closed = matches!(
+                            pane.OccludedRect(),
+                            Ok(r) if r.Width <= 0. || r.Height <= 0.
+                        );
+                        if !already_closed {
+                            ui.set_keyboard_error("Windows 未收起触摸键盘".into());
+                        }
+                    }
+                    Err(e) => ui.set_keyboard_error(format!("收起触摸键盘失败 {e}").into()),
+                }
+            }
+            ui.window().with_winit_window(|w| w.set_ime_allowed(ui.get_text_open()));
+            native::set_ime_enabled(native::hwnd(ui), ui.get_text_open());
+        }
+        ui.set_keyboard_lift(0.);
+        let last_applied_seq = self.last_applied_seq;
+        *self = Self { last_applied_seq, ..Self::default() };
+    }
+
+    fn show(&mut self, ui: &SessionWindow) {
+        self.pending = None;
+        ui.set_keyboard_error("".into());
+        if self.pane.is_some() { return; }
+        ui.window().with_winit_window(|w| w.set_ime_allowed(true));
+        native::set_ime_enabled(native::hwnd(ui), true);
+        match native::touch_keyboard(native::hwnd(ui)).and_then(|pane| Ok((pane.TryShow()?, pane))) {
+            Ok((true, pane)) => {
+                self.pane = Some(pane);
+                self.opened = Some(Instant::now());
+            }
+            result => {
+                let message = match result {
+                    Err(e) => format!("打开触摸键盘失败 {e}"),
+                    _ => "Windows 未显示触摸键盘，请检查系统触摸键盘设置".to_owned(),
+                };
+                ui.set_keyboard_error(message.into());
+                ui.window().with_winit_window(|w| w.set_ime_allowed(false));
+                native::set_ime_enabled(native::hwnd(ui), false);
+            }
+        }
+    }
+
+    fn tick(&mut self, ui: &SessionWindow, size: (u32, u32)) {
+        let now = Instant::now();
+        if !ui.get_connected() || ui.get_view_only() || ui.get_captured() || ui.get_text_open() {
+            if self.pending.is_some() || self.pane.is_some() { self.close(ui, true); }
+            return;
+        }
+        match self.decision(now) {
+            Some(true) => self.show(ui),
+            Some(false) => self.close(ui, true),
+            None => {}
+        }
+        let Some(pane) = &self.pane else { return };
+        if self.next_check.is_some_and(|t| now < t) { return; }
+        self.next_check = Some(now + Duration::from_millis(80));
+        match pane.OccludedRect() {
+            Ok(r) if r.Height > 0. && r.Width > 0. => {
+                self.visible = true;
+                if let (Some((x, y)), Some((ox, oy, sx, sy))) = (self.anchor, geometry(ui, size)) {
+                    let x = (ox + sx * x as f64) as f32;
+                    let y = (oy + sy * y as f64) as f32;
+                    let lift = if x >= r.X && x <= r.X + r.Width {
+                        keyboard_lift(y, r.Y, ui.get_viewport_height())
+                    } else { 0. };
+                    if lift != ui.get_keyboard_lift() { ui.set_keyboard_lift(lift); }
+                }
+            }
+            Ok(_) => {
+                if self.visible || self.opened.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
+                    self.close(ui, false);
+                }
+            }
+            Err(e) => {
+                ui.set_keyboard_error(format!("读取触摸键盘位置失败 {e}").into());
+                self.close(ui, false);
+            }
+        }
+    }
+}
+
 struct Input {
     size: (u32, u32),
     mouse: (f64, f64),
@@ -177,11 +525,17 @@ struct Input {
     cursor_id: u32,
     images: BTreeMap<u32, Cursor>,
     fifo: VecDeque<u32>,
-    last_clipboard: String,
     scroll: (f64, f64),
     moves: Moves,
     buttons: [Option<(i32, i32)>; 5],
     mouse_in_video: bool,
+    touch_supported: bool,
+    keyboard: TouchKeyboard,
+    touches: TouchTracker,
+    touch_routes: BTreeMap<u64, TouchRoute>,
+    fallback_touch: Option<FallbackTouch>,
+    pending_touch_payload: Option<Vec<u8>>,
+    last_touch_move_sent: Option<Instant>,
 }
 struct Cursor {
     w: u32,
@@ -248,11 +602,177 @@ fn over_toolbar(y: f64, height: f32) -> bool {
     y < height as f64
 }
 
+fn over_hud_handle(mx: f64, my: f64, viewport_width: f32, bar_height: f32) -> bool {
+    bar_height <= 0.0
+        && my >= 0.0
+        && my < 24.0
+        && (mx - viewport_width as f64 / 2.0).abs() < 48.0
+}
+
+fn map_point_strict(
+    vx: f64,
+    vy: f64,
+    vw: f64,
+    vh: f64,
+    size: (u32, u32),
+    mx: f64,
+    my: f64,
+) -> Option<(i32, i32)> {
+    let (ox, oy, sx, sy) = compute_geometry(vw, vh, size)?;
+    let rx = (mx - vx - ox) / sx;
+    let ry = (my - vy - oy) / sy;
+    if rx < 0. || ry < 0. || rx >= size.0 as f64 || ry >= size.1 as f64 {
+        return None;
+    }
+    Some((rx.floor() as i32, ry.floor() as i32))
+}
+
+fn map_point_clamped(
+    vx: f64,
+    vy: f64,
+    vw: f64,
+    vh: f64,
+    size: (u32, u32),
+    mx: f64,
+    my: f64,
+) -> Option<(i32, i32)> {
+    let (ox, oy, sx, sy) = compute_geometry(vw, vh, size)?;
+    let rx = (mx - vx - ox) / sx;
+    let ry = (my - vy - oy) / sy;
+    let max_x = size.0.saturating_sub(1).min(i32::MAX as u32) as i32;
+    let max_y = size.1.saturating_sub(1).min(i32::MAX as u32) as i32;
+    Some((
+        (rx.floor() as i32).clamp(0, max_x),
+        (ry.floor() as i32).clamp(0, max_y),
+    ))
+}
+
+fn point_strict(ui: &SessionWindow, size: (u32, u32), mx: f64, my: f64) -> Option<(i32, i32)> {
+    map_point_strict(
+        ui.get_viewport_x() as f64,
+        ui.get_viewport_y() as f64,
+        ui.get_viewport_width() as f64,
+        ui.get_viewport_height() as f64,
+        size,
+        mx,
+        my,
+    )
+}
+
+fn point_clamped(ui: &SessionWindow, size: (u32, u32), mx: f64, my: f64) -> Option<(i32, i32)> {
+    map_point_clamped(
+        ui.get_viewport_x() as f64,
+        ui.get_viewport_y() as f64,
+        ui.get_viewport_width() as f64,
+        ui.get_viewport_height() as f64,
+        size,
+        mx,
+        my,
+    )
+}
+
+fn send_mouse_button(
+    tx: &mpsc::Sender<Command>,
+    ui: &SessionWindow,
+    (x, y): (i32, i32),
+    index: u8,
+    down: bool,
+) {
+    let mut p = x.to_le_bytes().to_vec();
+    p.extend_from_slice(&y.to_le_bytes());
+    p.push(index);
+    p.push(down as u8);
+    send(tx, Command::Wire(viewer::wire(3, &p)), ui);
+}
+
+fn send_wheel(tx: &mpsc::Sender<Command>, ui: &SessionWindow, (x, y): (i32, i32), dx: i32, dy: i32) {
+    let dx = dx.clamp(-12000, 12000);
+    let dy = dy.clamp(-12000, 12000);
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    let mut p = x.to_le_bytes().to_vec();
+    p.extend_from_slice(&y.to_le_bytes());
+    p.extend_from_slice(&dx.to_le_bytes());
+    p.extend_from_slice(&dy.to_le_bytes());
+    send(tx, Command::Wire(viewer::wire(4, &p)), ui);
+}
+
+fn release_all_input(
+    tx: &mpsc::Sender<Command>,
+    ui: &SessionWindow,
+    input: &mut Input,
+    send_wire: bool,
+) {
+    if let Some(payload) = input.touches.cancel_all() {
+        if send_wire {
+            send(tx, Command::Wire(viewer::wire(14, &payload)), ui);
+        }
+    }
+    // Fallback touch never holds a mouse button during swipe; just clear local state.
+    input.pending_touch_payload = None;
+    input.last_touch_move_sent = None;
+    input.fallback_touch = None;
+    input.touch_routes.clear();
+    input.keyboard.finger = None;
+    input.keyboard.pending = None;
+    input.moves = Moves::default();
+    input.scroll = (0., 0.);
+    input.buttons.fill(None);
+    if send_wire {
+        send(tx, Command::Release, ui);
+    }
+}
+
+fn handle_cancel_flags(
+    flags: u8,
+    tx: &mpsc::Sender<Command>,
+    ui: &SessionWindow,
+    input: &mut Input,
+    move_timer: Option<&Timer>,
+    touch_move_timer: &Timer,
+) {
+    if flags == 0 {
+        return;
+    }
+    if let Some(mt) = move_timer {
+        mt.stop();
+    }
+    touch_move_timer.stop();
+    if flags & native::FLAG_APP_DEACTIVATE != 0 {
+        release_all_input(tx, ui, input, ui.get_connected() && !ui.get_view_only());
+        return;
+    }
+    if flags & native::FLAG_POINTER_CANCEL != 0 {
+        let had_active = !input.touches.is_empty()
+            || input.fallback_touch.is_some()
+            || input.buttons.iter().any(Option::is_some);
+        if let Some(payload) = input.touches.cancel_all() {
+            if ui.get_connected() && !ui.get_view_only() {
+                send(tx, Command::Wire(viewer::wire(14, &payload)), ui);
+            }
+        }
+        input.pending_touch_payload = None;
+        input.last_touch_move_sent = None;
+        input.fallback_touch = None;
+        input.touch_routes.clear();
+        input.keyboard.finger = None;
+        if had_active {
+            input.buttons.fill(None);
+            if ui.get_connected() && !ui.get_view_only() {
+                send(tx, Command::Release, ui);
+            }
+        }
+    }
+}
+
 fn point(ui: &SessionWindow, input: &Input) -> Option<(i32, i32)> {
     let size = input.size;
     let (ox, oy, sx, sy) = geometry(ui, size)?;
     let (x, y) = input.mouse;
-    if over_toolbar(y, ui.get_bar_height()) {
+    if over_toolbar(y, ui.get_bar_height())
+        || over_hud_handle(x, y, ui.get_viewport_width(), ui.get_bar_height())
+    {
         return None;
     }
     let rx = (x - ui.get_viewport_x() as f64 - ox) / sx;
@@ -389,12 +909,21 @@ fn cursor(ui: &SessionWindow, input: &mut Input, raw: &[u8]) -> Result<(), Strin
         1 if p.len() == 8 => {
             input.size = (get(p, 0, 4) as u32, get(p, 4, 4) as u32);
             input.moves = Moves::default();
+            input.keyboard.last_applied_seq = 0;
+            input.keyboard.tap_baseline_seq = 0;
+            input.keyboard.pending = None;
+            input.keyboard.editable = None;
             return Ok(());
         }
         7 if p.len() == 20 => {
+            let applied = get(p, 0, 8);
             let visible = p[17] != 0;
             ui.set_pointer_kind(pointer_kind_from_cursor(p[16], visible));
             input.cursor = (get(p, 8, 4) as i32, get(p, 12, 4) as i32, visible);
+            let caps = get(p, 18, 2);
+            input.touch_supported = (caps & 128) != 0;
+            let text_editable = (caps & CAPABILITY_TEXT_EDITABLE) != 0;
+            input.keyboard.on_cursor(applied, text_editable);
             if !ui.get_view_only()
                 && !ui.get_remote_shape()
                 && ui.get_connected()
@@ -512,6 +1041,7 @@ impl Panel {
         let ui = SessionWindow::new().map_err(|e| e.to_string())?;
         ui.set_brand_image(crate::icon());
         ui.set_device_name(name.into());
+        ui.set_surface(cfg!(target_arch = "aarch64"));
         ui.set_view_only(view_only);
         // One catalog for every surface (services/signal/desktop/quality-tiers.json); a stored
         // value from a retired tier maps onto its replacement instead of failing the connection.
@@ -552,14 +1082,32 @@ impl Panel {
             cursor_id: 0,
             images: BTreeMap::new(),
             fifo: VecDeque::new(),
-            last_clipboard: String::new(),
             scroll: (0., 0.),
             moves: Moves::default(),
             buttons: [None; 5],
             mouse_in_video: false,
+            touch_supported: false,
+            keyboard: TouchKeyboard::default(),
+            touches: TouchTracker::default(),
+            touch_routes: BTreeMap::new(),
+            fallback_touch: None,
+            pending_touch_payload: None,
+            last_touch_move_sent: None,
         }));
         let closed = Rc::new(Cell::new(false));
         let closed_signal = Arc::new(AtomicBool::new(false));
+        let clip_enabled = Arc::new(AtomicBool::new(ui.get_clipboard()));
+        let (clip_tx, clip_ev_rx) = if !fixture && !view_only {
+            let (tx_w, rx_e) = spawn_clipboard_worker(clip_enabled.clone(), closed_signal.clone());
+            (Some(tx_w), Some(rx_e))
+        } else {
+            (None, None)
+        };
+        let cancel_hook: Rc<RefCell<Option<native::PointerCancelHook>>> = Rc::new(RefCell::new(None));
+        let cancel_flags: Rc<RefCell<Option<Arc<AtomicU8>>>> = Rc::new(RefCell::new(None));
+        let render_in_flight = Arc::new(AtomicBool::new(false));
+        let last_upload_at = Arc::new(Mutex::new(None::<Instant>));
+        let touch_move_timer = Rc::new(Timer::default());
         let retry = Rc::new(RefCell::new(sessioninfo::Reconnect::new()));
         let command_retry = retry.clone();
         let command_tiers = tiers.clone();
@@ -569,9 +1117,13 @@ impl Panel {
         let command_tx = tx.clone();
         let command_closed = closed.clone();
         let command_closed_signal = closed_signal.clone();
+        let command_clip_enabled = clip_enabled.clone();
+        let command_clip_tx = clip_tx.clone();
         let command_logger = logger.clone();
         let command_shared = shared.clone();
         let command_input = input.clone();
+        let command_render_in_flight = render_in_flight.clone();
+        let command_touch_move_timer = touch_move_timer.clone();
         ui.on_command(move |command| {
             let u = weak.unwrap();
             match command.as_str() {
@@ -583,13 +1135,38 @@ impl Panel {
                     u.set_hide_local_cursor(false);
                     sync_system_cursor(&u, &command_input.borrow());
                 }
+                "touch-keyboard" => {
+                    u.set_hud_visible(false);
+                    u.set_more_open(false);
+                    u.set_text_open(false);
+                    command_input.borrow_mut().keyboard.show(&u);
+                }
+                "hide-hud" => {
+                    u.set_hud_visible(false);
+                    u.set_more_open(false);
+                    u.set_text_open(false);
+                    u.set_keyboard_error("".into());
+                    command_input.borrow_mut().keyboard.close(&u, true);
+                    u.window().with_winit_window(|w| w.set_ime_allowed(false));
+                    native::set_ime_enabled(native::hwnd(&u), false);
+                }
                 "minimize" => {
+                    command_render_in_flight.store(false, Ordering::Release);
+                    command_touch_move_timer.stop();
+                    command_input.borrow_mut().keyboard.close(&u, true);
                     u.set_more_open(false);
                     u.set_hud_visible(false);
+                    u.set_text_open(false);
+                    native::set_ime_enabled(native::hwnd(&u), false);
                     u.window().set_minimized(true);
                 }
                 "capture" => {
-                    send(&command_tx, Command::Release, &u);
+                    command_touch_move_timer.stop();
+                    u.set_keyboard_error("".into());
+                    let mut ci = command_input.borrow_mut();
+                    ci.keyboard.close(&u, true);
+                    release_all_input(&command_tx, &u, &mut ci, u.get_connected() && !u.get_view_only());
+                    drop(ci);
                     native::set_ime_enabled(native::hwnd(&u), u.get_text_open());
                     let result = if u.get_captured() {
                         keyboard::set(Some((native::hwnd(&u), command_tx.clone())))
@@ -602,11 +1179,12 @@ impl Panel {
                     }
                 }
                 "quality" => {
+                    command_touch_move_timer.stop();
                     u.set_captured(false);
                     if let Err(e) = keyboard::set(None) {
                         u.set_status(e.into());
                     }
-                    send(&command_tx, Command::Release, &u);
+                    release_all_input(&command_tx, &u, &mut command_input.borrow_mut(), u.get_connected() && !u.get_view_only());
                     send(
                         &command_tx,
                         Command::Quality(
@@ -628,11 +1206,14 @@ impl Panel {
                     send(&command_tx, Command::Reconnect, &u);
                 }
                 "audio" => send(&command_tx, Command::Audio(u.get_audio()), &u),
-                "clipboard" => send(
-                    &command_tx,
-                    Command::Clipboard(u.get_clipboard(), String::new()),
-                    &u,
-                ),
+                "clipboard" => {
+                    command_clip_enabled.store(u.get_clipboard(), Ordering::Release);
+                    send(
+                        &command_tx,
+                        Command::Clipboard(u.get_clipboard(), String::new()),
+                        &u,
+                    );
+                }
                 "text" => {
                     send(&command_tx, Command::Text(u.get_message_text().to_string()), &u);
                     u.set_message_text("".into());
@@ -652,8 +1233,9 @@ impl Panel {
                     if let Err(e) = clipboard_win::set_clipboard_string(&text) {
                         u.set_status(format!("复制诊断失败：{e}").into());
                     } else if !view_only && u.get_clipboard() {
-                        let normalized = clipboard_win::get_clipboard_string().unwrap_or_else(|_| text.clone());
-                        command_input.borrow_mut().last_clipboard = normalized;
+                        if let Some(ref c_tx) = command_clip_tx {
+                            let _ = c_tx.send(ClipWork::MarkKnown(text.clone()));
+                        }
                         send(
                             &command_tx,
                             Command::Clipboard(true, clamp_clipboard(&text)),
@@ -665,20 +1247,34 @@ impl Panel {
                     }
                 }
                 "upload-diagnostics" => {
-                    let result = command_diagnostics.flush().and_then(|_| command_bridge.call(&serde_json::json!({"action":"upload-diagnostics"})));
-                    match result {
-                        Ok(reply) => if reply["ok"].as_bool() == Some(true) {
-                            match reply["uploaded"].as_u64() {
-                                Some(count) => u.set_status(format!("已上传 {count} 条日志").into()),
-                                None => u.set_status("已上传部分/失败: 服务响应缺少 uploaded 数量".into()),
+                    u.set_status("正在上传诊断日志…".into());
+                    let diag = command_diagnostics.clone();
+                    let bridge = command_bridge.clone();
+                    let weak_ui = u.as_weak();
+                    std::thread::spawn(move || {
+                        let result = diag.flush().and_then(|_| bridge.call(&serde_json::json!({"action":"upload-diagnostics"})));
+                        let status = match result {
+                            Ok(reply) => if reply["ok"].as_bool() == Some(true) {
+                                match reply["uploaded"].as_u64() {
+                                    Some(count) => format!("已上传 {count} 条日志"),
+                                    None => "已上传部分/失败: 服务响应缺少 uploaded 数量".into(),
+                                }
+                            } else {
+                                format!("已上传部分/失败: {}", reply["error"].as_str().unwrap_or("服务未确认上传成功"))
+                            },
+                            Err(error) => format!("上传诊断日志失败：{error}"),
+                        };
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(u) = weak_ui.upgrade() {
+                                u.set_status(status.into());
                             }
-                        } else {
-                            u.set_status(format!("已上传部分/失败: {}", reply["error"].as_str().unwrap_or("服务未确认上传成功")).into())
-                        },
-                        Err(error) => u.set_status(format!("上传诊断日志失败：{error}").into()),
-                    }
+                        });
+                    });
                 }
                 "disconnect" => {
+                    command_render_in_flight.store(false, Ordering::Release);
+                    command_touch_move_timer.stop();
+                    command_input.borrow_mut().keyboard.close(&u, true);
                     queue_viewer_log(&command_logger, "VIEWER_DISCONNECTED", "ended", "unknown", 0, None, None, false, command_retry.borrow().attempt(), "user_disconnect");
                     command_retry.borrow_mut().cancel();
                     if let Err(e) = keyboard::set(None) {
@@ -687,6 +1283,10 @@ impl Panel {
                     send(&command_tx, Command::Release, &u);
                     command_closed.set(true);
                     command_closed_signal.store(true, Ordering::Release);
+                    command_shared.clear_frame_wake();
+                    if let Some(ref c_tx) = command_clip_tx {
+                        let _ = c_tx.send(ClipWork::Stop);
+                    }
                     u.hide().expect("close session window");
                 }
                 _ => {
@@ -699,16 +1299,37 @@ impl Panel {
         let event_input = input.clone();
         let info_event = info.clone();
         let move_timer = Timer::default();
+        let event_touch_move_timer = touch_move_timer.clone();
+        let event_cancel_flags = cancel_flags.clone();
         ui.window().on_winit_window_event(move |_, event| {
             let u = weak.unwrap();
+            let flags = event_cancel_flags
+                .borrow()
+                .as_ref()
+                .map(|f| f.swap(0, Ordering::AcqRel))
+                .unwrap_or(0);
+            if flags != 0 {
+                let mut i = event_input.borrow_mut();
+                handle_cancel_flags(
+                    flags,
+                    &event_tx,
+                    &u,
+                    &mut i,
+                    Some(&move_timer),
+                    &event_touch_move_timer,
+                );
+            }
             match event {
                 winit::event::WindowEvent::Focused(true) => {
-                    native::set_ime_enabled(native::hwnd(&u), u.get_text_open());
+                    let enable_ime = u.get_text_open() || event_input.borrow().keyboard.pane.is_some();
+                    native::set_ime_enabled(native::hwnd(&u), enable_ime);
                 }
                 winit::event::WindowEvent::Focused(false) => {
+                    move_timer.stop();
+                    event_touch_move_timer.stop();
                     let mut i = event_input.borrow_mut();
-                    i.moves = Moves::default();
-                    i.buttons.fill(None);
+                    release_all_input(&event_tx, &u, &mut i, u.get_connected() && !u.get_view_only());
+                    i.keyboard.close(&u, false);
                     i.mouse_in_video = false;
                     u.set_captured(false);
                     u.set_hide_local_cursor(false);
@@ -717,7 +1338,16 @@ impl Panel {
                     if let Err(e) = keyboard::set(None) {
                         u.set_status(e.into());
                     }
-                    send(&event_tx, Command::Release, &u);
+                }
+                winit::event::WindowEvent::Ime(winit::event::Ime::Commit(text))
+                    if u.get_connected()
+                        && !u.get_view_only()
+                        && !u.get_captured()
+                        && !u.get_text_open()
+                        && !text.is_empty() =>
+                {
+                    send(&event_tx, Command::Text(text.clone()), &u);
+                    return EventResult::PreventDefault;
                 }
                 winit::event::WindowEvent::KeyboardInput {
                     event,
@@ -729,6 +1359,15 @@ impl Panel {
                     && !u.get_captured()
                     && !u.get_text_open() =>
                 {
+                    // The touch keyboard can deliver Unicode without a hardware scan code.
+                    if matches!(event.physical_key, winit::keyboard::PhysicalKey::Unidentified(_))
+                        && let Some(text) = event.text.as_ref().filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                    {
+                        if event.state == winit::event::ElementState::Pressed {
+                            send(&event_tx, Command::Text(text.to_string()), &u);
+                        }
+                        return EventResult::PreventDefault;
+                    }
                     if let Some(scan) = event
                         .physical_key
                         .to_scancode()
@@ -749,10 +1388,216 @@ impl Panel {
                 }
                 winit::event::WindowEvent::Resized(_)
                 | winit::event::WindowEvent::ScaleFactorChanged { .. } => {
-                    event_input.borrow_mut().moves = Moves::default();
-                    send(&event_tx, Command::Release, &u)
+                    move_timer.stop();
+                    event_touch_move_timer.stop();
+                    let mut i = event_input.borrow_mut();
+                    release_all_input(&event_tx, &u, &mut i, u.get_connected() && !u.get_view_only());
+                }
+                winit::event::WindowEvent::Touch(touch) => {
+                    if !u.get_connected() || u.get_view_only() {
+                        return EventResult::Propagate;
+                    }
+                    let scale = u.window().scale_factor() as f64;
+                    let (lx, ly) = (touch.location.x / scale, touch.location.y / scale);
+                    let mut i = event_input.borrow_mut();
+                    let route = if touch.phase == winit::event::TouchPhase::Started {
+                        if over_toolbar(ly, u.get_bar_height())
+                            || over_hud_handle(lx, ly, u.get_viewport_width(), u.get_bar_height())
+                        {
+                            i.touch_routes.insert(touch.id, TouchRoute::LocalUi);
+                            return EventResult::Propagate;
+                        }
+                        if u.get_hud_visible() && !u.get_text_open() {
+                            u.set_hud_visible(false);
+                            u.set_more_open(false);
+                            if !u.get_surface() {
+                                i.touch_routes.insert(touch.id, TouchRoute::Ignored);
+                                return EventResult::PreventDefault;
+                            }
+                        }
+                        if u.get_status_open() {
+                            u.set_status_open(false);
+                            info_event.borrow_mut().close_status();
+                            i.touch_routes.insert(touch.id, TouchRoute::LocalUi);
+                            return EventResult::PreventDefault;
+                        }
+                        u.set_keyboard_error("".into());
+                        move_timer.stop();
+                        i.moves = Moves::default();
+                        let size = i.size;
+                        if size.0 == 0 || size.1 == 0 {
+                            i.touch_routes.insert(touch.id, TouchRoute::Ignored);
+                            return EventResult::PreventDefault;
+                        }
+                        let Some(_) = point_strict(&u, size, lx, ly) else {
+                            i.touch_routes.insert(touch.id, TouchRoute::Ignored);
+                            return EventResult::PreventDefault;
+                        };
+                        let r = if i.touch_supported {
+                            TouchRoute::Native
+                        } else {
+                            TouchRoute::MouseFallback
+                        };
+                        i.touch_routes.insert(touch.id, r);
+                        r
+                    } else {
+                        match i.touch_routes.get(&touch.id).copied() {
+                            Some(r) => r,
+                            None => return EventResult::PreventDefault,
+                        }
+                    };
+                    let ending = matches!(
+                        touch.phase,
+                        winit::event::TouchPhase::Ended | winit::event::TouchPhase::Cancelled
+                    );
+                    if ending {
+                        i.touch_routes.remove(&touch.id);
+                    }
+                    match route {
+                        TouchRoute::LocalUi => return EventResult::Propagate,
+                        TouchRoute::Ignored => return EventResult::PreventDefault,
+                        TouchRoute::Native => {
+                            let size = i.size;
+                            if size.0 == 0 || size.1 == 0 {
+                                return EventResult::PreventDefault;
+                            }
+                            let state = match touch.phase {
+                                winit::event::TouchPhase::Started => TOUCH_DOWN,
+                                winit::event::TouchPhase::Moved => TOUCH_UPDATE,
+                                winit::event::TouchPhase::Ended => TOUCH_UP,
+                                winit::event::TouchPhase::Cancelled => TOUCH_CANCEL,
+                            };
+                            let pt = if state == TOUCH_DOWN {
+                                match point_strict(&u, size, lx, ly) {
+                                    Some(p) => p,
+                                    None => return EventResult::PreventDefault,
+                                }
+                            } else if !i.touches.contains(touch.id) {
+                                return EventResult::PreventDefault;
+                            } else {
+                                point_clamped(&u, size, lx, ly)
+                                    .or_else(|| i.touches.last_pos(touch.id))
+                                    .unwrap_or((0, 0))
+                            };
+                            let first = i.touches.is_empty();
+                            if i.keyboard.contact(touch.id, state, lx, ly, first) {
+                                i.keyboard.tap(pt);
+                            }
+                            if state == TOUCH_UPDATE {
+                                if let Some(payload) = i.touches.update(touch.id, state, pt.0, pt.1, size) {
+                                    let now = Instant::now();
+                                    let ready = i
+                                        .last_touch_move_sent
+                                        .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(6));
+                                    if ready {
+                                        event_touch_move_timer.stop();
+                                        i.pending_touch_payload = None;
+                                        i.last_touch_move_sent = Some(now);
+                                        send(&event_tx, Command::Wire(viewer::wire(14, &payload)), &u);
+                                    } else {
+                                        let delay = Duration::from_millis(6)
+                                            - now.duration_since(i.last_touch_move_sent.unwrap());
+                                        i.pending_touch_payload = Some(payload);
+                                        if !event_touch_move_timer.running() {
+                                            let input_t = event_input.clone();
+                                            let tx_t = event_tx.clone();
+                                            let weak_t = u.as_weak();
+                                            event_touch_move_timer.start(TimerMode::SingleShot, delay, move || {
+                                                let Some(u) = weak_t.upgrade() else { return };
+                                                let mut i = input_t.borrow_mut();
+                                                if let Some(payload) = i.pending_touch_payload.take() {
+                                                    if u.get_connected() && !u.get_view_only() {
+                                                        i.last_touch_move_sent = Some(Instant::now());
+                                                        send(&tx_t, Command::Wire(viewer::wire(14, &payload)), &u);
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                            } else {
+                                event_touch_move_timer.stop();
+                                i.pending_touch_payload = None;
+                                i.last_touch_move_sent = None;
+                                if let Some(payload) = i.touches.update(touch.id, state, pt.0, pt.1, size) {
+                                    send(&event_tx, Command::Wire(viewer::wire(14, &payload)), &u);
+                                }
+                            }
+                        }
+                        TouchRoute::MouseFallback => {
+                            let size = i.size;
+                            if size.0 == 0 || size.1 == 0 {
+                                return EventResult::PreventDefault;
+                            }
+                            match touch.phase {
+                                winit::event::TouchPhase::Started => {
+                                    if i.fallback_touch.is_none() && i.buttons.iter().all(Option::is_none) {
+                                        if let Some(pt) = point_strict(&u, size, lx, ly) {
+                                            // Do NOT hold left button on touch down: swipe must scroll, not select text.
+                                            i.fallback_touch = Some(FallbackTouch {
+                                                id: touch.id,
+                                                down: pt,
+                                                last: pt,
+                                                scrolled: false,
+                                            });
+                                            send_move(&event_tx, &u, pt);
+                                        }
+                                    }
+                                }
+                                winit::event::TouchPhase::Moved => {
+                                    if let Some(ft) = i.fallback_touch.as_mut() {
+                                        if ft.id == touch.id {
+                                            if let Some(pt) = point_clamped(&u, size, lx, ly) {
+                                                let total_dx = (pt.0 - ft.down.0) as f64;
+                                                let total_dy = (pt.1 - ft.down.1) as f64;
+                                                if !ft.scrolled && total_dx.hypot(total_dy) >= 8.0 {
+                                                    ft.scrolled = true;
+                                                }
+                                                if ft.scrolled {
+                                                    let step_dx = pt.0 - ft.last.0;
+                                                    let step_dy = pt.1 - ft.last.1;
+                                                    if step_dx != 0 || step_dy != 0 {
+                                                        // Natural touch scrolling: dragging finger down (dy>0) scrolls content down/page up (+wheel).
+                                                        send_wheel(&event_tx, &u, ft.down, -step_dx * 3, step_dy * 3);
+                                                        ft.last = pt;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                winit::event::TouchPhase::Ended => {
+                                    if i.fallback_touch.map(|ft| ft.id) == Some(touch.id) {
+                                        let ft = i.fallback_touch.take().unwrap();
+                                        if !ft.scrolled {
+                                            let pt = point_clamped(&u, size, lx, ly).unwrap_or(ft.down);
+                                            i.keyboard.tap(pt);
+                                            send_move(&event_tx, &u, pt);
+                                            send_mouse_button(&event_tx, &u, pt, 0, true);
+                                            send_mouse_button(&event_tx, &u, pt, 0, false);
+                                        }
+                                    }
+                                }
+                                winit::event::TouchPhase::Cancelled => {
+                                    if i.fallback_touch.map(|ft| ft.id) == Some(touch.id) {
+                                        i.fallback_touch = None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return EventResult::PreventDefault;
                 }
                 winit::event::WindowEvent::CursorMoved { position, .. } => {
+                    if native::is_touch_synthesized_mouse() {
+                        return EventResult::PreventDefault;
+                    }
+                    {
+                        let i = event_input.borrow();
+                        if !i.touches.is_empty() || i.fallback_touch.is_some() {
+                            return EventResult::Propagate;
+                        }
+                    }
                     let scale = u.window().scale_factor() as f64;
                     let (mx, my) = (position.x / scale, position.y / scale);
                     let was_hud = u.get_hud_visible();
@@ -808,6 +1653,12 @@ impl Panel {
                 winit::event::WindowEvent::MouseInput { state, button, .. }
                     if u.get_connected() && !u.get_view_only() =>
                 {
+                    if native::is_touch_synthesized_mouse() {
+                        return EventResult::PreventDefault;
+                    }
+                    if *state == winit::event::ElementState::Pressed {
+                        u.set_keyboard_error("".into());
+                    }
                     if *state == winit::event::ElementState::Pressed && u.get_status_open()
                         && !over_toolbar(event_input.borrow().mouse.1, u.get_bar_height())
                     {
@@ -825,21 +1676,27 @@ impl Panel {
                     };
                     let down = *state == winit::event::ElementState::Pressed;
                     let mut i = event_input.borrow_mut();
+                    // Always allow physical mouse UP so an active touch can never strand a held button.
+                    if down && (!i.touches.is_empty() || i.fallback_touch.is_some()) {
+                        return EventResult::Propagate;
+                    }
                     let pt = point(&u, &i);
                     i.moves = Moves::default();
                     if let Some((x, y)) = button_point(&mut i.buttons[index], pt, down) {
-                        let mut p = x.to_le_bytes().to_vec();
-                        p.extend_from_slice(&y.to_le_bytes());
-                        p.push(index as u8);
-                        p.push(down as u8);
-                        send(&event_tx, Command::Wire(viewer::wire(3, &p)), &u);
+                        send_mouse_button(&event_tx, &u, (x, y), index as u8, down);
                     }
                 }
                 winit::event::WindowEvent::MouseWheel { delta, .. }
                     if u.get_connected() && !u.get_view_only() =>
                 {
+                    if native::is_touch_synthesized_mouse() {
+                        return EventResult::PreventDefault;
+                    }
                     let pt = {
                         let mut i = event_input.borrow_mut();
+                        if !i.touches.is_empty() || i.fallback_touch.is_some() {
+                            return EventResult::Propagate;
+                        }
                         let pt = point(&u, &i);
                         i.moves = Moves::default();
                         pt
@@ -879,10 +1736,18 @@ impl Panel {
         let weak = ui.as_weak();
         let close_flag = closed.clone();
         let close_signal = closed_signal.clone();
+        let close_shared = shared.clone();
+        let close_clip_tx = clip_tx.clone();
+        let close_render_in_flight = render_in_flight.clone();
+        let close_touch_move_timer = touch_move_timer.clone();
+        let close_input = input.clone();
         let close_tx = tx.clone();
         let close_logger = logger.clone();
         ui.window().on_close_requested(move || {
             let u = weak.unwrap();
+            close_render_in_flight.store(false, Ordering::Release);
+            close_touch_move_timer.stop();
+            close_input.borrow_mut().keyboard.close(&u, true);
             queue_viewer_log(&close_logger, "VIEWER_DISCONNECTED", "ended", "unknown", u.get_network_health().max(0), None, None, false, 0, "window_closed");
             if let Err(e) = keyboard::set(None) {
                 u.set_status(e.into());
@@ -890,13 +1755,19 @@ impl Panel {
             send(&close_tx, Command::Release, &u);
             close_flag.set(true);
             close_signal.store(true, Ordering::Release);
+            close_shared.clear_frame_wake();
+            if let Some(ref c_tx) = close_clip_tx {
+                let _ = c_tx.send(ClipWork::Stop);
+            }
             u.hide().expect("hide session");
             slint::CloseRequestResponse::KeepWindowShown
         });
         let uploaded = Arc::new(AtomicU64::new(0));
         let rendered = Arc::new(AtomicU64::new(0));
+        let last_rendered_upload = Arc::new(AtomicU64::new(0));
         let render_uploaded = uploaded.clone();
         let render_rendered = rendered.clone();
+        let render_last_upload = last_rendered_upload.clone();
         let render_tx = tx.clone();
         let uploaded_peer = Arc::new(AtomicU32::new(0));
         let rendered_peer = uploaded_peer.clone();
@@ -905,13 +1776,15 @@ impl Panel {
         let upload_ms = Arc::new(Mutex::new(Vec::<f64>::new()));
         let drain_frame = {
             let weak = ui.as_weak();
-            let shared = shared.clone();
+            let shared = Arc::downgrade(&shared);
             let uploaded = uploaded.clone();
             let uploaded_peer = uploaded_peer.clone();
             let frame_time = frame_time.clone();
             let fixture_frames_count = fixture_frames_count.clone();
             let upload_ms = upload_ms.clone();
             let closed_signal = closed_signal.clone();
+            let render_in_flight = render_in_flight.clone();
+            let last_upload_at = last_upload_at.clone();
             Arc::new(move || {
                 if closed_signal.load(Ordering::Acquire) {
                     return;
@@ -919,7 +1792,18 @@ impl Panel {
                 let Some(u) = weak.upgrade() else {
                     return;
                 };
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
                 shared.clear_frame_wake_pending();
+                if render_in_flight.load(Ordering::Acquire)
+                    && last_upload_at
+                        .lock()
+                        .expect("last upload mutex")
+                        .is_some_and(|at| at.elapsed() < Duration::from_millis(32))
+                {
+                    return;
+                }
                 let frame = shared.frame.lock().expect("frame mutex").take();
                 let Some(frame) = frame else {
                     return;
@@ -928,8 +1812,11 @@ impl Panel {
                 uploaded_peer.store(frame.peer(), Ordering::Relaxed);
                 match frame.to_slint_image() {
                     Ok((_, _, image)) => {
+                        let now = Instant::now();
+                        render_in_flight.store(true, Ordering::Release);
+                        *last_upload_at.lock().expect("last upload mutex") = Some(now);
                         u.set_video(image);
-                        *frame_time.lock().expect("frame time mutex") = Some(Instant::now());
+                        *frame_time.lock().expect("frame time mutex") = Some(now);
                         uploaded.fetch_add(1, Ordering::Relaxed);
                         let count = fixture_frames_count.fetch_add(1, Ordering::Relaxed) + 1;
                         let elapsed_ms = upload_started.elapsed().as_secs_f64() * 1000.;
@@ -953,13 +1840,29 @@ impl Panel {
                 });
             });
         }
+        let after_render_in_flight = render_in_flight.clone();
+        let after_shared = Arc::downgrade(&shared);
+        let after_closed = closed_signal.clone();
+        let after_drain = drain_frame.clone();
         ui.window()
             .set_rendering_notifier(move |state, _| {
                 if matches!(state, slint::RenderingState::AfterRendering) {
+                    after_render_in_flight.store(false, Ordering::Release);
                     let new = render_uploaded.load(Ordering::Relaxed);
-                    let old = render_rendered.swap(new, Ordering::Relaxed);
-                    if new > old && render_tx.send(Command::Presented(rendered_peer.load(Ordering::Relaxed))).is_err() {
-                        eprintln!("render acknowledgement: session ended");
+                    let old = render_last_upload.swap(new, Ordering::Relaxed);
+                    if new > old {
+                        render_rendered.fetch_add(1, Ordering::Relaxed);
+                        if render_tx.send(Command::Presented(rendered_peer.load(Ordering::Relaxed))).is_err() {
+                            eprintln!("render acknowledgement: session ended");
+                        }
+                    }
+                    if !after_closed.load(Ordering::Acquire)
+                        && after_shared.upgrade().is_some_and(|s| s.has_pending_frame())
+                    {
+                        let wake = after_drain.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            wake();
+                        });
                     }
                 }
             })
@@ -976,6 +1879,10 @@ impl Panel {
         let timer_frame_time = frame_time.clone();
         let timer_fixture_frames = fixture_frames_count.clone();
         let timer_upload_ms = upload_ms.clone();
+        let timer_cancel_hook = cancel_hook.clone();
+        let timer_cancel_flags = cancel_flags.clone();
+        let timer_clip_enabled = clip_enabled;
+        let timer_clip_tx = clip_tx.clone();
         let mut phase = Phase::Connecting;
         let mut last_state = None::<u32>;
         let mut last_path = "unknown".to_owned();
@@ -988,7 +1895,6 @@ impl Panel {
         let mut fixture_move_count = 0u64;
         let mut fixture_key_pairs = 0u16;
         let mut fixture_next_key = Duration::from_secs(5);
-        let mut next_clipboard = Instant::now();
         timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
             if timer_closed.get() {
                 return;
@@ -997,7 +1903,11 @@ impl Panel {
             if display_tx.is_some() {
                 let result = match session_monitor(&u) {
                     Ok(size) => native::decorate(&u).map(|_| {
-                        native::set_ime_enabled(native::hwnd(&u), u.get_text_open());
+                        let hwnd = native::hwnd(&u);
+                        native::set_ime_enabled(hwnd, u.get_text_open());
+                        let hook = native::PointerCancelHook::install(hwnd);
+                        *timer_cancel_flags.borrow_mut() = Some(hook.flags());
+                        *timer_cancel_hook.borrow_mut() = Some(hook);
                         (size.width, size.height)
                     }),
                     Err(_) if start.elapsed() < Duration::from_secs(3) => return,
@@ -1009,21 +1919,37 @@ impl Panel {
                     return;
                 }
             }
+            let flags = timer_cancel_flags
+                .borrow()
+                .as_ref()
+                .map(|f| f.swap(0, Ordering::AcqRel))
+                .unwrap_or(0);
+            if flags != 0 {
+                let mut i = input.borrow_mut();
+                handle_cancel_flags(flags, &tx, &u, &mut i, None, &touch_move_timer);
+            }
             if u.get_captured() && !keyboard::active() {
                 u.set_captured(false);
             }
             let now = Instant::now();
             if let Some((s, error)) = shared.state.lock().expect("state mutex").take() {
+                let was_connected = u.get_connected();
                 phase = Phase::from_code(s);
-                u.set_connected(s == 1);
                 if s != 1 {
+                    render_in_flight.store(false, Ordering::Release);
+                    touch_move_timer.stop();
                     let mut i = input.borrow_mut();
-                    i.moves = Moves::default();
-                    i.buttons.fill(None);
+                    release_all_input(&tx, &u, &mut i, was_connected && !u.get_view_only());
+                    i.touch_supported = false;
+                    i.keyboard.close(&u, true);
+                    u.set_connected(false);
                     u.set_pointer_kind(0);
                     u.set_cursor_visible(false);
                     u.set_hide_local_cursor(false);
                     sync_system_cursor(&u, &i);
+                } else {
+                    u.set_connected(true);
+                    u.set_keyboard_error("".into());
                 }
                 if phase != Phase::Connected && u.get_status_open() {
                     u.set_status_open(false);
@@ -1194,28 +2120,39 @@ impl Panel {
             u.set_duration(format!("{:02}:{:02}", elapsed / 60, elapsed % 60).into());
             let messages = std::mem::take(&mut *shared.wire.lock().expect("wire mutex"));
             for raw in messages {
-                if let Err(e) = cursor(&u, &mut input.borrow_mut(), &raw) {
-                    u.set_status(e.into());
-                }
+                let result = {
+                    let mut i = input.borrow_mut();
+                    cursor(&u, &mut i, &raw)
+                };
+                if let Err(e) = result { u.set_status(e.into()); }
             }
-            if !fixture && !view_only && u.get_clipboard() && Instant::now() >= next_clipboard {
-                if let Some(text) = shared.clipboard.lock().expect("clipboard mutex").take() {
-                    match clipboard_win::set_clipboard_string(&text) {
-                        Ok(()) => {
-                            input.borrow_mut().last_clipboard =
-                                clipboard_win::get_clipboard_string().unwrap_or(text);
-                        }
-                        Err(e) => u.set_status(format!("接收剪贴板失败：{e}").into()),
-                    }
-                } else if let Ok(text) = clipboard_win::get_clipboard_string() {
-                    if text != input.borrow().last_clipboard {
-                        input.borrow_mut().last_clipboard = text.clone();
-                        if !text.contains('\0') && text.encode_utf16().count() <= 32768 {
-                            send(&tx, Command::Clipboard(true, text), &u);
+            {
+                let mut i = input.borrow_mut();
+                let size = i.size;
+                i.keyboard.tick(&u, size);
+            }
+            if !fixture && !view_only {
+                let enabled = u.get_clipboard();
+                timer_clip_enabled.store(enabled, Ordering::Release);
+                if enabled {
+                    if let Some(text) = shared.clipboard.lock().expect("clipboard mutex").take() {
+                        if let Some(ref c_tx) = timer_clip_tx {
+                            let _ = c_tx.send(ClipWork::SetRemote(text));
                         }
                     }
                 }
-                next_clipboard = Instant::now() + Duration::from_millis(250);
+                if let Some(ref ev_rx) = clip_ev_rx {
+                    while let Ok(ev) = ev_rx.try_recv() {
+                        match ev {
+                            ClipEvent::LocalChanged(text) => {
+                                if enabled {
+                                    send(&tx, Command::Clipboard(true, text), &u);
+                                }
+                            }
+                            ClipEvent::RemoteError(msg) => u.set_status(msg.into()),
+                        }
+                    }
+                }
             }
         });
         Ok(Self {
@@ -1223,6 +2160,8 @@ impl Panel {
             timer,
             closed,
             closed_signal,
+            clip_tx,
+            cancel_hook,
             manager: Some(manager),
             diagnostics,
             _high_res_timer: high_res_timer,
@@ -1238,8 +2177,13 @@ impl Panel {
 impl Drop for Panel {
     fn drop(&mut self) {
         self.closed_signal.store(true, Ordering::Release);
+        if let Some(clip_tx) = self.clip_tx.take() {
+            let _ = clip_tx.send(ClipWork::Stop);
+        }
         self.timer.stop();
+        self.cancel_hook.borrow_mut().take();
         if let Some(manager) = self.manager.take() {
+            manager.shared.clear_frame_wake();
             manager.finish();
         }
         if let Err(e) = self.ui.hide() {
@@ -1250,6 +2194,74 @@ impl Drop for Panel {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn surface_keyboard_tracks_taps_without_reopening_on_cursor_updates() {
+        use super::*;
+        let mut k = TouchKeyboard::default();
+        assert!(!k.contact(1, TOUCH_DOWN, 20., 50., true));
+        assert!(k.contact(1, TOUCH_UP, 22., 51., false));
+        k.on_cursor(10, true);
+        assert_eq!(k.editable, None);
+        for step in 0..2u64 {
+            let baseline = 10 + step;
+            k.tap((20, 50));
+            let t = k.pending.unwrap();
+            // Stale pre-tap sequence feedback must not trigger a keyboard decision.
+            k.on_cursor(baseline, true);
+            assert_eq!(k.decision(t + Duration::from_millis(200)), None);
+            // Post-tap sequence feedback settles the decision once.
+            k.on_cursor(baseline + 1, true);
+            assert_eq!(k.decision(t + Duration::from_millis(210)), Some(true));
+            assert_eq!(k.decision(t + Duration::from_millis(500)), None);
+        }
+        k.tap((45, 50));
+        let t = k.pending.unwrap();
+        // Stale editable=true from previously focused text box is ignored under high RTT.
+        k.on_cursor(12, true);
+        assert_eq!(k.decision(t + Duration::from_millis(200)), None);
+        k.on_cursor(13, false);
+        assert_eq!(k.decision(t + Duration::from_millis(500)), Some(false));
+        k.tap((20, 50));
+        k.on_cursor(14, true);
+        assert_eq!(k.decision(Instant::now() + Duration::from_secs(4)), None);
+    }
+
+    #[test]
+    fn surface_gestures_and_keyboard_bounds() {
+        use super::*;
+        let mut k = TouchKeyboard::default();
+        k.contact(1, TOUCH_DOWN, 10., 20., true);
+        k.contact(1, TOUCH_UPDATE, 100., 20., false);
+        assert!(!k.contact(1, TOUCH_UP, 10., 20., false));
+        k.contact(1, TOUCH_DOWN, 10., 20., true);
+        k.contact(2, TOUCH_DOWN, 10., 20., false);
+        assert!(!k.contact(1, TOUCH_UP, 10., 20., false));
+        assert_eq!(keyboard_lift(250., 500., 800.), 0.);
+        assert_eq!(keyboard_lift(600., 500., 800.), 156.);
+        assert_eq!(keyboard_lift(799., 500., 800.), 300.);
+        assert_eq!(keyboard_lift(799., 800., 800.), 0.);
+    }
+
+    #[test]
+    fn lifted_viewport_maps_taps_to_exact_remote_coordinates() {
+        use super::*;
+        // 1920x1080 remote video in 1920x1080 window lifted up by 156px (viewport_y = -156).
+        assert_eq!(
+            map_point_strict(0., -156., 1920., 1080., (1920, 1080), 400., 444.),
+            Some((400, 600))
+        );
+        // Clamped coordinate preserves horizontal/vertical bounds while lifted.
+        assert_eq!(
+            map_point_clamped(0., -156., 1920., 1080., (1920, 1080), 400., 444.),
+            Some((400, 600))
+        );
+        // Letterboxed 1920x1080 in 1920x1200 (oy = 60) lifted by 200px.
+        assert_eq!(
+            map_point_strict(0., -200., 1920., 1200., (1920, 1080), 100., 360.),
+            Some((100, 500))
+        );
+    }
+
+    #[test]
     fn only_remote_presses_get_remote_releases() {
         let mut held = None;
         let pt = Some((12, 45));
@@ -1258,6 +2270,65 @@ mod tests {
         assert_eq!(super::button_point(&mut held, pt, true), pt);
         assert_eq!(super::button_point(&mut held, None, false), pt);
         assert_eq!(super::button_point(&mut held, pt, false), None);
+    }
+
+    #[test]
+    fn hud_handle_bounds_block_remote_click_only_when_collapsed() {
+        assert!(super::over_hud_handle(960., 0., 1920., 0.));
+        assert!(super::over_hud_handle(912.1, 23.9, 1920., 0.));
+        assert!(super::over_hud_handle(1007.9, 12., 1920., 0.));
+        assert!(!super::over_hud_handle(912., 12., 1920., 0.));
+        assert!(!super::over_hud_handle(1008., 12., 1920., 0.));
+        assert!(!super::over_hud_handle(960., 24., 1920., 0.));
+        assert!(!super::over_hud_handle(911.9, 10., 1920., 0.));
+        assert!(!super::over_hud_handle(1008.1, 10., 1920., 0.));
+        assert!(!super::over_hud_handle(960., 10., 1920., 40.));
+    }
+
+    #[test]
+    fn touch_tracker_encodes_exact_wire_format_and_lifecycle() {
+        let size = (1920, 1080);
+        let mut tracker = super::TouchTracker::default();
+        let down = tracker.update(42, super::TOUCH_DOWN, 100, 200, size).unwrap();
+        assert_eq!(down.len(), 1 + 12);
+        assert_eq!(down[0], 1);
+        assert_eq!(u16::from_le_bytes([down[1], down[2]]), 1);
+        assert_eq!(down[3], super::TOUCH_DOWN);
+        assert_eq!(down[4], 0);
+        assert_eq!(i32::from_le_bytes([down[5], down[6], down[7], down[8]]), 100);
+        assert_eq!(i32::from_le_bytes([down[9], down[10], down[11], down[12]]), 200);
+
+        // Identical move is deduplicated.
+        assert!(tracker.update(42, super::TOUCH_UPDATE, 100, 200, size).is_none());
+
+        // Second contact clamps to remote display bounds and includes first contact as Update.
+        let down2 = tracker.update(99, super::TOUCH_DOWN, 9999, -50, size).unwrap();
+        assert_eq!(down2.len(), 1 + 24);
+        assert_eq!(down2[0], 2);
+        assert_eq!(down2[3], super::TOUCH_UPDATE);
+        assert_eq!(down2[15], super::TOUCH_DOWN);
+        assert_eq!(i32::from_le_bytes([down2[17], down2[18], down2[19], down2[20]]), 1919);
+        assert_eq!(i32::from_le_bytes([down2[21], down2[22], down2[23], down2[24]]), 0);
+
+        // Up emits final contact then drops it.
+        let up = tracker.update(42, super::TOUCH_UP, 120, 240, size).unwrap();
+        assert_eq!(up[0], 2);
+        assert_eq!(up[3], super::TOUCH_UP);
+        assert_eq!(up[15], super::TOUCH_UPDATE);
+
+        // Cancel remaining active contact.
+        let cancel = tracker.cancel_all().unwrap();
+        assert_eq!(cancel.len(), 1 + 12);
+        assert_eq!(cancel[3], super::TOUCH_CANCEL);
+        assert!(tracker.cancel_all().is_none());
+        assert!(tracker.is_empty());
+
+        // Enforces 10-contact maximum.
+        for id in 1..=10u64 {
+            assert!(tracker.update(id, super::TOUCH_DOWN, id as i32, id as i32, size).is_some());
+        }
+        assert!(tracker.update(11, super::TOUCH_DOWN, 50, 50, size).is_none());
+        assert_eq!(tracker.cancel_all().unwrap()[0], 10);
     }
 
     #[test]

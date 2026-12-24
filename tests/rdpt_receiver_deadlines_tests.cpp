@@ -250,11 +250,14 @@ void droppable_t1_skip_and_delivery_windows() {
   CHECK(receive(receiver, 2000, shard(1, 3300, 0, false, false, true)).empty());
   CHECK(receive(receiver, 20000, shard(2, 100, 0, false)).empty());
   const auto skipped = receiver.poll(50000);
-  CHECK(skipped.size() == 1 && skipped[0].id == 2);
+  CHECK(skipped.size() == 1 && skipped[0].id == 2 && !skipped[0].droppable);
   CHECK(receiver.t1_dropped() > 0 && !receiver.key_needed() && !receiver.recovery_needed());
 
+  auto t1_complete = receive(receiver, 55000, shard(3, 100, 0, false, false, true));
+  CHECK(t1_complete.size() == 1 && t1_complete[0].id == 3 && t1_complete[0].droppable);
+
   receiver.set_delivery_enabled(true);
-  auto p = shard(3, 100, 0, false);
+  auto p = shard(4, 100, 0, false);
   CHECK(receive(receiver, 60000, p).size() == 1);
   auto first = receiver.feedback(160000);
   CHECK(first.has_delivery && first.delivered_bytes > 0 && first.delivery_window_ms >= 99);
@@ -272,6 +275,25 @@ void jitter_adapts_stale_queue_threshold() {
   receiver.set_jitter_ms(100);
   CHECK(receiver.effective_stale_queue_ms() == 320);
 }
+void bounded_whole_frame_gap_recovers_before_full_deadline() {
+  Receiver receiver(7, true);
+  receiver.set_rtt_ms(60.0);  // full RFI deadline = 172 ms; gap_limit = 115 ms
+  CHECK(receive(receiver, 1000, shard(0, 100, 0, true)).size() == 1);
+  // Frame 1 is completely missing (0 shards received); frame 2 arrives complete.
+  CHECK(receive(receiver, 20000, shard(2, 100, 0, false)).empty());
+  CHECK(receiver.poll(130000).empty() && !receiver.recovery_needed());
+  CHECK(receiver.poll(136000).empty() && receiver.recovery_needed());
+  CHECK(receiver.dropped_frames() == 2);
+
+  // At high RTT (> 130 ms), gap_limit_us must still honor 1.5*RTT + 25 ms up to limit_us.
+  Receiver high_rtt(7, true);
+  high_rtt.set_rtt_ms(160.0);  // limit_us = 392 ms; gap_limit = 265 ms (must not clamp to 220 ms)
+  CHECK(receive(high_rtt, 1000, shard(0, 100, 0, true)).size() == 1);
+  CHECK(receive(high_rtt, 20000, shard(2, 100, 0, false)).empty());
+  CHECK(high_rtt.poll(270000).empty() && !high_rtt.recovery_needed());
+  CHECK(high_rtt.poll(286000).empty() && high_rtt.recovery_needed());
+  CHECK(high_rtt.dropped_frames() == 2);
+}
 }
 int main() {
   progressing_startup_key_with_later_delta();
@@ -286,5 +308,6 @@ int main() {
   stable_large_path_latency_does_not_mark_frames_stale();
   droppable_t1_skip_and_delivery_windows();
   jitter_adapts_stale_queue_threshold();
+  bounded_whole_frame_gap_recovers_before_full_deadline();
   std::puts("rdpt_receiver_deadlines_tests passed");
 }

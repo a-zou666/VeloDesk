@@ -20,7 +20,7 @@ impl Checks {
             self.initial = crate::native::placement(u);
             u.window().set_size(slint::LogicalSize::new(960., 620.));
             u.window()
-                .set_position(slint::PhysicalPosition::new(80, 70));
+                .set_position(slint::PhysicalPosition::new(80, 40));
             self.step = 1;
         }
         if let Some(case) = &self.auth {

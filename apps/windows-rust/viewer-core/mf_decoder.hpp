@@ -52,17 +52,19 @@ inline bool probe_hevc_available(){
 class Decoder final:public webrtc::VideoDecoder {
  public:
   enum class Codec { h264, hevc };
+  using RgbaCallback = std::function<void(uint32_t width, uint32_t height, uint32_t rtp_timestamp, int64_t timestamp_us, std::vector<uint8_t> rgba)>;
   static bool hevc_available(){return probe_hevc_available();}
   explicit Decoder(std::shared_ptr<MetricsWindow> window=nullptr):window_(std::move(window)){}
   ~Decoder() override{Release();}
   bool Configure(const Settings&) override {Release();configured_=true;codec_locked_=true;return true;}
   void set_codec(Codec c){if(!codec_locked_&&!transform_)codec_=c;}
+  void set_rgba_callback(RgbaCallback cb){rgba_callback_=std::move(cb);}
   Codec codec()const{return codec_;}
   int32_t RegisterDecodeCompleteCallback(webrtc::DecodedImageCallback* c) override {callback_=c;return WEBRTC_VIDEO_CODEC_OK;}
   DecoderInfo GetDecoderInfo()const override{return {codec_==Codec::h264?"Media Foundation H264 / D3D11":"Media Foundation HEVC / D3D11",hardware_};}
   int32_t Decode(const webrtc::EncodedImage& image,int64_t)override {
     try {
-      if(!configured_||!callback_)return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
+      if(!configured_||(!callback_&&!rgba_callback_))return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
       if(!transform_)open();
       ComPtr<IMFMediaBuffer> buffer;check(MFCreateMemoryBuffer(DWORD(image.size()),&buffer),"MFCreateMemoryBuffer");
       BYTE* data=nullptr;check(buffer->Lock(&data,nullptr,nullptr),"input Lock");memcpy(data,image.data(),image.size());check(buffer->Unlock(),"input Unlock");check(buffer->SetCurrentLength(DWORD(image.size())),"input length");
@@ -87,7 +89,6 @@ class Decoder final:public webrtc::VideoDecoder {
     ComPtr<IDXGIAdapter1> adapter;
     for(UINT i=0;;i++){ComPtr<IDXGIAdapter1> a;hr=factory->EnumAdapters1(i,&a);if(hr==DXGI_ERROR_NOT_FOUND)throw std::runtime_error("Hardware DXGI adapter not found");check(hr,"EnumAdapters1");DXGI_ADAPTER_DESC1 d{};check(a->GetDesc1(&d),"GetDesc1");if(!(d.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)){adapter=a;break;}}
     check(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,D3D11_CREATE_DEVICE_VIDEO_SUPPORT|D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&device_,nullptr,&context_),"D3D11CreateDevice");
-    D3D11_QUERY_DESC completion_desc{D3D11_QUERY_EVENT,0};check(device_->CreateQuery(&completion_desc,&completion_),"completion query");
     ComPtr<ID3D10Multithread> multi;check(device_.As(&multi),"ID3D10Multithread");multi->SetMultithreadProtected(TRUE);
     UINT reset=0;check(MFCreateDXGIDeviceManager(&reset,&manager_),"MFCreateDXGIDeviceManager");check(manager_->ResetDevice(device_.Get(),reset),"ResetDevice");
     if(codec_==Codec::h264)check(CoCreateInstance(CLSID_CMSH264DecoderMFT,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&transform_)),"CMSH264DecoderMFT");
@@ -107,7 +108,7 @@ class Decoder final:public webrtc::VideoDecoder {
     check(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0),"BEGIN_STREAMING");check(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0),"START_OF_STREAM");
     } catch (...) { cleanup_open_state(); throw; }
   }
-  void cleanup_open_state(){transform_.Reset();if(active_hevc_){active_hevc_->ShutdownObject();active_hevc_.Reset();}manager_.Reset();staging_.Reset();completion_.Reset();context_.Reset();device_.Reset();pending_.clear();hardware_=false;if(com_){CoUninitialize();com_=false;}}
+  void cleanup_open_state(){transform_.Reset();if(active_hevc_){active_hevc_->ShutdownObject();active_hevc_.Reset();}manager_.Reset();staging_.Reset();stage_width_=stage_height_=0;context_.Reset();device_.Reset();pending_.clear();hardware_=false;if(com_){CoUninitialize();com_=false;}}
   void select_output(){
     for(DWORD i=0;;++i){ComPtr<IMFMediaType> type;HRESULT hr=transform_->GetOutputAvailableType(0,i,&type);if(hr==MF_E_NO_MORE_TYPES)throw std::runtime_error("No NV12 output type");check(hr,"GetOutputAvailableType");GUID subtype{};check(type->GetGUID(MF_MT_SUBTYPE,&subtype),"output subtype");if(subtype!=MFVideoFormat_NV12)continue;
       check(transform_->SetOutputType(0,type.Get(),0),"SetOutputType NV12");check(MFGetAttributeSize(type.Get(),MF_MT_FRAME_SIZE,&width_,&height_),"output size");MFVideoArea aperture{};UINT32 aperture_size=0;HRESULT aperture_result=type->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE,reinterpret_cast<UINT8*>(&aperture),sizeof(aperture),&aperture_size);crop_x_=crop_y_=0;if(aperture_result!=MF_E_ATTRIBUTENOTFOUND){check(aperture_result,"display aperture");if(aperture_size!=sizeof(aperture)||aperture.OffsetX.fract||aperture.OffsetY.fract||aperture.OffsetX.value<0||aperture.OffsetY.value<0||aperture.OffsetX.value%2||aperture.OffsetY.value%2||aperture.Area.cx<=0||aperture.Area.cy<=0||UINT(aperture.OffsetX.value+aperture.Area.cx)>width_||UINT(aperture.OffsetY.value+aperture.Area.cy)>height_)throw std::runtime_error("Invalid NV12 display aperture");crop_x_=aperture.OffsetX.value;crop_y_=aperture.OffsetY.value;width_=aperture.Area.cx;height_=aperture.Area.cy;}std::cout<<"MF_VISIBLE_SIZE "<<width_<<"x"<<height_<<"\n";return;}
@@ -121,19 +122,39 @@ class Decoder final:public webrtc::VideoDecoder {
       LONGLONG time=0;check(sample->GetSampleTime(&time),"output timestamp");auto pending=pending_.find(time);if(pending==pending_.end())throw std::runtime_error("Unmatched decoded timestamp");const auto rtp=pending->second.first;const auto decode_started=pending->second.second;pending_.erase(pending);
       ComPtr<IMFMediaBuffer> buffer;check(sample->GetBufferByIndex(0,&buffer),"output buffer");ComPtr<IMFDXGIBuffer> dxgi;check(buffer.As(&dxgi),"hardware IMFDXGIBuffer required");ComPtr<ID3D11Texture2D> texture;check(dxgi->GetResource(IID_PPV_ARGS(&texture)),"D3D11 output texture");UINT subresource=0;check(dxgi->GetSubresourceIndex(&subresource),"output subresource");
       D3D11_TEXTURE2D_DESC desc{};texture->GetDesc(&desc);if(desc.Format!=DXGI_FORMAT_NV12||!(desc.BindFlags&D3D11_BIND_DECODER))throw std::runtime_error("Output is not an NV12 decoder surface");hardware_=true;
-      context_->End(completion_.Get());context_->Flush();BOOL finished=FALSE;for(;;){HRESULT ready=context_->GetData(completion_.Get(),&finished,sizeof(finished),D3D11_ASYNC_GETDATA_DONOTFLUSH);if(ready==S_OK&&finished)break;if(FAILED(ready))check(ready,"GPU decode completion");if(ms(decode_started)>2000)throw std::runtime_error("D3D11 decode completion timeout");std::this_thread::yield();}const double decode=ms(decode_started);
+      // Let D3D11 Map(READ) synchronize the copy without a per-frame Flush() + spin-wait loop or extra latency.
+      const double decode=ms(decode_started);
+      std::vector<uint8_t> rgba;
+      if(rgba_callback_){
+        if(width_<1||height_<1||width_>16384||height_>16384)throw std::runtime_error("Invalid NV12 output size");
+        rgba.resize(size_t(width_)*height_*4);
+      }
       const auto read_started=Clock::now();D3D11_TEXTURE2D_DESC stage=desc;stage.ArraySize=1;stage.MipLevels=1;stage.Usage=D3D11_USAGE_STAGING;stage.BindFlags=0;stage.CPUAccessFlags=D3D11_CPU_ACCESS_READ;stage.MiscFlags=0;
-      if(!staging_||stage.Width!=stage_width_||stage.Height!=stage_height_){staging_.Reset();check(device_->CreateTexture2D(&stage,nullptr,&staging_),"staging texture");stage_width_=stage.Width;stage_height_=stage.Height;}
+      if(!staging_||stage.Width!=stage_width_||stage.Height!=stage_height_){staging_.Reset();stage_width_=stage.Width;stage_height_=stage.Height;check(device_->CreateTexture2D(&stage,nullptr,&staging_),"staging texture");}
       context_->CopySubresourceRegion(staging_.Get(),0,0,0,0,texture.Get(),subresource,nullptr);
       D3D11_MAPPED_SUBRESOURCE mapped{};check(context_->Map(staging_.Get(),0,D3D11_MAP_READ,0,&mapped),"readback Map");
-      auto pixels=webrtc::I420Buffer::Create(width_,height_);auto y=static_cast<const uint8_t*>(mapped.pData);int converted=libyuv::NV12ToI420(y+size_t(crop_y_)*mapped.RowPitch+crop_x_,mapped.RowPitch,y+size_t(mapped.RowPitch)*desc.Height+size_t(crop_y_/2)*mapped.RowPitch+crop_x_,mapped.RowPitch,pixels->MutableDataY(),pixels->StrideY(),pixels->MutableDataU(),pixels->StrideU(),pixels->MutableDataV(),pixels->StrideV(),width_,height_);context_->Unmap(staging_.Get(),0);if(converted)throw std::runtime_error("NV12ToI420 failed");const double readback=ms(read_started);
+      if(width_<1||height_<1||width_>16384||height_>16384||desc.Height%2!=0||size_t(crop_x_)+width_>desc.Width||size_t(crop_x_)+width_>mapped.RowPitch||size_t(crop_y_)+height_>desc.Height){context_->Unmap(staging_.Get(),0);throw std::runtime_error("Invalid NV12 surface bounds");}
+      auto y=static_cast<const uint8_t*>(mapped.pData);
+      if(rgba_callback_){
+        const auto convert_started=Clock::now();
+        int converted=libyuv::NV12ToABGR(y+size_t(crop_y_)*mapped.RowPitch+crop_x_,mapped.RowPitch,y+size_t(mapped.RowPitch)*desc.Height+size_t(crop_y_/2)*mapped.RowPitch+crop_x_,mapped.RowPitch,rgba.data(),int(width_*4),int(width_),int(height_));
+        const double convert=ms(convert_started);
+        context_->Unmap(staging_.Get(),0);
+        if(converted)throw std::runtime_error("NV12ToABGR failed");
+        const double readback=std::max(0.0,ms(read_started)-convert);
+        {auto& mutex=window_?window_->mutex:metrics_mutex;auto& metrics=window_?window_->samples:viewer_mf::metrics;std::lock_guard lock(mutex);if(metrics.frames==0){ComPtr<IDXGIResource1> shared;hr=texture.As(&shared);HANDLE handle=nullptr;if(SUCCEEDED(hr))hr=shared->CreateSharedHandle(nullptr,DXGI_SHARED_RESOURCE_READ,nullptr,&handle);metrics.direct_shared=hr;if(handle)CloseHandle(handle);metrics.bind=desc.BindFlags;metrics.misc=desc.MiscFlags;metrics.array=desc.ArraySize;}metrics.frames++;metrics.d3d11=true;record(metrics.decode_ms,decode,metrics.frames);record(metrics.readback_ms,readback,metrics.frames);record(metrics.convert_ms,convert,metrics.frames);}
+        rgba_callback_(width_,height_,rtp,time/10,std::move(rgba));
+        continue;
+      }
+      auto pixels=webrtc::I420Buffer::Create(width_,height_);int converted=libyuv::NV12ToI420(y+size_t(crop_y_)*mapped.RowPitch+crop_x_,mapped.RowPitch,y+size_t(mapped.RowPitch)*desc.Height+size_t(crop_y_/2)*mapped.RowPitch+crop_x_,mapped.RowPitch,pixels->MutableDataY(),pixels->StrideY(),pixels->MutableDataU(),pixels->StrideU(),pixels->MutableDataV(),pixels->StrideV(),width_,height_);context_->Unmap(staging_.Get(),0);if(converted)throw std::runtime_error("NV12ToI420 failed");const double readback=ms(read_started);
       {auto& mutex=window_?window_->mutex:metrics_mutex;auto& metrics=window_?window_->samples:viewer_mf::metrics;std::lock_guard lock(mutex);if(metrics.frames==0){ComPtr<IDXGIResource1> shared;hr=texture.As(&shared);HANDLE handle=nullptr;if(SUCCEEDED(hr))hr=shared->CreateSharedHandle(nullptr,DXGI_SHARED_RESOURCE_READ,nullptr,&handle);metrics.direct_shared=hr;if(handle)CloseHandle(handle);metrics.bind=desc.BindFlags;metrics.misc=desc.MiscFlags;metrics.array=desc.ArraySize;}metrics.frames++;metrics.d3d11=true;record(metrics.decode_ms,decode,metrics.frames);record(metrics.readback_ms,readback,metrics.frames);}
       auto frame=webrtc::VideoFrame::Builder().set_video_frame_buffer(pixels).set_rtp_timestamp(rtp).build();callback_->Decoded(frame);
     }
   }
   std::shared_ptr<MetricsWindow> window_;
   webrtc::DecodedImageCallback* callback_=nullptr;
-  ComPtr<IMFTransform> transform_;ComPtr<IMFActivate> active_hevc_;ComPtr<IMFDXGIDeviceManager> manager_;ComPtr<ID3D11Device> device_;ComPtr<ID3D11DeviceContext> context_;ComPtr<ID3D11Texture2D> staging_;ComPtr<ID3D11Query> completion_;
+  RgbaCallback rgba_callback_;
+  ComPtr<IMFTransform> transform_;ComPtr<IMFActivate> active_hevc_;ComPtr<IMFDXGIDeviceManager> manager_;ComPtr<ID3D11Device> device_;ComPtr<ID3D11DeviceContext> context_;ComPtr<ID3D11Texture2D> staging_;
   UINT crop_x_=0,crop_y_=0,width_=0,height_=0,stage_width_=0,stage_height_=0;bool com_=false,configured_=false,hardware_=false,codec_locked_=false;Codec codec_=Codec::h264;
   std::map<LONGLONG,std::pair<uint32_t,Clock::time_point>> pending_;
 };

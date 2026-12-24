@@ -2,14 +2,15 @@ package dev.rdpplus.client
 
 import android.app.Activity
 import android.graphics.*
+import android.graphics.drawable.GradientDrawable
 import android.view.*
+import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
-import android.widget.LinearLayout
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
-/** Pure math & positioning helpers for the floating virtual mouse dock (kuku-style mouse shell). */
+/** Pure math & positioning helpers kept for tests and wheel delta conversion. */
 object FloatingMouseMath {
     const val BASE_WIDTH_DP = 112
     const val BASE_HEIGHT_DP = 128
@@ -79,502 +80,641 @@ class WheelAccumulator(private val pxPerNotch: Float) {
 }
 
 /**
- * kuku-style floating virtual mouse: one light ergonomic mouse shell where the top halves are the
- * left/right buttons, the top-centre pill keeps VeloDesk's tactile scroll wheel, and the palm area
- * drags the widget. Pointer movement stays on the remote picture itself.
+ * Full-parent transparent overlay hosting the exact 4 floating mouse controls:
+ * - Bottom-center pair: Left mouse button circle + Right mouse button circle.
+ * - Right-edge pair: Middle mouse button circle + Vertical scroll wheel slider capsule.
+ * Each control tracks its own pointerId owner and respects keyboard/viewport occlusion.
  */
 class FloatingMousePad(private val activity: Activity) : FrameLayout(activity) {
     var onLeftButtonChanged: ((Boolean) -> Unit)? = null
     var onRightButtonChanged: ((Boolean) -> Unit)? = null
+    var onMiddleButtonChanged: ((Boolean) -> Unit)? = null
     var onMiddleClick: (() -> Unit)? = null
     var onWheelDelta: ((Int) -> Unit)? = null
     var onDragPositionChanged: ((Float, Float) -> Unit)? = null
 
     private var leftPressed = false
     private var rightPressed = false
-    private var wheelPressed = false
-    private var wheelOffsetPx = 0f
+    private var middlePressed = false
+    private var leftOwnerId = MotionEvent.INVALID_POINTER_ID
+    private var rightOwnerId = MotionEvent.INVALID_POINTER_ID
+    private var middleOwnerId = MotionEvent.INVALID_POINTER_ID
+
+    private var wheelActive = false
+    private var wheelOwnerId = MotionEvent.INVALID_POINTER_ID
+    private var wheelGeneration = 0
+    private var wheelRepeating = false
+    private var wheelFraction = 0f // -1f = top (scroll up), +1f = bottom (scroll down)
     private var wheelRemainderForHaptic = 0f
+    private var wheelStartY = 0f
+    private var wheelLastY = 0f
+    private var wheelDragged = false
+
     private var keyboardOcclusion = 0
 
     private val wheelAcc = WheelAccumulator(dpF(FloatingMouseMath.DEFAULT_PX_PER_NOTCH_DP))
     private val touchSlop = ViewConfiguration.get(activity).scaledTouchSlop
+    private val springBack = DecelerateInterpolator()
 
-    private val body = MouseBodyView()
-    private val leftZone = MouseButtonZone("左", isRight = false)
-    private val wheelZone = MouseWheelZone()
-    private val rightZone = MouseButtonZone("右", isRight = true)
-    private val gripZone = MouseGripZone()
+    private val bottomPair = FrameLayout(activity)
+    private val leftBtn = MouseCircleButton(MouseButtonKind.LEFT)
+    private val rightBtn = MouseCircleButton(MouseButtonKind.RIGHT)
+
+    private val rightPair = FrameLayout(activity)
+    private val middleBtn = MouseCircleButton(MouseButtonKind.MIDDLE)
+    private val wheelSlider = WheelSliderView()
 
     private val fadeRunnable = Runnable {
-        if (!leftPressed && !rightPressed && !wheelPressed && visibility == VISIBLE) {
-            animate().alpha(0.68f).setDuration(280).start()
+        if (!leftPressed && !rightPressed && !middlePressed && !wheelActive && visibility == VISIBLE) {
+            animate().alpha(0.78f).setDuration(260).start()
+        }
+    }
+
+    private val repeatScrollRunnable = object : Runnable {
+        override fun run() {
+            val gen = wheelGeneration
+            if (!wheelActive || !wheelRepeating || !isAttachedToWindow || !isShown) return
+            val dir = if (wheelFraction < 0f) 1f else -1f // top = scroll up (+), bottom = scroll down (-)
+            val strength = ((abs(wheelFraction) - 0.50f) / 0.50f).coerceIn(0.25f, 1f)
+            val delta = (dir * (24f + 40f * strength)).roundToInt()
+            if (delta != 0) onWheelDelta?.invoke(delta)
+            if (wheelActive && wheelRepeating && isAttachedToWindow && isShown && gen == wheelGeneration) {
+                postDelayed(this, 16L)
+            }
         }
     }
 
     init {
-        alpha = 0.96f
+        isClickable = false
+        isFocusable = false
+        clipChildren = false
+        clipToPadding = false
+        alpha = 1f
 
-        addView(body, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        val btnSize = dp(56)
+        val bottomGap = dp(22)
+        val rightGap = dp(12)
 
-        val pad = dp(FloatingMouseMath.BODY_INSET_DP)
-        val bodyW = dp(FloatingMouseMath.BODY_WIDTH_DP)
-        val bodyH = dp(FloatingMouseMath.BODY_HEIGHT_DP)
-        addView(leftZone, LayoutParams(bodyW / 2, bodyH / 2).apply {
-            leftMargin = pad; topMargin = pad
-        })
-        addView(rightZone, LayoutParams(bodyW - bodyW / 2, bodyH / 2).apply {
-            leftMargin = pad + bodyW / 2; topMargin = pad
-        })
-        addView(gripZone, LayoutParams(bodyW, bodyH - bodyH / 2).apply {
-            leftMargin = pad; topMargin = pad + bodyH / 2
-        })
-        // The wheel keeps VeloDesk's own tactile roller design, floating on the shell's top centre.
-        addView(wheelZone, LayoutParams(dp(30), dp(40)).apply {
-            leftMargin = pad + (bodyW - dp(30)) / 2; topMargin = pad + dp(4)
-        })
+        bottomPair.isClickable = false
+        bottomPair.isFocusable = false
+        bottomPair.addView(leftBtn, LayoutParams(btnSize, btnSize, Gravity.START or Gravity.CENTER_VERTICAL))
+        bottomPair.addView(rightBtn, LayoutParams(btnSize, btnSize, Gravity.END or Gravity.CENTER_VERTICAL))
+        addView(
+            bottomPair,
+            LayoutParams(btnSize * 2 + bottomGap, btnSize, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+                bottomMargin = dp(28)
+            }
+        )
+
+        val sliderW = dp(38)
+        val sliderH = dp(140)
+        rightPair.isClickable = false
+        rightPair.isFocusable = false
+        rightPair.addView(middleBtn, LayoutParams(btnSize, btnSize, Gravity.START or Gravity.CENTER_VERTICAL))
+        rightPair.addView(wheelSlider, LayoutParams(sliderW, sliderH, Gravity.END or Gravity.CENTER_VERTICAL))
+        addView(
+            rightPair,
+            LayoutParams(btnSize + rightGap + sliderW, sliderH, Gravity.END or Gravity.TOP).apply {
+                marginEnd = dp(12)
+            }
+        )
+
         setupTouchHandlers()
+    }
+
+    internal enum class Control { LEFT, RIGHT, MIDDLE, WHEEL }
+
+    internal fun controlView(control: Control): View = when (control) {
+        Control.LEFT -> leftBtn
+        Control.RIGHT -> rightBtn
+        Control.MIDDLE -> middleBtn
+        Control.WHEEL -> wheelSlider
+    }
+
+    /** Hit-tests the exact 4 floating controls in this overlay's coordinate space (circular hit-test for buttons). */
+    internal fun hitTestControl(xInPad: Float, yInPad: Float): Control? {
+        if (visibility != VISIBLE) return null
+        fun insideBtn(btn: View): Boolean {
+            if (btn.visibility != VISIBLE || btn.width <= 0 || btn.height <= 0) return false
+            val parent = btn.parent as? View ?: return false
+            val bx = xInPad - (parent.left + parent.translationX + btn.left + btn.translationX)
+            val by = yInPad - (parent.top + parent.translationY + btn.top + btn.translationY)
+            return insideCircle(btn, bx, by)
+        }
+        if (insideBtn(leftBtn)) return Control.LEFT
+        if (insideBtn(rightBtn)) return Control.RIGHT
+        if (insideBtn(middleBtn)) return Control.MIDDLE
+        if (wheelSlider.visibility == VISIBLE && wheelSlider.width > 0 && wheelSlider.height > 0) {
+            val wx = xInPad - (rightPair.left + rightPair.translationX + wheelSlider.left + wheelSlider.translationX)
+            val wy = yInPad - (rightPair.top + rightPair.translationY + wheelSlider.top + wheelSlider.translationY)
+            if (wx in 0f..wheelSlider.width.toFloat() && wy in 0f..wheelSlider.height.toFloat()) {
+                return Control.WHEEL
+            }
+        }
+        return null
+    }
+
+    /** Vertical pixel band currently occupied by the right-edge wheel capsule (used to avoid edgeHandle overlap). */
+    fun rightBandTopPx(): Int {
+        val lp = rightPair.layoutParams as? LayoutParams ?: return 0
+        return lp.topMargin
+    }
+
+    fun rightBandBottomPx(): Int {
+        val lp = rightPair.layoutParams as? LayoutParams ?: return 0
+        return lp.topMargin + lp.height
     }
 
     fun wake() {
         removeCallbacks(fadeRunnable)
         animate().cancel()
-        alpha = 0.96f
+        alpha = 1f
         postDelayed(fadeRunnable, 3000)
     }
 
     fun setKeyboardOcclusion(occlusionPx: Int) {
-        keyboardOcclusion = occlusionPx.coerceAtLeast(0)
+        val next = occlusionPx.coerceAtLeast(0)
+        keyboardOcclusion = next
+        layoutControlsForAvailableSpace()
     }
 
-    fun clearHeldButtons() {
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (h > 0 && h != oldh) layoutControlsForAvailableSpace()
+    }
+
+    private fun layoutControlsForAvailableSpace() {
+        val bottomLp = bottomPair.layoutParams as? LayoutParams
+        if (bottomLp != null) {
+            val margin = dp(28) + keyboardOcclusion
+            if (bottomLp.bottomMargin != margin) {
+                bottomLp.bottomMargin = margin
+                bottomPair.layoutParams = bottomLp
+            }
+        }
+        val rightLp = rightPair.layoutParams as? LayoutParams ?: return
+        val totalH = height
+        if (totalH <= 0) return
+        val topMin = dp(56)
+        val availBottom = (totalH - keyboardOcclusion - dp(12)).coerceAtLeast(topMin + dp(96))
+        val availH = (availBottom - topMin).coerceAtLeast(dp(96))
+        val targetH = minOf(dp(140), availH)
+        val targetTop = (topMin + (availH - targetH) / 2).coerceAtLeast(topMin)
+        if (rightLp.height != targetH || rightLp.topMargin != targetTop) {
+            rightLp.height = targetH
+            rightLp.topMargin = targetTop
+            rightPair.layoutParams = rightLp
+            val wlp = wheelSlider.layoutParams as? LayoutParams
+            if (wlp != null && wlp.height != targetH) {
+                wlp.height = targetH
+                wheelSlider.layoutParams = wlp
+            }
+        }
+    }
+
+    fun clearHeldButtons(sendReleases: Boolean = true) {
+        wheelGeneration++
+        wheelRepeating = false
+        removeCallbacks(repeatScrollRunnable)
         if (leftPressed) {
             leftPressed = false
-            leftZone.invalidate()
-            onLeftButtonChanged?.invoke(false)
+            leftOwnerId = MotionEvent.INVALID_POINTER_ID
+            leftBtn.invalidate()
+            if (sendReleases) onLeftButtonChanged?.invoke(false)
+        } else {
+            leftOwnerId = MotionEvent.INVALID_POINTER_ID
         }
         if (rightPressed) {
             rightPressed = false
-            rightZone.invalidate()
-            onRightButtonChanged?.invoke(false)
+            rightOwnerId = MotionEvent.INVALID_POINTER_ID
+            rightBtn.invalidate()
+            if (sendReleases) onRightButtonChanged?.invoke(false)
+        } else {
+            rightOwnerId = MotionEvent.INVALID_POINTER_ID
         }
-        wheelPressed = false
-        wheelZone.invalidate()
+        if (middlePressed) {
+            middlePressed = false
+            middleOwnerId = MotionEvent.INVALID_POINTER_ID
+            middleBtn.invalidate()
+            if (sendReleases) onMiddleButtonChanged?.invoke(false)
+        } else {
+            middleOwnerId = MotionEvent.INVALID_POINTER_ID
+        }
+        wheelActive = false
+        wheelOwnerId = MotionEvent.INVALID_POINTER_ID
+        wheelDragged = false
+        wheelFraction = 0f
+        wheelStartY = 0f
+        wheelLastY = 0f
+        wheelSlider.animateThumbBack()
+        wheelSlider.invalidate()
         wheelAcc.reset()
+        wheelRemainderForHaptic = 0f
     }
 
     override fun onDetachedFromWindow() {
         removeCallbacks(fadeRunnable)
+        clearHeldButtons(sendReleases = false)
         super.onDetachedFromWindow()
     }
 
     private fun setupTouchHandlers() {
-        leftZone.setOnTouchListener { view, event ->
-            handleButtonTouch(view, event, isRight = false)
-        }
-        rightZone.setOnTouchListener { view, event ->
-            handleButtonTouch(view, event, isRight = true)
-        }
-        wheelZone.setOnTouchListener { view, event ->
-            handleWheelTouch(view, event)
-        }
-        gripZone.setOnTouchListener { view, event ->
-            handleGripDrag(view, event)
+        leftBtn.setOnTouchListener { view, event -> handleButtonTouch(view, event, MouseButtonKind.LEFT) }
+        rightBtn.setOnTouchListener { view, event -> handleButtonTouch(view, event, MouseButtonKind.RIGHT) }
+        middleBtn.setOnTouchListener { view, event -> handleButtonTouch(view, event, MouseButtonKind.MIDDLE) }
+        wheelSlider.setOnTouchListener { view, event -> handleWheelTouch(view, event) }
+    }
+
+    private fun ownerOf(kind: MouseButtonKind): Int = when (kind) {
+        MouseButtonKind.LEFT -> leftOwnerId
+        MouseButtonKind.RIGHT -> rightOwnerId
+        MouseButtonKind.MIDDLE -> middleOwnerId
+    }
+
+    private fun setOwner(kind: MouseButtonKind, id: Int) {
+        when (kind) {
+            MouseButtonKind.LEFT -> leftOwnerId = id
+            MouseButtonKind.RIGHT -> rightOwnerId = id
+            MouseButtonKind.MIDDLE -> middleOwnerId = id
         }
     }
 
-    private fun handleButtonTouch(view: View, event: MotionEvent, isRight: Boolean): Boolean {
+    private fun insideCircle(view: View, x: Float, y: Float): Boolean {
+        val cx = view.width * 0.5f
+        val cy = view.height * 0.5f
+        val r = minOf(view.width, view.height) * 0.5f
+        return hypot((x - cx).toDouble(), (y - cy).toDouble()) <= r
+    }
+
+    private fun handleButtonTouch(view: View, event: MotionEvent, kind: MouseButtonKind): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                if (!insideCircle(view, event.x, event.y)) return false
                 wake()
-                if (isRight) {
-                    if (!rightPressed) {
-                        rightPressed = true
-                        rightZone.invalidate()
-                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        onRightButtonChanged?.invoke(true)
-                    }
-                } else {
-                    if (!leftPressed) {
-                        leftPressed = true
-                        leftZone.invalidate()
-                        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        onLeftButtonChanged?.invoke(true)
-                    }
+                setOwner(kind, event.getPointerId(0))
+                setButtonPressed(kind, true, view)
+                return true
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                return ownerOf(kind) != MotionEvent.INVALID_POINTER_ID
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val owner = ownerOf(kind)
+                if (owner == MotionEvent.INVALID_POINTER_ID) return false
+                if (event.findPointerIndex(owner) < 0) {
+                    setOwner(kind, MotionEvent.INVALID_POINTER_ID)
+                    setButtonPressed(kind, false, view)
+                }
+                return true
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val owner = ownerOf(kind)
+                if (owner == MotionEvent.INVALID_POINTER_ID) return false
+                val upId = event.getPointerId(event.actionIndex)
+                if (upId == owner) {
+                    wake()
+                    setOwner(kind, MotionEvent.INVALID_POINTER_ID)
+                    setButtonPressed(kind, false, view)
                 }
                 return true
             }
             MotionEvent.ACTION_UP -> {
+                val owner = ownerOf(kind)
+                if (owner == MotionEvent.INVALID_POINTER_ID) return false
                 wake()
-                if (isRight) {
-                    if (rightPressed) {
-                        rightPressed = false
-                        rightZone.invalidate()
-                        onRightButtonChanged?.invoke(false)
-                    }
-                } else {
-                    if (leftPressed) {
-                        leftPressed = false
-                        leftZone.invalidate()
-                        onLeftButtonChanged?.invoke(false)
-                    }
-                }
+                setOwner(kind, MotionEvent.INVALID_POINTER_ID)
+                setButtonPressed(kind, false, view)
                 view.performClick()
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
+                if (ownerOf(kind) == MotionEvent.INVALID_POINTER_ID) return false
                 wake()
-                if (isRight && rightPressed) {
-                    rightPressed = false
-                    rightZone.invalidate()
-                    onRightButtonChanged?.invoke(false)
-                } else if (!isRight && leftPressed) {
-                    leftPressed = false
-                    leftZone.invalidate()
-                    onLeftButtonChanged?.invoke(false)
-                }
+                setOwner(kind, MotionEvent.INVALID_POINTER_ID)
+                setButtonPressed(kind, false, view)
                 return true
             }
         }
-        return true
+        return false
     }
 
-    private var wheelStartY = 0f
-    private var wheelLastY = 0f
-    private var wheelDragged = false
+    private fun setButtonPressed(kind: MouseButtonKind, down: Boolean, view: View) {
+        when (kind) {
+            MouseButtonKind.LEFT -> {
+                if (leftPressed == down) return
+                leftPressed = down
+                leftBtn.invalidate()
+                if (down) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                onLeftButtonChanged?.invoke(down)
+            }
+            MouseButtonKind.RIGHT -> {
+                if (rightPressed == down) return
+                rightPressed = down
+                rightBtn.invalidate()
+                if (down) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                onRightButtonChanged?.invoke(down)
+            }
+            MouseButtonKind.MIDDLE -> {
+                if (middlePressed == down) return
+                middlePressed = down
+                middleBtn.invalidate()
+                if (down) view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                val cb = onMiddleButtonChanged
+                if (cb != null) {
+                    cb.invoke(down)
+                } else if (down) {
+                    onMiddleClick?.invoke()
+                }
+            }
+        }
+    }
+
+    private fun resetWheelGesture() {
+        wheelGeneration++
+        wheelRepeating = false
+        removeCallbacks(repeatScrollRunnable)
+        wheelActive = false
+        wheelOwnerId = MotionEvent.INVALID_POINTER_ID
+        wheelDragged = false
+        wheelFraction = 0f
+        wheelStartY = 0f
+        wheelLastY = 0f
+        wheelRemainderForHaptic = 0f
+        wheelAcc.reset()
+        wheelSlider.animateThumbBack()
+        wheelSlider.invalidate()
+    }
 
     private fun handleWheelTouch(view: View, event: MotionEvent): Boolean {
+        val maxTravel = wheelSlider.maxThumbTravel().coerceAtLeast(1f)
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 wake()
-                wheelPressed = true
+                wheelSlider.cancelThumbAnim()
+                wheelGeneration++
+                wheelRepeating = false
+                removeCallbacks(repeatScrollRunnable)
+                wheelOwnerId = event.getPointerId(0)
+                wheelActive = true
                 wheelDragged = false
+                wheelFraction = 0f
                 wheelStartY = event.y
                 wheelLastY = event.y
                 wheelRemainderForHaptic = 0f
                 wheelAcc.reset()
-                wheelZone.invalidate()
+                wheelSlider.invalidate()
                 return true
             }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                return wheelActive && wheelOwnerId != MotionEvent.INVALID_POINTER_ID
+            }
             MotionEvent.ACTION_MOVE -> {
+                if (!wheelActive || wheelOwnerId == MotionEvent.INVALID_POINTER_ID) return false
+                val idx = event.findPointerIndex(wheelOwnerId)
+                if (idx < 0) {
+                    resetWheelGesture()
+                    return true
+                }
+                val y = event.getY(idx)
                 wake()
-                val dy = event.y - wheelLastY
-                if (!wheelDragged && abs(event.y - wheelStartY) > touchSlop * 0.55f) {
+                val dy = y - wheelLastY
+                val totalDy = y - wheelStartY
+                if (!wheelDragged && abs(totalDy) > touchSlop * 0.45f) {
                     wheelDragged = true
                 }
-                if (wheelDragged && dy != 0f) {
-                    wheelOffsetPx += dy
-                    wheelZone.invalidate()
-                    val delta = wheelAcc.drag(dy)
-                    if (delta != 0) {
-                        onWheelDelta?.invoke(delta)
+                if (wheelDragged) {
+                    val clampedOffset = totalDy.coerceIn(-maxTravel, maxTravel)
+                    wheelSlider.setThumbOffset(clampedOffset)
+                    wheelFraction = clampedOffset / maxTravel
+                    val absFrac = abs(wheelFraction)
+                    if (!wheelRepeating && absFrac > 0.70f) {
+                        // Enter continuous-scroll zone with hysteresis.
+                        wheelRepeating = true
+                        wheelAcc.reset()
+                        removeCallbacks(repeatScrollRunnable)
+                        postDelayed(repeatScrollRunnable, 16L)
+                    } else if (wheelRepeating && absFrac < 0.50f) {
+                        // Exit continuous-scroll zone; consume this frame's jump so pulling back won't reverse-scroll.
+                        wheelRepeating = false
+                        removeCallbacks(repeatScrollRunnable)
+                        wheelAcc.reset()
+                        wheelLastY = y
+                        return true
+                    } else if (!wheelRepeating && dy != 0f) {
+                        val delta = wheelAcc.drag(dy)
+                        if (delta != 0) onWheelDelta?.invoke(delta)
+                        wheelRemainderForHaptic += abs(dy)
+                        val notchStep = dpF(FloatingMouseMath.DEFAULT_PX_PER_NOTCH_DP)
+                        if (wheelRemainderForHaptic >= notchStep) {
+                            wheelRemainderForHaptic %= notchStep
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        }
                     }
-                    wheelRemainderForHaptic += abs(dy)
-                    val notchStep = dpF(FloatingMouseMath.DEFAULT_PX_PER_NOTCH_DP)
-                    if (wheelRemainderForHaptic >= notchStep) {
-                        wheelRemainderForHaptic %= notchStep
+                }
+                wheelLastY = y
+                return true
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (!wheelActive || wheelOwnerId == MotionEvent.INVALID_POINTER_ID) return false
+                val upId = event.getPointerId(event.actionIndex)
+                if (upId == wheelOwnerId) {
+                    val wasDragged = wheelDragged
+                    val y = event.getY(event.actionIndex)
+                    wake()
+                    resetWheelGesture()
+                    if (!wasDragged) {
+                        val mid = view.height * 0.5f
+                        val notch = if (y < mid) FloatingMouseMath.WINDOWS_WHEEL_DELTA else -FloatingMouseMath.WINDOWS_WHEEL_DELTA
                         view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        onWheelDelta?.invoke(notch)
                     }
                 }
-                wheelLastY = event.y
                 return true
             }
             MotionEvent.ACTION_UP -> {
+                if (!wheelActive || wheelOwnerId == MotionEvent.INVALID_POINTER_ID) return false
+                val idx = event.findPointerIndex(wheelOwnerId)
+                val y = if (idx >= 0) event.getY(idx) else event.y
+                val wasDragged = wheelDragged
                 wake()
-                wheelPressed = false
-                wheelZone.invalidate()
-                wheelAcc.reset()
-                if (!wheelDragged) {
-                    view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                    onMiddleClick?.invoke()
+                resetWheelGesture()
+                if (!wasDragged) {
+                    val mid = view.height * 0.5f
+                    val notch = if (y < mid) FloatingMouseMath.WINDOWS_WHEEL_DELTA else -FloatingMouseMath.WINDOWS_WHEEL_DELTA
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    onWheelDelta?.invoke(notch)
                 }
                 view.performClick()
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
+                if (!wheelActive) return false
                 wake()
-                wheelPressed = false
-                wheelZone.invalidate()
-                wheelAcc.reset()
+                resetWheelGesture()
                 return true
             }
         }
-        return true
+        return false
     }
 
-    private var dragStartX = 0f
-    private var dragStartY = 0f
-    private var dragBaseLeft = 0f
-    private var dragBaseTop = 0f
-    private var gripMoved = false
+    private enum class MouseButtonKind { LEFT, RIGHT, MIDDLE }
 
-    private fun handleGripDrag(view: View, event: MotionEvent): Boolean {
-        val parentView = parent as? View ?: return false
-        val availW = (parentView.width - parentView.paddingLeft - parentView.paddingRight).coerceAtLeast(0)
-        val availH = (parentView.height - parentView.paddingTop - parentView.paddingBottom).coerceAtLeast(0)
-        val bounds = FloatingMouseMath.safeBounds(
-            availW = availW,
-            availH = availH,
-            widthPx = width,
-            heightPx = height,
-            marginPx = dp(8),
-            keyboardOcclusionPx = keyboardOcclusion
-        )
-        val lp = layoutParams as? LayoutParams ?: return false
-
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                wake()
-                gripMoved = false
-                dragStartX = event.rawX
-                dragStartY = event.rawY
-                dragBaseLeft = lp.leftMargin + translationX
-                dragBaseTop = lp.topMargin + translationY
-                gripZone.active = true
-                gripZone.invalidate()
-                return true
-            }
-            MotionEvent.ACTION_MOVE -> {
-                wake()
-                val dx = event.rawX - dragStartX
-                val dy = event.rawY - dragStartY
-                if (!gripMoved && hypot(dx.toDouble(), dy.toDouble()) > touchSlop * 0.5f) {
-                    gripMoved = true
-                }
-                if (gripMoved) {
-                    val targetX = (dragBaseLeft + dx).coerceIn(bounds.minX.toFloat(), bounds.maxX.toFloat())
-                    val targetY = (dragBaseTop + dy).coerceIn(bounds.minY.toFloat(), bounds.maxY.toFloat())
-                    translationX = targetX - lp.leftMargin
-                    translationY = targetY - lp.topMargin
-                }
-                return true
-            }
-            MotionEvent.ACTION_UP -> {
-                wake()
-                gripZone.active = false
-                gripZone.invalidate()
-                if (gripMoved) {
-                    val finalLeft = (lp.leftMargin + translationX).roundToInt().coerceIn(bounds.minX, bounds.maxX)
-                    val finalTop = (lp.topMargin + translationY).roundToInt().coerceIn(bounds.minY, bounds.maxY)
-                    lp.leftMargin = finalLeft
-                    lp.topMargin = finalTop
-                    translationX = 0f
-                    translationY = 0f
-                    layoutParams = lp
-                    val (rx, ry) = FloatingMouseMath.ratioFromPosition(finalLeft, finalTop, bounds)
-                    onDragPositionChanged?.invoke(rx, ry)
-                }
-                view.performClick()
-                return true
-            }
-            MotionEvent.ACTION_CANCEL -> {
-                wake()
-                gripZone.active = false
-                gripZone.invalidate()
-                translationX = 0f
-                translationY = 0f
-                return true
-            }
-        }
-        return true
-    }
-
-    private inner class MouseBodyView : View(activity) {
+    private inner class MouseCircleButton(private val kind: MouseButtonKind) : View(activity) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val shell = Path()
-        private val gray = Color.rgb(163, 163, 163)
-        private val outline = Color.rgb(115, 115, 115)
+        private val buttonClip = Path()
+        private val wheelRect = RectF()
+        private val blue = Color.rgb(47, 124, 246) // #2F7CF6
+        private val outline = Color.rgb(34, 38, 44) // #22262C
 
         init {
-            setLayerType(LAYER_TYPE_SOFTWARE, null)
-            isClickable = false
-            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            isClickable = true
+            elevation = dpF(6f)
+            contentDescription = when (kind) {
+                MouseButtonKind.LEFT -> "鼠标左键（点击或按住拖动）"
+                MouseButtonKind.RIGHT -> "鼠标右键（点击或按住）"
+                MouseButtonKind.MIDDLE -> "鼠标中键（点击或按住）"
+            }
+        }
+
+        private fun isDown() = when (kind) {
+            MouseButtonKind.LEFT -> leftPressed
+            MouseButtonKind.RIGHT -> rightPressed
+            MouseButtonKind.MIDDLE -> middlePressed
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            val pad = dpF(FloatingMouseMath.BODY_INSET_DP.toFloat())
-            val sx = (width - pad * 2f) / 104f
-            val sy = (height - pad * 2f) / 120f
-            if (sx <= 0f || sy <= 0f) return
-            canvas.save()
-            canvas.translate(pad, pad)
-            canvas.scale(sx, sy)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            if (w <= 0f || h <= 0f) return
+            val cx = w * 0.5f
+            val cy = h * 0.5f
+            val r = minOf(w, h) * 0.5f - dpF(1f)
+            val down = isDown()
+
+            paint.style = Paint.Style.FILL
+            paint.color = if (down) Color.argb(220, 62, 68, 76) else Color.argb(184, 82, 87, 94)
+            canvas.drawCircle(cx, cy, r, paint)
+
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = dpF(if (down) 2f else 1f)
+            paint.color = if (down) blue else Color.argb(68, 255, 255, 255)
+            canvas.drawCircle(cx, cy, r - paint.strokeWidth * 0.5f, paint)
+
+            val mw = dpF(21f)
+            val mh = dpF(30f)
+            val ml = cx - mw * 0.5f
+            val mt = cy - mh * 0.5f
+            val mr = ml + mw
+            val mb = mt + mh
+            val topR = mw * 0.48f
+            val botR = mw * 0.48f
+            val splitY = mt + mh * 0.46f
 
             shell.reset()
-            shell.moveTo(46f, 1f)
-            shell.lineTo(58f, 1f)
-            shell.cubicTo(82.8f, 1f, 103f, 21.2f, 103f, 46f)
-            shell.lineTo(103f, 88f)
-            shell.cubicTo(103f, 105.1f, 89.1f, 119f, 72f, 119f)
-            shell.lineTo(32f, 119f)
-            shell.cubicTo(14.9f, 119f, 1f, 105.1f, 1f, 88f)
-            shell.lineTo(1f, 46f)
-            shell.cubicTo(1f, 21.2f, 21.2f, 1f, 46f, 1f)
-            shell.close()
+            shell.addRoundRect(
+                RectF(ml, mt, mr, mb),
+                floatArrayOf(topR, topR, topR, topR, botR, botR, botR, botR),
+                Path.Direction.CW
+            )
 
-            // Light glass shell with a soft drop shadow so it reads on any remote desktop.
             paint.style = Paint.Style.FILL
-            paint.color = Color.argb(246, 245, 247, 246)
-            paint.setShadowLayer(dpF(10f) / minOf(sx, sy), 0f, dpF(2.5f) / sy, Color.argb(86, 0, 0, 0))
+            paint.color = Color.WHITE
             canvas.drawPath(shell, paint)
-            paint.clearShadowLayer()
 
-            // The pressed button halves tint like kuku's mouse shell.
             canvas.save()
             canvas.clipPath(shell)
-            paint.style = Paint.Style.FILL
-            paint.color = gray
-            if (leftPressed) canvas.drawRect(0f, 0f, 52f, 60f, paint)
-            if (rightPressed) canvas.drawRect(52f, 0f, 104f, 60f, paint)
-            canvas.restore()
-
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = 1.4f / minOf(sx, sy)
-            paint.color = Color.argb(190, 115, 115, 115)
-            canvas.drawLine(52f, 1.5f, 52f, 60f, paint)
-            canvas.drawLine(1.5f, 60f, 102.5f, 60f, paint)
-
-            paint.strokeWidth = 1.9f / minOf(sx, sy)
-            paint.color = outline
-            canvas.drawPath(shell, paint)
-            canvas.restore()
-        }
-    }
-
-    private inner class MouseButtonZone(
-        private val labelText: String,
-        private val isRight: Boolean
-    ) : View(activity) {
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-
-        init {
-            contentDescription = if (isRight) "鼠标右键（支持按住不放或点击）" else "鼠标左键（支持按住拖动或点击）"
-            isClickable = true
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val pressed = if (isRight) rightPressed else leftPressed
-            val w = width.toFloat()
-            val h = height.toFloat()
-            if (w <= 0f || h <= 0f) return
-
-            paint.style = Paint.Style.FILL
-            paint.color = if (pressed) Color.rgb(38, 38, 38) else Color.argb(210, 115, 115, 115)
-            paint.textSize = dpF(12.5f)
-            paint.typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            paint.textAlign = Paint.Align.CENTER
-            val fm = paint.fontMetrics
-            val textY = h * 0.66f - (fm.ascent + fm.descent) * 0.5f
-            canvas.drawText(labelText, w * 0.5f, textY, paint)
-
-            paint.color = if (pressed) Color.argb(220, 38, 38, 38) else Color.argb(170, 115, 115, 115)
-            paint.textSize = dpF(8.5f)
-            paint.typeface = Typeface.DEFAULT
-            canvas.drawText(if (isRight) "R" else "L", w * 0.5f, h * 0.88f, paint)
-        }
-    }
-
-    private inner class MouseWheelZone : View(activity) {
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val rect = RectF()
-        private val innerRect = RectF()
-        private val path = Path()
-
-        init {
-            contentDescription = "鼠标滚轮（上下滑动滚动页面，轻点为中键）"
-            isClickable = true
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            super.onDraw(canvas)
-            val w = width.toFloat()
-            val h = height.toFloat()
-            if (w <= 0f || h <= 0f) return
-
-            // Outer recessed slot
-            rect.set(0.5f, 0.5f, w - 0.5f, h - 0.5f)
-            paint.style = Paint.Style.FILL
-            paint.color = Color.argb(230, 12, 18, 17)
-            val outerR = dpF(11f)
-            canvas.drawRoundRect(rect, outerR, outerR, paint)
-
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dpF(1f)
-            paint.color = if (wheelPressed) UiTheme.hudTileActiveStroke else UiTheme.hudLine
-            canvas.drawRoundRect(rect, outerR, outerR, paint)
-
-            // Tactile roller cylinder
-            val padX = dpF(5f)
-            val padY = dpF(8f)
-            innerRect.set(padX, padY, w - padX, h - padY)
-            val wheelR = dpF(7f)
-            paint.style = Paint.Style.FILL
-            paint.shader = LinearGradient(
-                0f, innerRect.top, 0f, innerRect.bottom,
-                intArrayOf(
-                    Color.rgb(24, 34, 32),
-                    if (wheelPressed) Color.rgb(42, 92, 83) else Color.rgb(52, 68, 64),
-                    Color.rgb(22, 31, 30)
-                ),
-                floatArrayOf(0f, 0.5f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            canvas.drawRoundRect(innerRect, wheelR, wheelR, paint)
-            paint.shader = null
-
-            // Rolling horizontal ridges clipped inside wheel cylinder
-            canvas.save()
-            path.reset()
-            path.addRoundRect(innerRect, wheelR, wheelR, Path.Direction.CW)
-            canvas.clipPath(path)
-
-            val step = dpF(6.5f)
-            val phase = ((wheelOffsetPx % step) + step) % step
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dpF(1.3f)
-            var y = innerRect.top - step + phase
-            val x1 = innerRect.left + dpF(3.5f)
-            val x2 = innerRect.right - dpF(3.5f)
-            while (y <= innerRect.bottom + step) {
-                val midDist = abs(y - innerRect.centerY()) / (innerRect.height() * 0.5f).coerceAtLeast(1f)
-                val alpha = (1f - midDist * 0.72f).coerceIn(0.2f, 1f)
-                paint.color = if (wheelPressed) {
-                    Color.argb((alpha * 240).toInt(), 138, 224, 208)
-                } else {
-                    Color.argb((alpha * 210).toInt(), 196, 214, 208)
+            when (kind) {
+                MouseButtonKind.LEFT -> {
+                    paint.color = blue
+                    buttonClip.reset()
+                    buttonClip.addRect(ml, mt, cx, splitY, Path.Direction.CW)
+                    canvas.drawPath(buttonClip, paint)
                 }
-                canvas.drawLine(x1, y, x2, y, paint)
-                y += step
+                MouseButtonKind.RIGHT -> {
+                    paint.color = blue
+                    buttonClip.reset()
+                    buttonClip.addRect(cx, mt, mr, splitY, Path.Direction.CW)
+                    canvas.drawPath(buttonClip, paint)
+                }
+                MouseButtonKind.MIDDLE -> {
+                    val pillW = dpF(4.4f)
+                    val pillH = dpF(8.4f)
+                    val pillTop = mt + dpF(3.8f)
+                    wheelRect.set(cx - pillW * 0.5f, pillTop, cx + pillW * 0.5f, pillTop + pillH)
+                    paint.color = if (down) blue else outline
+                    canvas.drawRoundRect(wheelRect, pillW * 0.5f, pillW * 0.5f, paint)
+                }
             }
             canvas.restore()
 
-            // Subtle up/down micro chevrons on outer bezel
             paint.style = Paint.Style.STROKE
-            paint.strokeWidth = dpF(1.1f)
-            paint.strokeCap = Paint.Cap.ROUND
-            paint.color = if (wheelPressed) UiTheme.hudTileActiveStroke else UiTheme.hudMuted
-            val cx = w * 0.5f
-            val arrowHalfW = dpF(3f)
-            val topY = dpF(4.8f)
-            canvas.drawLine(cx - arrowHalfW, topY + dpF(1.6f), cx, topY, paint)
-            canvas.drawLine(cx, topY, cx + arrowHalfW, topY + dpF(1.6f), paint)
-            val botY = h - dpF(4.8f)
-            canvas.drawLine(cx - arrowHalfW, botY - dpF(1.6f), cx, botY, paint)
-            canvas.drawLine(cx, botY, cx + arrowHalfW, botY - dpF(1.6f), paint)
+            paint.strokeWidth = dpF(1.6f)
+            paint.color = outline
+            canvas.drawPath(shell, paint)
+            canvas.drawLine(ml, splitY, mr, splitY, paint)
+            canvas.drawLine(cx, mt, cx, splitY, paint)
+
+            if (kind == MouseButtonKind.MIDDLE) {
+                val pillW = dpF(4.4f)
+                val pillH = dpF(8.4f)
+                val pillTop = mt + dpF(3.8f)
+                wheelRect.set(cx - pillW * 0.5f, pillTop, cx + pillW * 0.5f, pillTop + pillH)
+                paint.style = Paint.Style.FILL
+                paint.color = if (down) blue else outline
+                canvas.drawRoundRect(wheelRect, pillW * 0.5f, pillW * 0.5f, paint)
+            }
         }
     }
 
-    private inner class MouseGripZone : View(activity) {
-        var active = false
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val pillRect = RectF()
+    private inner class WheelSliderView : FrameLayout(activity) {
+        private val thumb = WheelThumbView()
+        private val thumbW = dp(28)
+        private val thumbH = dp(48)
+        private val padV = dp(6)
 
         init {
-            contentDescription = "按住拖动悬浮鼠标位置"
             isClickable = true
+            elevation = dpF(6f)
+            contentDescription = "竖向滚轮滑块（拖动滚动，停在顶部或底部连续滚动，轻点上下翻页）"
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(12f)
+                setColor(Color.argb(200, 20, 23, 28))
+                setStroke(dp(1), Color.argb(56, 255, 255, 255))
+            }
+            addView(thumb, LayoutParams(thumbW, thumbH, Gravity.CENTER))
         }
+
+        fun maxThumbTravel(): Float = ((height - thumbH - padV * 2) * 0.5f).coerceAtLeast(0f)
+
+        fun setThumbOffset(offsetPx: Float) {
+            thumb.translationY = offsetPx
+        }
+
+        fun cancelThumbAnim() {
+            thumb.animate().cancel()
+        }
+
+        fun animateThumbBack() {
+            thumb.animate()
+                .translationY(0f)
+                .setDuration(150L)
+                .setInterpolator(springBack)
+                .start()
+        }
+
+        override fun invalidate() {
+            super.invalidate()
+            thumb.invalidate()
+        }
+    }
+
+    private inner class WheelThumbView : View(activity) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val tri = Path()
+        private val blue = Color.rgb(47, 124, 246)
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
@@ -583,16 +723,31 @@ class FloatingMousePad(private val activity: Activity) : FrameLayout(activity) {
             if (w <= 0f || h <= 0f) return
 
             paint.style = Paint.Style.FILL
-            paint.color = if (active) Color.argb(34, 17, 120, 105) else Color.TRANSPARENT
-            canvas.drawRect(0f, 0f, w, h, paint)
+            paint.color = if (wheelActive) Color.WHITE else Color.rgb(221, 225, 231)
+            canvas.drawRoundRect(0f, 0f, w, h, dpF(9f), dpF(9f), paint)
 
-            val pillW = dpF(36f)
-            val pillH = dpF(4f)
             val cx = w * 0.5f
             val cy = h * 0.5f
-            pillRect.set(cx - pillW * 0.5f, cy - pillH * 0.5f, cx + pillW * 0.5f, cy + pillH * 0.5f)
-            paint.color = if (active) UiTheme.brand else Color.argb(150, 115, 115, 115)
-            canvas.drawRoundRect(pillRect, pillH * 0.5f, pillH * 0.5f, paint)
+            val halfW = dpF(4.2f)
+            val triH = dpF(4.5f)
+            val gap = dpF(11.5f)
+
+            paint.color = blue
+            tri.reset()
+            tri.moveTo(cx, cy - gap - triH * 0.5f)
+            tri.lineTo(cx - halfW, cy - gap + triH * 0.5f)
+            tri.lineTo(cx + halfW, cy - gap + triH * 0.5f)
+            tri.close()
+            canvas.drawPath(tri, paint)
+
+            canvas.drawCircle(cx, cy, dpF(2.7f), paint)
+
+            tri.reset()
+            tri.moveTo(cx, cy + gap + triH * 0.5f)
+            tri.lineTo(cx - halfW, cy + gap - triH * 0.5f)
+            tri.lineTo(cx + halfW, cy + gap - triH * 0.5f)
+            tri.close()
+            canvas.drawPath(tri, paint)
         }
     }
 

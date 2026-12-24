@@ -635,7 +635,7 @@ void zero_delivery_severe_policer_cuts_fast_and_settles() {
     CHECK(held.policer_cap() > 0);
 
     // Clean nonzero delivery before the deadline confirms the cut, then
-    // releases it through normal upward probes when capacity has recovered.
+    // releases it through cautious upward probes when capacity has recovered.
     for (int64_t now = cut_at + 50'000; now <= cut_at + 8'000'000; now += 50'000) {
       const uint32_t wire = rc.rate();
       rc.on_feedback(now, 2, 0, 0, true, wire, wire);
@@ -645,7 +645,7 @@ void zero_delivery_severe_policer_cuts_fast_and_settles() {
       }
     }
     CHECK(!rc.policer_probe_active());
-    CHECK(rc.policer_cap() == 0 && rc.rate() > cut_rate * 1.5);
+    CHECK(rc.policer_cap() == 0 && rc.rate() > cut_rate * 1.25);
   }
 }
 
@@ -1087,6 +1087,73 @@ void app_limited_traffic_does_not_clear_policer_cap() {
   CHECK(rc.rate() > 3'000'000);
 }
 
+void aligned_sent_payload_rate_avoids_overhead_distortion() {
+  RateController rc(4'000'000, 250'000, 12'000'000);
+  rc.on_rtt(60);
+  // 250 ms window carrying 31,250 payload bytes == 1,000,000 bps.
+  rc.on_sent_payload(0, 10'000);
+  rc.on_sent_payload(125'000, 10'000);
+  rc.on_sent_payload(250'000, 11'250);
+  CHECK(rc.sent_payload_bps() == 1'000'000);
+
+  // Calling on_feedback with sent_bps=0 uses the aligned payload rate, so ~15% random
+  // loss with matching delivered payload bytes (850 kbps) does not latch a false cap.
+  for (int64_t t = 300'000; t <= 1'000'000; t += 100'000)
+    rc.on_feedback(t, 2, 0.15, 0.15, true, 850'000, 0);
+  CHECK(rc.policer_cap() == 0);
+  CHECK(rc.rate() >= 3'900'000);
+
+  // Cumulative helper tracks UdpLink::payload_sent_bytes() deltas on 250 ms windows.
+  rc.reset_sent_payload();
+  CHECK(rc.sent_payload_bps() == 0);
+  rc.observe_sent_payload_total(1'000'000, 50'000);
+  rc.observe_sent_payload_total(1'250'000, 112'500);
+  CHECK(rc.sent_payload_bps() == 2'000'000);
+}
+
+void payload_rate_policer_up_probe_recovers_while_idle_holds_cap() {
+  // Latch policer_cap near ~6 Mbps on a 12 Mbps max link using payload-aligned send rates.
+  RateController rc(12'000'000, 250'000, 12'000'000);
+  rc.on_rtt(70);
+  constexpr double kPayloadRatio = 1100.0 / 1206.0;
+  uint64_t total_payload_bytes = 0;
+  for (int64_t now = 0; now <= 2'000'000; now += 50'000) {
+    const uint32_t wire_bps = rc.rate();
+    const uint32_t payload_bps = uint32_t(double(wire_bps) * kPayloadRatio);
+    total_payload_bytes += uint64_t(payload_bps) * 50'000 / 8'000'000;
+    rc.observe_sent_payload_total(now, total_payload_bytes);
+    const uint32_t delivered = std::min(payload_bps, uint32_t(6'000'000.0 * kPayloadRatio));
+    const double loss = payload_bps > delivered ? 1.0 - double(delivered) / payload_bps : 0.0;
+    rc.on_feedback(now, 2, loss, loss, true, delivered, 0);
+  }
+  const uint32_t latched_cap = rc.policer_cap();
+  CHECK(latched_cap >= 4'500'000 && latched_cap <= 6'500'000);
+
+  // Idle/app-limited payload traffic (~50% of cap) must NOT clear policer_cap.
+  RateController idle = rc;
+  uint64_t idle_bytes = total_payload_bytes;
+  for (int64_t now = 2'050'000; now <= 10'000'000; now += 50'000) {
+    const uint32_t payload_bps = uint32_t(double(latched_cap) * 0.50 * kPayloadRatio);
+    idle_bytes += uint64_t(payload_bps) * 50'000 / 8'000'000;
+    idle.observe_sent_payload_total(now, idle_bytes);
+    idle.on_feedback(now, 2, 0.0, 0.0, true, payload_bps, 0);
+    CHECK(idle.policer_cap() > 0);
+    CHECK(idle.rate() <= latched_cap);
+  }
+
+  // Active clean traffic sending at the +20% probed wire rate (~91% payload) MUST pass
+  // tested_above_prev_cap and release policer_cap instead of falsely reverting.
+  for (int64_t now = 2'050'000; now <= 10'000'000; now += 50'000) {
+    const uint32_t wire_bps = rc.rate();
+    const uint32_t payload_bps = uint32_t(double(wire_bps) * kPayloadRatio);
+    total_payload_bytes += uint64_t(payload_bps) * 50'000 / 8'000'000;
+    rc.observe_sent_payload_total(now, total_payload_bytes);
+    rc.on_feedback(now, 2, 0.0, 0.0, true, payload_bps, 0);
+  }
+  CHECK(rc.policer_cap() == 0);
+  CHECK(rc.rate() > latched_cap * 1.25);
+}
+
 int main() {
   {
     RateController fast(10'000'000, 250'000, 24'000'000);
@@ -1154,5 +1221,7 @@ int main() {
   conflicting_ceiling_evidence_does_not_restore_pre_cut_rate();
   active_policer_up_probe_preserves_state_until_completion();
   app_limited_traffic_does_not_clear_policer_cap();
+  aligned_sent_payload_rate_avoids_overhead_distortion();
+  payload_rate_policer_up_probe_recovers_while_idle_holds_cap();
   std::puts("rdpt_rate_tests passed");
 }

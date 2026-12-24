@@ -48,6 +48,8 @@ class NvEncoder : public webrtc::VideoEncoder {
   void set_temporal_t1_enabled(bool enabled){temporal_t1_enabled_=enabled;}
   bool last_frame_droppable()const{return last_frame_droppable_;}
   bool temporal_t1_supported()const{return temporal_t1_supported_;}
+  uint64_t t1_requested()const{return t1_requested_;}
+  uint64_t t1_confirmed()const{return t1_confirmed_;}
   int InitEncode(const webrtc::VideoCodec* codec,const Settings& settings)override{
     Release();codec_=*codec;settings_=settings;network_fps=240;int result=initialize();
     if(result!=0&&fallback_){Release();software_=true;std::cerr<<"NVENC unavailable; software H264 fallback\n";return fallback_->InitEncode(codec,settings);}
@@ -57,7 +59,7 @@ class NvEncoder : public webrtc::VideoEncoder {
   int32_t Release()override{
     if(encoder_){for(auto& r:registrations_)api_.nvEncUnregisterResource(encoder_,r.handle);registrations_.clear();if(input_)api_.nvEncDestroyInputBuffer(encoder_,input_);if(output_)api_.nvEncDestroyBitstreamBuffer(encoder_,output_);api_.nvEncDestroyEncoder(encoder_);}
     input_=nullptr;output_=nullptr;encoder_=nullptr;device_.Reset();gpu_=nullptr;if(library_)FreeLibrary(library_);library_=nullptr;
-    if(fallback_&&software_)fallback_->Release();software_=false;first_=true;hevc_active_=false;hevc_init_failed_=false;encoded_frames_=0;last_frame_gdr_=last_frame_droppable_=false;gdr_supported_=temporal_t1_supported_=false;refs_.clear();ltr_slots_={};pending_use_ltr_slot_=-1;last_marked_ltr_slot_=-1;frames_since_ltr_=0;ltr_enabled_=false;has_acked_=false;last_acked_frame_=0;last_encode_ts_=0;ref_seq_=0;keyframes_gate_.reset();return 0;
+    if(fallback_&&software_)fallback_->Release();software_=false;first_=true;hevc_active_=false;hevc_init_failed_=false;encoded_frames_=0;t1_requested_=t1_confirmed_=0;last_frame_gdr_=last_frame_droppable_=false;gdr_supported_=temporal_t1_supported_=false;refs_.clear();ltr_slots_={};pending_use_ltr_slot_=-1;last_marked_ltr_slot_=-1;frames_since_ltr_=0;ltr_enabled_=false;has_acked_=false;last_acked_frame_=0;last_encode_ts_=0;ref_seq_=0;keyframes_gate_.reset();return 0;
   }
   void observe_ack(uint32_t ack_frame){
     last_acked_frame_.store(ack_frame);
@@ -152,7 +154,14 @@ class NvEncoder : public webrtc::VideoEncoder {
     NV_ENC_PIC_PARAMS pic{NV_ENC_PIC_PARAMS_VER};pic.inputWidth=codec_.width;pic.inputHeight=codec_.height;pic.outputBitstream=output_;pic.pictureStruct=NV_ENC_PIC_STRUCT_FRAME;pic.inputTimeStamp=pic_ts;pic.encodePicFlags=key?(NV_ENC_PIC_FLAG_FORCEIDR|NV_ENC_PIC_FLAG_OUTPUT_SPSPPS):0;
     last_frame_gdr_=!key&&gdr_supported_&&gdr_enabled_&&((encoded_frames_%180u)<30u);
     last_frame_droppable_=false;
-    if(!key&&temporal_t1_enabled_&&temporal_t1_supported_&&!last_frame_gdr_&&!ltr_enabled_&&pending_use_ltr_slot_<0&&(encoded_frames_%2u)==1u){pic.pictureType=NV_ENC_PIC_TYPE_NONREF_P;last_frame_droppable_=true;}
+    bool t1_requested=false;
+    if(!key&&temporal_t1_enabled_&&temporal_t1_supported_&&!last_frame_gdr_&&!ltr_enabled_&&pending_use_ltr_slot_<0&&(encoded_frames_%2u)==1u){
+      pic.pictureType=NV_ENC_PIC_TYPE_NONREF_P;
+      t1_requested=true;
+      ++t1_requested_;
+      // With enablePTD==1, NVENC chooses picture type internally; wait to confirm bits.pictureType.
+      if(!init_.enablePTD)last_frame_droppable_=true;
+    }
     last_marked_ltr_slot_=-1;
     if(key){pending_use_ltr_slot_=-1;frames_since_ltr_=0;}
     else if(ltr_enabled_){
@@ -194,7 +203,7 @@ class NvEncoder : public webrtc::VideoEncoder {
         api_.nvEncUnlockInputBuffer(encoder_,input_);pic.inputBuffer=input_;pic.bufferFmt=NV_ENC_BUFFER_FORMAT_NV12;
       }
       NVENCSTATUS encode_status=api_.nvEncEncodePicture(encoder_,&pic);
-      if(encode_status==NV_ENC_ERR_INVALID_PARAM&&pic.pictureType==NV_ENC_PIC_TYPE_NONREF_P){temporal_t1_supported_=false;pic.pictureType=NV_ENC_PIC_TYPE_P;last_frame_droppable_=false;encode_status=api_.nvEncEncodePicture(encoder_,&pic);}
+      if(encode_status==NV_ENC_ERR_INVALID_PARAM&&pic.pictureType==NV_ENC_PIC_TYPE_NONREF_P){temporal_t1_supported_=false;t1_requested=false;pic.pictureType=NV_ENC_PIC_TYPE_P;last_frame_droppable_=false;encode_status=api_.nvEncEncodePicture(encoder_,&pic);}
       if(encode_status!=NV_ENC_SUCCESS){if(mapped)api_.nvEncUnmapInputResource(encoder_,mapped);return WEBRTC_VIDEO_CODEC_ERROR;}
     }
     auto unmap=[&]{if(mapped){std::lock_guard lock(gpu_->mutex);api_.nvEncUnmapInputResource(encoder_,mapped);}};
@@ -204,7 +213,18 @@ class NvEncoder : public webrtc::VideoEncoder {
     encoded._encodedWidth=codec_.width;encoded._encodedHeight=codec_.height;encoded.SetRtpTimestamp(frame.rtp_timestamp());encoded.capture_time_ms_=frame.timestamp_us()/1000;encoded.ntp_time_ms_=frame.ntp_time_ms();encoded.rotation_=frame.rotation();
     // Remote desktop frames should be presented promptly after decoding.
     encoded.SetPlayoutDelay(webrtc::VideoPlayoutDelay(webrtc::TimeDelta::Zero(),webrtc::TimeDelta::Millis(20)));
-    bool idr=bits.pictureType==NV_ENC_PIC_TYPE_IDR;encoded._frameType=idr?webrtc::VideoFrameType::kVideoFrameKey:webrtc::VideoFrameType::kVideoFrameDelta;encoded.qp_=int(bits.frameAvgQP);
+    bool idr=bits.pictureType==NV_ENC_PIC_TYPE_IDR;
+    if(idr||bits.pictureType==NV_ENC_PIC_TYPE_INTRA_REFRESH){
+      last_frame_droppable_=false;
+      if(idr)last_frame_gdr_=false;
+    }else if(t1_requested){
+      // Verify output bits.pictureType before marking a frame droppable (required when enablePTD==1).
+      last_frame_droppable_=!last_frame_gdr_&&(bits.pictureType==NV_ENC_PIC_TYPE_NONREF_P);
+      if(last_frame_droppable_)++t1_confirmed_;
+    }else{
+      last_frame_droppable_=false;
+    }
+    encoded._frameType=idr?webrtc::VideoFrameType::kVideoFrameKey:webrtc::VideoFrameType::kVideoFrameDelta;encoded.qp_=int(bits.frameAvgQP);
     api_.nvEncUnlockBitstream(encoder_,output_);unmap();first_=false;
     record(frame.timestamp_us(),texture!=nullptr,bits.bitstreamSizeInBytes,idr);++encoded_frames_;
     webrtc::CodecSpecificInfo info{};info.codecType=hevc_active_?webrtc::kVideoCodecH265:webrtc::kVideoCodecH264;if(!hevc_active_){info.codecSpecific.H264.packetization_mode=webrtc::H264PacketizationMode::NonInterleaved;info.codecSpecific.H264.idr_frame=idr;}
@@ -251,7 +271,7 @@ class NvEncoder : public webrtc::VideoEncoder {
     auto ms=[](double us){return std::round(us/100)/10;};
     std::cout<<"PIPELINE input="<<(gpu_frames_*2>samples_.size()?"gpu":"cpu")<<" frames="<<samples_.size()<<" capture_to_encoded_ms avg="<<ms(sum/samples_.size())<<" p50="<<ms(samples_[samples_.size()/2])<<" p95="<<ms(samples_[samples_.size()*95/100])<<" max="<<ms(samples_.back())
              <<" target_kbps="<<config_.rcParams.averageBitRate/1000<<" min_target_kbps="<<min_target_/1000<<" out_kbps="<<uint64_t(window_bytes_*8000.0/double(now-window_start_))
-             <<" keyframes="<<keyframes_<<" keyframes_deferred="<<keyframes_gate_.deferred()<<" min_fps_cap="<<min_fps_cap_<<" max_frame_kb="<<max_frame_/1024<<'\n';
+             <<" keyframes="<<keyframes_<<" keyframes_deferred="<<keyframes_gate_.deferred()<<" min_fps_cap="<<min_fps_cap_<<" max_frame_kb="<<max_frame_/1024<<" t1_req="<<t1_requested_<<" t1_ok="<<t1_confirmed_<<'\n';
     samples_.clear();gpu_frames_=0;window_start_=now;window_bytes_=0;max_frame_=0;keyframes_=0;min_target_=UINT32_MAX;min_fps_cap_=240;
   }
   NV_ENC_REGISTERED_PTR register_texture(const D3DFrame& frame){
@@ -344,6 +364,7 @@ class NvEncoder : public webrtc::VideoEncoder {
   bool software_=false,first_=true,paused_=false,enable_rfi_=false,ltr_enabled_=false,publish_network_stats_=true;
   bool hevc_enabled_=false,hevc_active_=false,hevc_init_failed_=false,gdr_enabled_=true,gdr_supported_=false,last_frame_gdr_=false,temporal_t1_enabled_=false,temporal_t1_supported_=false,last_frame_droppable_=false;
   uint32_t encoded_frames_=0;
+  uint64_t t1_requested_=0,t1_confirmed_=0;
   uint32_t dpb_refs_=1,frames_since_ltr_=0;uint64_t ref_seq_=0,last_encode_ts_=0;std::deque<std::pair<uint32_t,uint64_t>> refs_;
   std::array<LtrSlot,2> ltr_slots_{};int pending_use_ltr_slot_=-1,last_marked_ltr_slot_=-1;
   std::atomic<bool> has_acked_{false};std::atomic<uint32_t> last_acked_frame_{0};

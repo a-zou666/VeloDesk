@@ -7,8 +7,9 @@ component HudAction inherits Rectangle {
     in property <bool> primary: false;
     in property <bool> danger: false;
     callback clicked();
-    min-height: 26px; max-height: 28px;
-    min-width: max(48px, label.preferred-width + 18px);
+    in property <bool> large: false;
+    min-height: large ? 44px : 26px; max-height: large ? 44px : 28px;
+    min-width: max(large ? 88px : 48px, label.preferred-width + 18px);
     horizontal-stretch: 0;
     preferred-width: label.preferred-width + 18px;
     border-radius: 7px;
@@ -17,7 +18,7 @@ component HudAction inherits Rectangle {
     background: !enabled ? #161f1e : danger ? (touch.has-hover ? #6b2920 : #4d221d) : primary ? (touch.has-hover ? #237c72 : #1d6b62) : (touch.has-hover ? #263634 : #1d2927);
     label := Text {
         x: 7px; width: parent.width - 14px; overflow: elide;
-        text: root.text; font-size: 12px;
+        text: root.text; font-size: root.large ? 15px : 12px;
         color: !root.enabled ? #6e7d79 : root.danger ? #f6b8ae : root.primary ? #fcf9f2 : #f4efe4;
         horizontal-alignment: center; vertical-alignment: center;
     }
@@ -54,7 +55,8 @@ export component SessionWindow inherits Window {
  in-out property <bool> hud-visible: false;
  in-out property <bool> more-open;
  in-out property <bool> remote-shape;
- out property <float> bar-height: !root.hud-visible && !root.text-open && !root.more-open ? 0 : 40 + (root.more-open ? 80 : 0) + (root.text-open && !root.view-only ? 44 : 0);
+ in property <bool> surface;
+ out property <float> bar-height: root.surface ? (root.hud-visible ? 60 + (root.more-open ? 48 * root.quality-labels.length : 0) : 0) : !root.hud-visible && !root.text-open && !root.more-open ? 0 : 40 + (root.more-open ? 80 : 0) + (root.text-open && !root.view-only ? 44 : 0);
  in property <int> pointer-kind;
  in property <bool> hide-local-cursor: false;
  in-out property <bool> audio: true;
@@ -76,11 +78,13 @@ export component SessionWindow inherits Window {
  in property <float> viewport-height: screen.height / 1px;
  callback command(string);
 
+ in property <float> keyboard-lift;
  screen := Rectangle {
   x: 0px;
-  y: 0px;
+  y: -root.keyboard-lift * 1px;
+  animate y { duration: 150ms; easing: ease-out; }
   width: parent.width;
-  height: parent.height - self.y;
+  height: parent.height;
   background: #0c1211;
   TouchArea {
    width: parent.width;
@@ -142,8 +146,82 @@ export component SessionWindow inherits Window {
   }
  }
 
+ in property <string> keyboard-error;
+ if root.connected && root.keyboard-error != "" : Rectangle {
+  x: (parent.width - self.width) / 2; y: root.bar-height * 1px + 12px;
+  width: min(580px, parent.width - 24px); height: 48px;
+  background: #131b1af5; border-radius: 8px;
+  Text { text: root.keyboard-error; color: #ffcdab; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+ }
+
+ // Always-reachable translucent top-center pull-tab for Surface/touch-only users.
+ if !root.hud-visible && !root.more-open && !root.text-open : Rectangle {
+  x: (parent.width - self.width) / 2;
+  y: 0px;
+  width: 96px;
+  height: 24px;
+  background: transparent;
+  Rectangle {
+   x: (parent.width - self.width) / 2;
+   y: 0px;
+   width: 68px;
+   height: 14px;
+   border-bottom-left-radius: 7px;
+   border-bottom-right-radius: 7px;
+   border-width: 1px;
+   border-color: #364744;
+   background: #131b1aa8;
+   Rectangle {
+    x: (parent.width - self.width) / 2;
+    y: (parent.height - self.height) / 2;
+    width: 26px;
+    height: 3px;
+    border-radius: 1.5px;
+    background: #56b8a8;
+   }
+  }
+  TouchArea {
+   width: parent.width;
+   height: parent.height;
+   mouse-cursor: pointer;
+   clicked => { root.hud-visible = true; }
+  }
+ }
+
  // Compact Ink-Jade HUD top control strip (overlays video in fullscreen, auto-hidden when idle)
- if root.hud-visible || root.text-open || root.more-open : VerticalLayout {
+ if root.surface && root.hud-visible : Rectangle {
+  x: 0px; y: 0px; width: parent.width; height: 60px; background: #131b1af5;
+  HorizontalLayout {
+   padding: 8px; spacing: 10px; alignment: center;
+   HudAction {
+    large: true; text: "画质  " + root.quality-labels[root.quality-index];
+    enabled: root.connected && root.quality-labels.length > 1;
+    primary: root.more-open;
+    clicked => { root.more-open = !root.more-open; }
+   }
+   HudAction { large: true; text: root.audio ? "声音 开" : "声音 关"; primary: root.audio; clicked => { root.audio = !root.audio; root.command("audio"); } }
+   HudAction { large: true; text: "最小化"; clicked => { root.command("minimize"); } }
+   HudAction { large: true; text: "断开"; danger: true; clicked => { root.command("disconnect"); } }
+  }
+ }
+ if root.surface && root.hud-visible && root.more-open : Rectangle {
+  x: 0px; y: 60px; width: parent.width; height: root.quality-labels.length * 48px;
+  background: #131b1af5;
+  VerticalLayout {
+   alignment: center; spacing: 4px;
+   for label[index] in root.quality-labels : HudAction {
+    large: true; text: label; primary: index == root.quality-index;
+    clicked => {
+     root.more-open = false;
+     if root.quality-index != index {
+      root.quality-index = index;
+      root.command("quality");
+     }
+    }
+   }
+  }
+ }
+ if !root.surface && (root.hud-visible || root.text-open || root.more-open) : VerticalLayout {
   x: 0px; y: 0px; width: parent.width;
   padding: 0px; spacing: 0px;
   Rectangle {
@@ -158,9 +236,9 @@ export component SessionWindow inherits Window {
     Text { text: root.device-name == "" ? "远程电脑" : root.device-name; font-weight: 700; color: #f4efe4; font-size: 12.5px; vertical-alignment: center; overflow: elide; max-width: 140px; }
     Rectangle { horizontal-stretch: 1; }
     HudAction { text: "最小化"; clicked => { root.command("minimize"); } }
-    if !root.view-only : HudAction { text: root.captured ? "释放键盘" : "捕获键盘"; primary: root.captured; enabled: root.connected; reason: "连接后可用"; clicked => { root.captured = !root.captured; root.command("capture"); } }
-    HudAction { text: root.more-open ? "收起" : "更多"; primary: root.more-open; clicked => { root.more-open = !root.more-open; } }
+    HudAction { text: root.more-open ? "收起更多" : "更多"; primary: root.more-open; clicked => { root.more-open = !root.more-open; } }
     HudAction { text: "断开"; danger: true; clicked => { root.command("disconnect"); } }
+    HudAction { text: "隐藏"; clicked => { root.command("hide-hud"); } }
    }
   }
   if root.more-open : Rectangle {
@@ -169,14 +247,16 @@ export component SessionWindow inherits Window {
     padding: 6px; spacing: 6px; alignment: center;
     ComboBox { model: root.quality-labels; current-index <=> root.quality-index; enabled: root.connected; min-width: 136px; max-width: 176px; horizontal-stretch: 0; height: 28px; selected => { root.command("quality"); } }
     HudAction { text: root.audio ? "声音 开" : "声音 关"; primary: root.audio; clicked => { root.audio = !root.audio; root.command("audio"); } }
-    if !root.view-only : HudAction { text: "文字"; primary: root.text-open; clicked => { root.text-open = !root.text-open; root.captured = false; root.command("capture"); } }
-    if !root.view-only : HudAction { text: root.remote-shape ? "远端指针" : "系统指针"; primary: root.remote-shape; clicked => { root.remote-shape = !root.remote-shape; root.command("pointer"); } }
+    if !root.view-only : HudAction { text: "发送文本"; primary: root.text-open; clicked => { root.text-open = !root.text-open; root.captured = false; root.command("capture"); } }
+    if !root.view-only : HudAction { text: root.remote-shape ? "远端鼠标样式" : "本机鼠标样式"; primary: root.remote-shape; clicked => { root.remote-shape = !root.remote-shape; root.command("pointer"); } }
    }
   }
   if root.more-open : Rectangle {
    height: 40px; background: #182220;
    HorizontalLayout {
     padding: 6px; spacing: 6px; alignment: center;
+    if !root.view-only : HudAction { text: "触摸键盘"; enabled: root.connected && !root.captured; reason: root.captured ? "请先关闭快捷键转发" : "连接后可用"; clicked => { root.command("touch-keyboard"); } }
+    if !root.view-only : HudAction { text: root.captured ? "快捷键转发 开" : "快捷键转发 关"; primary: root.captured; enabled: root.connected; reason: "连接后可用"; clicked => { root.captured = !root.captured; root.command("capture"); } }
     HudAction { text: "状态"; primary: root.status-open; clicked => { root.command("status"); } }
     HudAction { text: "复制诊断"; clicked => { root.command("diagnostics"); } }
     HudAction { text: "上传日志"; clicked => { root.command("upload-diagnostics"); } }

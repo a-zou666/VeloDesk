@@ -35,11 +35,12 @@ class SlidingFecEncoder {
     if (!recent_.empty() && recent_.back().bytes.size() > max_tail_) max_tail_ = recent_.back().bytes.size();
 
     const double l = std::max(0.0, std::min(loss, 1.0));
-    const double b = std::max(0.0, std::min(burst, 1.0));
+    const double loss_score = std::clamp((l - 0.008) / 0.15, 0.0, 1.0);
+    // `burst` is the average burst length (>= 1.0), not a 0..1 ratio.
+    const double burst_score = std::clamp((burst - 1.0) / 5.0, 0.0, 1.0);
     // Move from an eight shard cadence toward three as measured loss/burst rises.
-    const double severity = std::max(l, b * 0.8);
-    const size_t stride = size_t(std::lround(8.0 - 5.0 *
-        std::max(0.0, std::min(1.0, (severity - 0.008) / 0.20))));
+    const double severity = std::max(loss_score, burst_score * 0.8);
+    const size_t stride = size_t(std::lround(8.0 - 5.0 * severity));
     if (loss < 0.008 || ++since_parity_ < stride) return out;
     since_parity_ = 0;
 

@@ -45,6 +45,7 @@ struct Frame {
   std::vector<uint8_t> data;
   int64_t capture_ms = 0;  // sender clock
   bool recovery = false;
+  bool droppable = false;
 };
 
 // RDPT receiver. Rebuilds frames from any k shards per block and hands them out strictly in
@@ -274,7 +275,7 @@ class Receiver {
             need_recovery_ = false;
             recovery_requested_at_ = 0;
           }
-          out.push_back({next_, pf.key, std::move(pf.data), pf.capture_ms, pf.recovery});
+          out.push_back({next_, pf.key, std::move(pf.data), pf.capture_ms, pf.recovery, pf.droppable});
           delivered_any_ = true;
           last_delivered_ = next_;
           drop(next_);
@@ -291,7 +292,15 @@ class Receiver {
       if (later != frames_.end() && ((need_key_ || need_recovery_) && later->second.done && !is_useless(later->second))) {
         ++dropped_; ++next_; continue;
       }
-      if (later != frames_.end() && now_us - later->second.first_us > limit_us) { request_repair(now_us); ++dropped_; ++next_; continue; }
+      if (later != frames_.end()) {
+        const uint32_t gap = later->first - next_;
+        // Bound stalls for small whole-frame gaps (e.g. a fully lost T1 or unrecoverable frame)
+        // while still leaving >= 1.5*RTT + 25 ms for real reference-frame FEC/NACK repair.
+        const int64_t gap_limit_us = (delivered_any_ && gap <= 2 && !need_key_ && !need_recovery_)
+            ? std::clamp<int64_t>(int64_t(rtt_ms_ * 1500.0) + 25000, 75000, limit_us)
+            : limit_us;
+        if (now_us - later->second.first_us > gap_limit_us) { request_repair(now_us); ++dropped_; ++next_; continue; }
+      }
       return;
     }
   }

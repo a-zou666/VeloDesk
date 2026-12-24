@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <optional>
 #include <mutex>
@@ -93,6 +94,65 @@ class D3DFrame final : public webrtc::VideoFrameBuffer {
   GpuShared* gpu_;Microsoft::WRL::ComPtr<ID3D11Texture2D> texture_;int width_,height_;uint64_t id_;
 };
 
+// Unified capture plan published by RdptHost and consumed by DesktopSource so
+// resolution scaling happens on the GPU (or single-pass CPU resize) without
+// fighting WebRTC's ScaleLadder or triggering ToI420()+I420Scale() readbacks.
+struct CapturePlan {
+  int encode_width = 0;
+  int encode_height = 0;
+  int capture_fps = 0;
+  uint64_t generation = 0;
+  bool active = false;
+};
+
+class CapturePlanState {
+ public:
+  uint64_t publish(int encode_width, int encode_height, int capture_fps) {
+    std::lock_guard lock(mutex_);
+    if (plan_.active &&
+        plan_.encode_width == encode_width &&
+        plan_.encode_height == encode_height &&
+        plan_.capture_fps == capture_fps) {
+      return plan_.generation;
+    }
+    plan_.encode_width = encode_width;
+    plan_.encode_height = encode_height;
+    plan_.capture_fps = capture_fps;
+    plan_.active = true;
+    ++plan_.generation;
+    active_.store(true, std::memory_order_release);
+    return plan_.generation;
+  }
+  void clear() {
+    std::lock_guard lock(mutex_);
+    if (!plan_.active && plan_.encode_width == 0 && plan_.encode_height == 0 && plan_.capture_fps == 0) {
+      return;
+    }
+    const uint64_t next_gen = plan_.generation + 1;
+    plan_ = {};
+    plan_.generation = next_gen;
+    failed_generation_.store(0, std::memory_order_release);
+    active_.store(false, std::memory_order_release);
+  }
+  CapturePlan read() const {
+    if (!active_.load(std::memory_order_acquire)) return {};
+    std::lock_guard lock(mutex_);
+    return plan_;
+  }
+  bool active() const { return active_.load(std::memory_order_acquire); }
+  void report_failed(uint64_t generation) {
+    if (generation != 0) failed_generation_.store(generation, std::memory_order_release);
+  }
+  uint64_t failed_generation() const {
+    return failed_generation_.load(std::memory_order_acquire);
+  }
+ private:
+  mutable std::mutex mutex_;
+  CapturePlan plan_{};
+  std::atomic<bool> active_{false};
+  std::atomic<uint64_t> failed_generation_{0};
+};
+
 class GpuDesktop {
  public:
   enum class Result{changed,unchanged,timeout,lost,error};
@@ -147,12 +207,13 @@ class GpuDesktop {
   // Changes only the converted size; the copied desktop image and duplication stay. Frames already
   // handed out keep their own textures. On failure the previous size stays in effect.
   bool resize(int new_width,int new_height){
+    if(new_width<2||new_height<2)return false;
     if(new_width==out_width&&new_height==out_height)return true;
     std::lock_guard lock(gpu_->mutex);
     auto old=std::make_tuple(enumerator_,processor_,input_,outputs_,pool_,done_);const int old_width=out_width,old_height=out_height;
     enumerator_.Reset();processor_.Reset();input_.Reset();outputs_.clear();pool_.clear();done_.Reset();
     out_width=new_width;out_height=new_height;
-    if(processor())return true;
+    if(processor()){pending_index_.reset();return true;}
     std::tie(enumerator_,processor_,input_,outputs_,pool_,done_)=old;out_width=old_width;out_height=old_height;
     return false;
   }

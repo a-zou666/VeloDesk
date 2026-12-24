@@ -9,6 +9,339 @@ import android.view.*
 import android.view.animation.DecelerateInterpolator
 import android.widget.*
 
+/** Pure per-pointer ownership state for unified multi-touch routing (unit-testable without Robolectric). */
+internal class MultiTouchRouterState<T : Any>(
+    private val singlePointerTargets: Set<T>
+) {
+    private val owners = LinkedHashMap<Int, T>()
+    private val downTimes = HashMap<T, Long>()
+
+    val isEmpty: Boolean get() = owners.isEmpty()
+
+    fun ownerOf(pointerId: Int): T? = owners[pointerId]
+
+    fun pointersFor(target: T): List<Int> = owners.entries.filter { it.value == target }.map { it.key }
+
+    fun activeTargets(): List<T> = owners.values.distinct()
+
+    fun hasOwner(target: T): Boolean = owners.values.any { it == target }
+
+    fun isSinglePointerLocked(target: T): Boolean = target in singlePointerTargets && hasOwner(target)
+
+    /**
+     * Assigns [pointerId] to [target] (or null to consume/ignore if single-pointer target is locked).
+     * Returns true if [target] transitioned from 0 -> 1 active pointer (emit ACTION_DOWN).
+     */
+    fun assign(pointerId: Int, target: T?, eventTimeMs: Long): Boolean {
+        if (target == null) {
+            owners.remove(pointerId)
+            return false
+        }
+        val wasEmpty = !hasOwner(target)
+        owners[pointerId] = target
+        if (wasEmpty) downTimes[target] = eventTimeMs
+        return wasEmpty
+    }
+
+    fun downTimeOf(target: T, fallbackMs: Long): Long = downTimes[target] ?: fallbackMs
+
+    /**
+     * Removes [pointerId] and returns pair of (target, becameEmpty).
+     * If becameEmpty is true, emit ACTION_UP; otherwise emit ACTION_POINTER_UP.
+     */
+    fun remove(pointerId: Int): Pair<T, Boolean>? {
+        val target = owners.remove(pointerId) ?: return null
+        val becameEmpty = !hasOwner(target)
+        if (becameEmpty) downTimes.remove(target)
+        return target to becameEmpty
+    }
+
+    /** Returns any active pointerIds missing from [presentIds] and removes them. */
+    fun removeMissing(presentIds: Set<Int>): Map<T, List<Int>> {
+        val dropped = LinkedHashMap<T, MutableList<Int>>()
+        val it = owners.entries.iterator()
+        while (it.hasNext()) {
+            val (pid, target) = it.next()
+            if (pid !in presentIds) {
+                dropped.getOrPut(target) { ArrayList() }.add(pid)
+                it.remove()
+            }
+        }
+        for (target in dropped.keys) {
+            if (!hasOwner(target)) downTimes.remove(target)
+        }
+        return dropped
+    }
+
+    /** Removes all active pointers assigned to [target] and clears its downTime. */
+    fun clearTarget(target: T) {
+        val it = owners.entries.iterator()
+        while (it.hasNext()) {
+            if (it.next().value == target) it.remove()
+        }
+        downTimes.remove(target)
+    }
+
+    /** Clears all pointers and returns the distinct targets that had active touches (to receive ACTION_CANCEL). */
+    fun clearAll(): List<T> {
+        if (owners.isEmpty()) return emptyList()
+        val targets = owners.values.distinct()
+        owners.clear()
+        downTimes.clear()
+        return targets
+    }
+}
+
+/**
+ * Unified multi-touch routing container replacing sibling-overlay ViewGroup dispatch.
+ * Each pointerId is assigned on DOWN/POINTER_DOWN to its exact target (floating Left/Right/Middle,
+ * scroll wheel capsule, edgeHandle, toolbar/docks, or viewport) and receives isolated split
+ * MotionEvents until UP/POINTER_UP/CANCEL. Holding a floating mouse button with finger 1 while
+ * moving/dragging the remote desktop with finger 2 works reliably on every Android device.
+ */
+internal class RemoteTouchRouter(activity: Activity) : FrameLayout(activity) {
+    enum class Target {
+        STATUS_CARD,
+        STAGE_BAR,
+        KEYBOARD_DOCK,
+        MOUSE_DOCK,
+        EDGE_HANDLE,
+        FLOAT_LEFT,
+        FLOAT_RIGHT,
+        FLOAT_MIDDLE,
+        FLOAT_WHEEL,
+        VIEWPORT
+    }
+
+    var routingEnabled: (() -> Boolean)? = null
+    var targetResolver: ((Float, Float) -> Target)? = null
+    var viewForTarget: ((Target) -> View?)? = null
+
+    private val state = MultiTouchRouterState(
+        setOf(
+            Target.FLOAT_LEFT,
+            Target.FLOAT_RIGHT,
+            Target.FLOAT_MIDDLE,
+            Target.FLOAT_WHEEL,
+            Target.EDGE_HANDLE
+        )
+    )
+    private val ignoredPointers = HashSet<Int>()
+    private val rect = RectF()
+    private var cancelling = false
+
+    fun cancelActiveTouches() {
+        if (cancelling) return
+        cancelling = true
+        try {
+            ignoredPointers.clear()
+            val targets = state.clearAll()
+            if (targets.isEmpty()) return
+            val now = android.os.SystemClock.uptimeMillis()
+            val ev = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+            ev.source = InputDevice.SOURCE_TOUCHSCREEN
+            try {
+                for (target in targets) {
+                    viewForTarget?.invoke(target)?.dispatchTouchEvent(ev)
+                }
+            } finally {
+                ev.recycle()
+            }
+        } finally {
+            cancelling = false
+        }
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        val enabled = routingEnabled?.invoke() == true
+        val isTouch = ev.isFromSource(InputDevice.SOURCE_TOUCHSCREEN)
+        if (!enabled || !isTouch) {
+            if (!state.isEmpty || ignoredPointers.isNotEmpty()) cancelActiveTouches()
+            return super.dispatchTouchEvent(ev)
+        }
+        val resolver = targetResolver ?: return super.dispatchTouchEvent(ev)
+        val viewLookup = viewForTarget ?: return super.dispatchTouchEvent(ev)
+
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (!state.isEmpty || ignoredPointers.isNotEmpty()) cancelActiveTouches()
+                val pid = ev.getPointerId(0)
+                val target = resolver(ev.getX(0), ev.getY(0))
+                if (state.isSinglePointerLocked(target)) {
+                    ignoredPointers.add(pid)
+                    return true
+                }
+                state.assign(pid, target, ev.eventTime)
+                dispatchSingle(viewLookup(target), ev, 0, MotionEvent.ACTION_DOWN, state.downTimeOf(target, ev.eventTime))
+                return true
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                val actionIndex = ev.actionIndex
+                val pid = ev.getPointerId(actionIndex)
+                val target = resolver(ev.getX(actionIndex), ev.getY(actionIndex))
+                if (state.isSinglePointerLocked(target)) {
+                    ignoredPointers.add(pid)
+                    return true
+                }
+                val isFirst = state.assign(pid, target, ev.eventTime)
+                val targetView = viewLookup(target)
+                val downTime = state.downTimeOf(target, ev.eventTime)
+                if (isFirst) {
+                    dispatchSingle(targetView, ev, actionIndex, MotionEvent.ACTION_DOWN, downTime)
+                } else {
+                    val indices = collectIndices(ev, state.pointersFor(target))
+                    val localActionIndex = indices.indexOf(actionIndex)
+                    if (localActionIndex >= 0) {
+                        val action = MotionEvent.ACTION_POINTER_DOWN or (localActionIndex shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+                        dispatchSplit(targetView, ev, indices, action, downTime)
+                    }
+                }
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val present = HashSet<Int>(ev.pointerCount)
+                for (i in 0 until ev.pointerCount) present.add(ev.getPointerId(i))
+                ignoredPointers.retainAll(present)
+                val dropped = state.removeMissing(present)
+                for ((target, pids) in dropped) {
+                    if (pids.isNotEmpty()) {
+                        if (state.hasOwner(target)) {
+                            state.clearTarget(target)
+                        }
+                        sendSyntheticCancel(viewLookup(target), ev.eventTime)
+                    }
+                }
+                for (target in state.activeTargets()) {
+                    val indices = collectIndices(ev, state.pointersFor(target))
+                    if (indices.isNotEmpty()) {
+                        dispatchSplit(viewLookup(target), ev, indices, MotionEvent.ACTION_MOVE, state.downTimeOf(target, ev.eventTime))
+                    }
+                }
+                return true
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val actionIndex = ev.actionIndex
+                val pid = ev.getPointerId(actionIndex)
+                if (ignoredPointers.remove(pid)) return true
+                val target = state.ownerOf(pid) ?: return true
+                val downTime = state.downTimeOf(target, ev.eventTime)
+                val indicesBefore = collectIndices(ev, state.pointersFor(target))
+                val removed = state.remove(pid) ?: return true
+                val targetView = viewLookup(removed.first)
+                if (removed.second) {
+                    dispatchSingle(targetView, ev, actionIndex, MotionEvent.ACTION_UP, downTime)
+                } else {
+                    val localActionIndex = indicesBefore.indexOf(actionIndex)
+                    if (localActionIndex >= 0) {
+                        val action = MotionEvent.ACTION_POINTER_UP or (localActionIndex shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+                        dispatchSplit(targetView, ev, indicesBefore, action, downTime)
+                    }
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                val pid = ev.getPointerId(0)
+                if (ignoredPointers.remove(pid)) {
+                    if (!state.isEmpty) cancelActiveTouches()
+                    return true
+                }
+                val target = state.ownerOf(pid)
+                if (target != null) {
+                    val downTime = state.downTimeOf(target, ev.eventTime)
+                    val removed = state.remove(pid)
+                    if (removed != null) {
+                        dispatchSingle(viewLookup(removed.first), ev, 0, MotionEvent.ACTION_UP, downTime)
+                    }
+                }
+                if (!state.isEmpty || ignoredPointers.isNotEmpty()) cancelActiveTouches()
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                cancelActiveTouches()
+                return true
+            }
+            else -> return super.dispatchTouchEvent(ev)
+        }
+    }
+
+    private fun collectIndices(ev: MotionEvent, pointerIds: List<Int>): IntArray {
+        val out = ArrayList<Int>(pointerIds.size)
+        for (i in 0 until ev.pointerCount) {
+            if (ev.getPointerId(i) in pointerIds) out.add(i)
+        }
+        return out.toIntArray()
+    }
+
+    private fun sendSyntheticCancel(view: View?, eventTime: Long) {
+        if (view == null) return
+        val cancel = MotionEvent.obtain(eventTime, eventTime, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+        cancel.source = InputDevice.SOURCE_TOUCHSCREEN
+        try {
+            view.dispatchTouchEvent(cancel)
+        } finally {
+            cancel.recycle()
+        }
+    }
+
+    private fun dispatchSingle(view: View?, ev: MotionEvent, globalIndex: Int, action: Int, downTime: Long) {
+        dispatchSplit(view, ev, intArrayOf(globalIndex), action, downTime)
+    }
+
+    private fun dispatchSplit(view: View?, ev: MotionEvent, globalIndices: IntArray, action: Int, downTime: Long) {
+        if (view == null || globalIndices.isEmpty()) return
+        rectInAncestor(view, this, rect)
+        val count = globalIndices.size
+        val props = Array(count) { MotionEvent.PointerProperties() }
+        val coords = Array(count) { MotionEvent.PointerCoords() }
+        for (i in 0 until count) {
+            val g = globalIndices[i]
+            ev.getPointerProperties(g, props[i])
+            ev.getPointerCoords(g, coords[i])
+            coords[i].x -= rect.left
+            coords[i].y -= rect.top
+        }
+        val split = MotionEvent.obtain(
+            downTime,
+            ev.eventTime,
+            action,
+            count,
+            props,
+            coords,
+            ev.metaState,
+            ev.buttonState,
+            ev.xPrecision,
+            ev.yPrecision,
+            ev.deviceId,
+            ev.edgeFlags,
+            ev.source,
+            ev.flags
+        )
+        try {
+            view.dispatchTouchEvent(split)
+        } finally {
+            split.recycle()
+        }
+    }
+
+    companion object {
+        fun rectInAncestor(view: View, ancestor: View, out: RectF): RectF {
+            var l = 0f
+            var t = 0f
+            var curr: View? = view
+            while (curr != null && curr !== ancestor) {
+                l += curr.left + curr.translationX
+                t += curr.top + curr.translationY
+                val p = curr.parent as? View ?: break
+                l -= p.scrollX
+                t -= p.scrollY
+                curr = p
+            }
+            out.set(l, t, l + view.width, t + view.height)
+            return out
+        }
+    }
+}
+
 /** Native, dependency-free layouts shared by phone and tablet sizes.
  *  Light workspace connecting screen + Dark frosted glass edge-docked HUD in remote sessions. */
 class RemoteUi(private val activity: Activity) {
@@ -37,8 +370,10 @@ class RemoteUi(private val activity: Activity) {
     val scrollMode = remoteButton("滚动：平滑跟手")
     var onTouchpadLeftChanged: ((Boolean) -> Unit)? = null
     var onTouchpadRightChanged: ((Boolean) -> Unit)? = null
+    var onTouchpadMiddleChanged: ((Boolean) -> Unit)? = null
     var onTouchpadMiddleClick: (() -> Unit)? = null
     var onTouchpadWheelDelta: ((Int) -> Unit)? = null
+    var onDrawerOpened: (() -> Unit)? = null
     val floatingMouseToggle = remoteButton("悬浮鼠标：开")
     val more = remoteButton("更多设置")
     val drag = remoteButton("拖动")
@@ -55,13 +390,15 @@ class RemoteUi(private val activity: Activity) {
     // kuku-style stage chrome: a light, auto-hiding toolbar pinned to the top edge.
     private val stageBar = LinearLayout(activity)
     private val stageActions = LinearLayout(activity)
-    private val stageKeyboard = stagePill("键盘")
-    private val stageMouse = stagePill("触控板")
-    private val stageFull = stagePill("全屏")
-    private val stageCenter = stagePill("控制中心", primary = true)
+    private val stageTouch = darkPill("触控", accent = false)
+    private val stageKeyboard = darkPill("键盘")
+    private val stageMouse = darkPill("鼠标按钮")
+    private val stageQuality = darkPill("画质")
+    private val stageFull = darkPill("全屏")
+    private val stageCenter = darkPill("更多")
     private val stageHide = FrameLayout(activity)
-    private val stageHideIcon = IconView(activity, Glyph.CHEVRON, UiTheme.stageMuted, 16)
-    private val panelTitle = label("控制中心", 15f, UiTheme.stageInk, true).apply { typeface = UiTheme.serif() }
+    private val stageHideIcon = IconView(activity, Glyph.CHEVRON, Color.argb(215, 226, 232, 240), 15)
+    private val panelTitle = label("更多控制", 15f, Color.WHITE, true)
     private var stageVisible = false
     private val hideStage = Runnable {
         if (connected && !drawerOpen && !keyboardShown() && !mouseShown() && !statusShown()) setStageVisible(false)
@@ -88,7 +425,7 @@ class RemoteUi(private val activity: Activity) {
     val mouseClose = dockButton("收起")
     val mouseDock = LinearLayout(activity)
     private val home = ScrollView(activity)
-    private val remote = FrameLayout(activity)
+    private val remote = RemoteTouchRouter(activity)
     private val controls = FrameLayout(activity)
     private val floatingMouse = FloatingMousePad(activity)
     private var floatingMouseEnabled = true
@@ -225,6 +562,9 @@ class RemoteUi(private val activity: Activity) {
 
         remote.setBackgroundColor(Color.BLACK)
         remote.visibility = View.GONE
+        remote.routingEnabled = { connected && !drawerOpen }
+        remote.targetResolver = ::resolveTouchTarget
+        remote.viewForTarget = ::viewForTouchTarget
         root.addView(remote, FrameLayout.LayoutParams(-1, -1))
         viewport.setBackgroundColor(Color.BLACK)
         remote.addView(viewport, FrameLayout.LayoutParams(-1, -1))
@@ -243,8 +583,11 @@ class RemoteUi(private val activity: Activity) {
         }, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply { setMargins(dp(12), dp(112), dp(56), 0) })
         statusCard.visibility = View.GONE
 
-        // Scrim behind open drawer: tapping anywhere outside closes drawer
+        // Scrim behind open drawer: elevated above all non-drawer controls so it cleanly isolates them.
         drawerScrim.setBackgroundColor(UiTheme.hudScrim)
+        drawerScrim.elevation = dp(14).toFloat()
+        drawerScrim.isClickable = true
+        drawerScrim.isFocusable = true
         drawerScrim.visibility = View.GONE
         drawerScrim.setOnClickListener { showTools(false) }
         controls.addView(drawerScrim, FrameLayout.LayoutParams(-1, -1))
@@ -252,30 +595,25 @@ class RemoteUi(private val activity: Activity) {
         controls.addView(
             floatingMouse,
             FrameLayout.LayoutParams(
-                dp(FloatingMouseMath.BASE_WIDTH_DP),
-                dp(FloatingMouseMath.BASE_HEIGHT_DP),
-                Gravity.TOP or Gravity.START
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
         floatingMouse.visibility = View.GONE
         floatingMouse.onLeftButtonChanged = { down -> onTouchpadLeftChanged?.invoke(down) }
         floatingMouse.onRightButtonChanged = { down -> onTouchpadRightChanged?.invoke(down) }
+        floatingMouse.onMiddleButtonChanged = { down -> onTouchpadMiddleChanged?.invoke(down) }
         floatingMouse.onMiddleClick = { onTouchpadMiddleClick?.invoke() }
         floatingMouse.onWheelDelta = { delta -> onTouchpadWheelDelta?.invoke(delta) }
-        floatingMouse.onDragPositionChanged = { rx, ry ->
-            hintPreferences.edit()
-                .putFloat("floatingMouseX", rx)
-                .putFloat("floatingMouseY", ry)
-                .apply()
-        }
 
-        // Light floating control center (kuku-style), anchored below the stage toolbar.
+        // Dark frosted secondary control drawer matching the floating mouse buttons.
         toolPanel.orientation = LinearLayout.VERTICAL
-        toolPanel.background = UiTheme.shape(activity, UiTheme.surface, 22, UiTheme.line)
-        toolPanel.elevation = dp(14).toFloat()
+        toolPanel.background = darkCardBackground(20)
+        toolPanel.elevation = dp(16).toFloat()
         toolPanel.isClickable = true
+        toolPanel.isFocusable = false
         controls.addView(toolPanel, FrameLayout.LayoutParams(dp(340), -2, Gravity.TOP or Gravity.END).apply {
-            setMargins(dp(10), dp(110), dp(10), dp(10))
+            setMargins(dp(10), dp(72), dp(10), dp(10))
         })
 
         remoteHeader.gravity = Gravity.CENTER_VERTICAL
@@ -283,7 +621,7 @@ class RemoteUi(private val activity: Activity) {
         remoteHeader.addView(LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             addView(panelTitle)
-            addView(label("会话控制与画面设置", 10.5f, UiTheme.stageMuted).apply { setPadding(0, dp(3), 0, 0) })
+            addView(label("次要设置与影音开关", 10.5f, Color.argb(170, 178, 190, 208)).apply { setPadding(0, dp(2), 0, 0) })
         }, LinearLayout.LayoutParams(0, -2, 1f))
         hideTools.apply {
             textSize = 13f
@@ -294,79 +632,78 @@ class RemoteUi(private val activity: Activity) {
         headerButtons.addView(hideTools, LinearLayout.LayoutParams(dp(32), dp(32)))
         remoteHeader.addView(headerButtons, LinearLayout.LayoutParams(-2, -2))
         toolPanel.addView(remoteHeader)
-        toolPanel.addView(View(activity).apply { setBackgroundColor(UiTheme.line) },
+        toolPanel.addView(View(activity).apply { setBackgroundColor(Color.argb(38, 255, 255, 255)) },
             LinearLayout.LayoutParams(-1, maxOf(1, dp(1))))
 
         remoteStatus.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         toolPanel.addView(toolbarHost)
 
-        // Footer: more settings + diagnostics; disconnect lives on the stage toolbar.
-        drawerFooter.addView(View(activity).apply { setBackgroundColor(UiTheme.line) },
+        // Low-emphasis footer: advanced settings + diagnostics.
+        drawerFooter.addView(View(activity).apply { setBackgroundColor(Color.argb(34, 255, 255, 255)) },
             LinearLayout.LayoutParams(-1, maxOf(1, dp(1))))
         footerRow.setPadding(dp(14), dp(10), dp(14), dp(12))
-        footerRow.addView(more, LinearLayout.LayoutParams(0, dp(44), 1f))
-        footerRow.addView(liveDiagnostics, LinearLayout.LayoutParams(dp(72), dp(44)).apply { leftMargin = dp(8) })
+        footerRow.addView(more, LinearLayout.LayoutParams(0, dp(38), 1f))
+        footerRow.addView(liveDiagnostics, LinearLayout.LayoutParams(dp(72), dp(38)).apply { leftMargin = dp(8) })
         drawerFooter.addView(footerRow, LinearLayout.LayoutParams(-1, -2))
         toolPanel.addView(drawerFooter, LinearLayout.LayoutParams(-1, -2))
 
         configureToolbar()
 
         // Stage toolbar: connection chips on top, quick pills underneath (auto-hides when idle).
-        stageBar.orientation = LinearLayout.VERTICAL
-        stageBar.background = UiTheme.stageBarBackground(activity)
-        stageBar.elevation = dp(10).toFloat()
-        stageBar.setPadding(dp(12), dp(8), dp(8), dp(8))
+        // Single-row compact dark frosted top capsule: primary actions only.
+        stageBar.orientation = LinearLayout.HORIZONTAL
+        stageBar.gravity = Gravity.CENTER_VERTICAL
+        stageBar.isClickable = true
+        stageBar.isFocusable = false
+        stageBar.background = darkCardBackground(16, alpha = 232)
+        stageBar.elevation = dp(12).toFloat()
+        stageBar.setPadding(dp(10), dp(6), dp(6), dp(6))
         stageBar.visibility = View.GONE
-        controls.addView(stageBar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply {
+        controls.addView(stageBar, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
             setMargins(dp(10), dp(10), dp(10), 0)
         })
         headerDot.background = UiTheme.shape(activity, UiTheme.success, 4)
-        headerStatus.setTextColor(UiTheme.stageInk)
-        headerMetrics.setTextColor(UiTheme.brandDeep)
+        headerStatus.setTextColor(Color.WHITE)
+        headerMetrics.setTextColor(Color.rgb(206, 222, 248))
         headerMetrics.textSize = 10.5f
-        headerMetrics.setPadding(dp(8), dp(3), dp(8), dp(3))
-        headerMetrics.maxWidth = dp(156)
-        headerMetrics.background = UiTheme.stageChip(activity, UiTheme.soft)
-        stageBar.addView(LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(headerDot, LinearLayout.LayoutParams(dp(9), dp(9)).apply { rightMargin = dp(8) })
-            addView(headerStatus, LinearLayout.LayoutParams(0, -2, 1f))
-            addView(headerMetrics, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(6) })
-            addView(stageHide, LinearLayout.LayoutParams(dp(32), dp(32)))
-        })
+        headerMetrics.setPadding(dp(7), dp(3), dp(7), dp(3))
+        headerMetrics.maxWidth = dp(112)
+        headerMetrics.background = UiTheme.shape(activity, Color.argb(120, 47, 124, 246), 8)
+        headerMetrics.setOnClickListener { statusButton.performClick() }
+        stageBar.addView(headerDot, LinearLayout.LayoutParams(dp(8), dp(8)).apply { rightMargin = dp(6) })
+        stageBar.addView(headerMetrics, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(8) })
+
+        stageActions.orientation = LinearLayout.HORIZONTAL
+        stageActions.gravity = Gravity.CENTER_VERTICAL
+        listOf(stageTouch, stageMouse, stageKeyboard, stageQuality).forEachIndexed { index, pill ->
+            stageActions.addView(pill, LinearLayout.LayoutParams(-2, dp(34)).apply {
+                if (index > 0) leftMargin = dp(5)
+            })
+        }
+        stageTouch.setOnClickListener { scheduleStageHide(); touchMode.performClick() }
+        stageMouse.setOnClickListener { scheduleStageHide(); floatingMouseToggle.performClick() }
+        stageKeyboard.setOnClickListener { scheduleStageHide(); keyboard.performClick() }
+        stageQuality.setOnClickListener { scheduleStageHide(); if (quality.isEnabled) quality.performClick() }
+        stageFull.setOnClickListener { scheduleStageHide(); fullscreen.performClick() }
+        stageCenter.setOnClickListener { showTools(true) }
         stageHide.apply {
-            background = UiTheme.pressable(activity, Color.TRANSPARENT, UiTheme.surfaceSoft, 16, null)
+            background = darkRippleDrawable(Color.TRANSPARENT, Color.argb(56, 255, 255, 255), 15)
             isClickable = true
             isFocusable = true
             contentDescription = "收起工具栏"
             stageHideIcon.rotation = -90f
-            addView(stageHideIcon, FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
+            addView(stageHideIcon, FrameLayout.LayoutParams(dp(15), dp(15), Gravity.CENTER))
             setOnClickListener { setStageVisible(false) }
         }
-        stageActions.orientation = LinearLayout.HORIZONTAL
-        stageActions.gravity = Gravity.CENTER_VERTICAL
-        stageActions.setPadding(dp(2), 0, dp(2), 0)
-        listOf(stageKeyboard, stageMouse, stageFull).forEachIndexed { index, pill ->
-            stageActions.addView(pill, LinearLayout.LayoutParams(-2, dp(38)).apply {
-                if (index > 0) leftMargin = dp(6)
-            })
-        }
-        stageKeyboard.setOnClickListener { keyboard.performClick() }
-        stageMouse.setOnClickListener { mousePanel.performClick() }
-        stageFull.setOnClickListener { fullscreen.performClick() }
-        stageCenter.setOnClickListener { showTools(true) }
-        val actionRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(HorizontalScrollView(activity).apply {
-                isHorizontalScrollBarEnabled = false
-                addView(stageActions)
-            }, LinearLayout.LayoutParams(0, dp(38), 1f))
-            addView(stageCenter, LinearLayout.LayoutParams(-2, dp(38)).apply { leftMargin = dp(8) })
-            addView(disconnect, LinearLayout.LayoutParams(-2, dp(38)).apply { leftMargin = dp(6) })
-        }
-        stageBar.addView(actionRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        stageBar.addView(HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(stageActions)
+        }, LinearLayout.LayoutParams(-2, dp(34)).apply { weight = 1f })
+        stageBar.addView(View(activity).apply { setBackgroundColor(Color.argb(44, 255, 255, 255)) },
+            LinearLayout.LayoutParams(maxOf(1, dp(1)), dp(18)).apply { leftMargin = dp(6); rightMargin = dp(6) })
+        stageBar.addView(stageCenter, LinearLayout.LayoutParams(-2, dp(34)))
+        stageBar.addView(disconnect, LinearLayout.LayoutParams(-2, dp(34)).apply { leftMargin = dp(5) })
+        stageBar.addView(stageHide, LinearLayout.LayoutParams(dp(30), dp(30)).apply { leftMargin = dp(3) })
 
         // Edge pull-tab: taps reveal the toolbar, dragging re-docks it.
         edgeTab.orientation = LinearLayout.VERTICAL
@@ -529,10 +866,10 @@ class RemoteUi(private val activity: Activity) {
     }
 
     fun configureToolbar() {
-        val quickToggles = listOf(audio, mic, camera, fullscreen, switchCam)
-        val screenAndControl = listOfNotNull(quality, displayMode, shortcuts, if (hardwareMouse) capture else zoomView)
-        val touchAndKeys = (if (hardwareMouse) emptyList() else listOf(touchMode, floatingMouseToggle, mousePanel, rightClick, drag)) +
-            (if (hardwareKeyboard) emptyList() else listOf(phoneKeyboard, keyboard, win))
+        val inputAndControl = (if (hardwareKeyboard) emptyList() else listOf(keyboard, phoneKeyboard, win)) +
+            listOfNotNull(shortcuts, if (hardwareMouse) capture else zoomView) +
+            (if (!hardwareMouse && isTouchpadMode) listOf(mousePanel, rightClick, drag) else emptyList())
+        val displayAndMedia = listOf(audio, mic, camera, switchCam, fullscreen, displayMode)
         val all = listOf(
             statusButton, quality, displayMode, zoomView, audio, mic, camera, switchCam,
             clipboard, phoneKeyboard, keyboard, mousePanel, fullscreen, touchMode, floatingMouseToggle,
@@ -545,29 +882,32 @@ class RemoteUi(private val activity: Activity) {
             LayoutMode.TABLET -> TabletSessionChrome(activity)
         }
         val sections = listOf(
-            "快捷开关" to quickToggles,
-            "画面与控制" to screenAndControl,
-            "触控与屏幕键盘" to touchAndKeys
-        ).filter { pair -> pair.second.any { it.visibility != View.GONE } }
+            "输入与控制" to inputAndControl,
+            "画面与影音" to displayAndMedia
+        ).filter { pair -> pair.second.isNotEmpty() }
 
-        val fullExtras = setOf(switchCam, win)
-        (quickToggles + screenAndControl + touchAndKeys + more + liveDiagnostics + disconnect).forEach {
+        val fullExtras = setOf(switchCam)
+        (inputAndControl + displayAndMedia + more + liveDiagnostics + disconnect).forEach {
             it.setOnTouchListener { _, _ -> postponeTools(); false }
         }
         chrome.tools(controls, toolPanel, remoteHeader, dockRight, panelTopInset())
         chrome.toolbar(toolbarHost, sections, fullExtras)
         applyDrawerCorners()
-        stageKeyboard.visibility = if (hardwareKeyboard) View.GONE else View.VISIBLE
+        stageTouch.visibility = if (hardwareMouse) View.GONE else View.VISIBLE
+        stageTouch.text = if (isTouchpadMode) "触控板" else "直接触摸"
+        selected(stageTouch, isTouchpadMode)
         stageMouse.visibility = if (hardwareMouse) View.GONE else View.VISIBLE
+        selected(stageMouse, floatingMouseEnabled && !hardwareMouse)
+        stageKeyboard.visibility = if (hardwareKeyboard) View.GONE else View.VISIBLE
     }
 
     private fun panelTopInset(): Int {
-        val barHeight = if (stageBar.height > 0) stageBar.height else dp(84)
+        val barHeight = if (stageBar.height > 0) stageBar.height else dp(48)
         return dp(10) + barHeight + dp(8)
     }
 
     private fun applyDrawerCorners() {
-        toolPanel.background = UiTheme.shape(activity, UiTheme.surface, 22, UiTheme.line)
+        toolPanel.background = darkCardBackground(20, alpha = 240)
     }
 
     /** Physical mouse / keyboard attached or removed: rebuild only when the answer changes. */
@@ -749,11 +1089,17 @@ class RemoteUi(private val activity: Activity) {
 
     fun showTools(show: Boolean) {
         drawerOpen = show
+        if (show) {
+            remote.cancelActiveTouches()
+            onDrawerOpened?.invoke()
+        }
         updateFloatingMouseVisibility()
         toolPanel.animate().cancel()
         drawerScrim.animate().cancel()
         root.removeCallbacks(autoHide)
         if (show) {
+            showKeyboard(false)
+            showMouse(false)
             updateSessionStatus()
             setStageVisible(true)
             root.removeCallbacks(hideStage)
@@ -816,7 +1162,6 @@ class RemoteUi(private val activity: Activity) {
         if (show) overlays.show(SessionOverlays.Kind.MOUSE, android.os.SystemClock.elapsedRealtime())
         else overlays.close(SessionOverlays.Kind.MOUSE)
         mouseDock.visibility = if (show) View.VISIBLE else View.GONE
-        selected(stageMouse, show)
         if (show) { showKeyboard(false); showTools(false) }
         if (!show) scheduleStageHide()
     }
@@ -871,10 +1216,25 @@ class RemoteUi(private val activity: Activity) {
         val lp = edgeHandle.layoutParams as FrameLayout.LayoutParams
         val handleW = lp.width.takeIf { it > 0 } ?: dp(34)
         val handleH = lp.height.takeIf { it > 0 } ?: dp(76)
-        val topMin = dp(96)
+        val topMin = dp(72)
         val bottomMax = (availH - dp(44)).coerceAtLeast(topMin + handleH)
         val span = (bottomMax - handleH - topMin).coerceAtLeast(0)
-        val targetTop = EdgeDockMath.clampY(topMin + dockRatioY * span, topMin, bottomMax, handleH).toInt()
+        var targetTop = EdgeDockMath.clampY(topMin + dockRatioY * span, topMin, bottomMax, handleH).toInt()
+        // Keep the edge pull-tab clear of the right-edge scroll wheel capsule.
+        if (dockRight && floatingMouse.visibility == View.VISIBLE) {
+            val bandTop = floatingMouse.rightBandTopPx()
+            val bandBottom = floatingMouse.rightBandBottomPx()
+            val gap = dp(8)
+            if (bandBottom > bandTop && targetTop + handleH > bandTop - gap && targetTop < bandBottom + gap) {
+                val above = bandTop - gap - handleH
+                val below = bandBottom + gap
+                targetTop = when {
+                    above >= topMin -> above
+                    below + handleH <= bottomMax -> below
+                    else -> targetTop
+                }
+            }
+        }
         val targetLeft = if (dockRight) (availW - handleW).coerceAtLeast(0) else 0
         if (lp.leftMargin != targetLeft || lp.topMargin != targetTop) {
             lp.leftMargin = targetLeft
@@ -885,49 +1245,115 @@ class RemoteUi(private val activity: Activity) {
         edgeHandle.translationY = 0f
     }
 
+    fun cancelActiveTouches() {
+        remote.cancelActiveTouches()
+    }
+
+    private val hitRect = RectF()
+
+    private fun hitView(view: View, x: Float, y: Float): Boolean {
+        if (view.visibility != View.VISIBLE || view.width <= 0 || view.height <= 0) return false
+        RemoteTouchRouter.rectInAncestor(view, remote, hitRect)
+        return hitRect.contains(x, y)
+    }
+
+    private fun resolveTouchTarget(x: Float, y: Float): RemoteTouchRouter.Target {
+        if (hitView(statusCard, x, y)) return RemoteTouchRouter.Target.STATUS_CARD
+        if (hitView(stageBar, x, y)) return RemoteTouchRouter.Target.STAGE_BAR
+        if (hitView(keyboardDock, x, y)) return RemoteTouchRouter.Target.KEYBOARD_DOCK
+        if (hitView(mouseDock, x, y)) return RemoteTouchRouter.Target.MOUSE_DOCK
+        if (hitView(edgeHandle, x, y)) return RemoteTouchRouter.Target.EDGE_HANDLE
+        if (floatingMouse.visibility == View.VISIBLE) {
+            RemoteTouchRouter.rectInAncestor(floatingMouse, remote, hitRect)
+            when (floatingMouse.hitTestControl(x - hitRect.left, y - hitRect.top)) {
+                FloatingMousePad.Control.LEFT -> return RemoteTouchRouter.Target.FLOAT_LEFT
+                FloatingMousePad.Control.RIGHT -> return RemoteTouchRouter.Target.FLOAT_RIGHT
+                FloatingMousePad.Control.MIDDLE -> return RemoteTouchRouter.Target.FLOAT_MIDDLE
+                FloatingMousePad.Control.WHEEL -> return RemoteTouchRouter.Target.FLOAT_WHEEL
+                null -> {}
+            }
+        }
+        return RemoteTouchRouter.Target.VIEWPORT
+    }
+
+    private fun viewForTouchTarget(target: RemoteTouchRouter.Target): View? = when (target) {
+        RemoteTouchRouter.Target.STATUS_CARD -> statusCard
+        RemoteTouchRouter.Target.STAGE_BAR -> stageBar
+        RemoteTouchRouter.Target.KEYBOARD_DOCK -> keyboardDock
+        RemoteTouchRouter.Target.MOUSE_DOCK -> mouseDock
+        RemoteTouchRouter.Target.EDGE_HANDLE -> edgeHandle
+        RemoteTouchRouter.Target.FLOAT_LEFT -> floatingMouse.controlView(FloatingMousePad.Control.LEFT)
+        RemoteTouchRouter.Target.FLOAT_RIGHT -> floatingMouse.controlView(FloatingMousePad.Control.RIGHT)
+        RemoteTouchRouter.Target.FLOAT_MIDDLE -> floatingMouse.controlView(FloatingMousePad.Control.MIDDLE)
+        RemoteTouchRouter.Target.FLOAT_WHEEL -> floatingMouse.controlView(FloatingMousePad.Control.WHEEL)
+        RemoteTouchRouter.Target.VIEWPORT -> viewport
+    }
+
     private fun makeEdgeDraggable(handle: View) {
         var startX = 0f; var startY = 0f
         var baseX = 0f; var baseY = 0f
         var moved = false
+        var longPressed = false
         val slop = ViewConfiguration.get(activity).scaledTouchSlop
+        val longPressTimeout = ViewConfiguration.getLongPressTimeout().toLong()
+        val longPressTask = Runnable {
+            if (!moved && !drawerOpen && handle.isAttachedToWindow && handle.visibility == View.VISIBLE) {
+                longPressed = true
+                handle.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                handle.performLongClick()
+            }
+        }
         handle.setOnTouchListener { v, event ->
             val availW = controls.width - controls.paddingLeft - controls.paddingRight
             val availH = controls.height - controls.paddingTop - controls.paddingBottom
+            // Use parent-space coords rather than rawX/rawY so split MotionEvents drag smoothly.
+            val px = event.x + handle.left + handle.translationX
+            val py = event.y + handle.top + handle.translationY
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    startX = event.rawX; startY = event.rawY
+                    startX = px; startY = py
                     baseX = handle.translationX; baseY = handle.translationY
                     moved = false
+                    longPressed = false
+                    root.removeCallbacks(longPressTask)
+                    root.postDelayed(longPressTask, longPressTimeout)
                     wakeEdgeHandle()
                 }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    root.removeCallbacks(longPressTask)
+                }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - startX; val dy = event.rawY - startY
-                    if (kotlin.math.abs(dx) > slop || kotlin.math.abs(dy) > slop) moved = true
+                    val dx = px - startX; val dy = py - startY
+                    if (!moved && (kotlin.math.abs(dx) > slop || kotlin.math.abs(dy) > slop)) {
+                        moved = true
+                        root.removeCallbacks(longPressTask)
+                    }
                     if (moved) {
                         val lp = handle.layoutParams as FrameLayout.LayoutParams
                         val minX = -lp.leftMargin.toFloat()
                         val maxX = (availW - handle.width - lp.leftMargin).toFloat().coerceAtLeast(minX)
-                        val minY = (dp(12) - lp.topMargin).toFloat()
-                        val maxY = (availH - handle.height - dp(12) - lp.topMargin).toFloat().coerceAtLeast(minY)
-                        handle.translationX = (baseX + dx).coerceIn(
-                            minX, maxX
-                        )
-                        handle.translationY = (baseY + dy).coerceIn(
-                            minY, maxY
-                        )
+                        val minY = (dp(72) - lp.topMargin).toFloat()
+                        val maxY = (availH - handle.height - dp(44) - lp.topMargin).toFloat().coerceAtLeast(minY)
+                        handle.translationX = (baseX + dx).coerceIn(minX, maxX)
+                        handle.translationY = (baseY + dy).coerceIn(minY, maxY)
                     }
                 }
                 MotionEvent.ACTION_CANCEL -> {
+                    root.removeCallbacks(longPressTask)
                     positionEdgeHandle()
                     applyEdgeHandleAppearance()
                 }
                 MotionEvent.ACTION_UP -> {
+                    root.removeCallbacks(longPressTask)
+                    if (longPressed) {
+                        return@setOnTouchListener true
+                    }
                     if (moved) {
                         val lp = handle.layoutParams as FrameLayout.LayoutParams
                         val centerX = lp.leftMargin + handle.translationX + handle.width / 2f
                         dockRight = EdgeDockMath.snapRight(centerX, availW)
                         val rawTop = lp.topMargin + handle.translationY
-                        val topMin = dp(44)
+                        val topMin = dp(72)
                         val bottomMax = (availH - dp(44)).coerceAtLeast(topMin + handle.height)
                         val clamped = EdgeDockMath.clampY(rawTop, topMin, bottomMax, handle.height)
                         val span = (bottomMax - handle.height - topMin).coerceAtLeast(1)
@@ -940,7 +1366,7 @@ class RemoteUi(private val activity: Activity) {
                         positionEdgeHandle()
                         chrome.tools(controls, toolPanel, remoteHeader, dockRight, panelTopInset())
                         wakeEdgeHandle()
-                    } else if (event.actionMasked == MotionEvent.ACTION_UP) {
+                    } else {
                         v.performClick()
                     }
                 }
@@ -951,21 +1377,34 @@ class RemoteUi(private val activity: Activity) {
 
     private fun makeDraggable(handle: View, dock: View) {
         var startX = 0f; var startY = 0f; var baseX = 0f; var baseY = 0f
+        var ownerPointerId = MotionEvent.INVALID_POINTER_ID
         handle.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    startX = event.rawX; startY = event.rawY
+                    ownerPointerId = event.getPointerId(0)
+                    startX = event.getX(0) + handle.left + dock.left + dock.translationX
+                    startY = event.getY(0) + handle.top + dock.top + dock.translationY
                     baseX = dock.translationX; baseY = dock.translationY
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    dock.translationX = (baseX + event.rawX - startX).coerceIn(
-                        (controls.paddingLeft - dock.left).toFloat(),
-                        (controls.width - controls.paddingRight - dock.right).toFloat()
-                    )
-                    dock.translationY = (baseY + event.rawY - startY).coerceIn(
-                        (controls.paddingTop - dock.top).toFloat(),
-                        (controls.height - controls.paddingBottom - dock.bottom).toFloat()
-                    )
+                    val idx = event.findPointerIndex(ownerPointerId)
+                    if (idx < 0) return@setOnTouchListener true
+                    val px = event.getX(idx) + handle.left + dock.left + dock.translationX
+                    val py = event.getY(idx) + handle.top + dock.top + dock.translationY
+                    val minX = (controls.paddingLeft - dock.left).toFloat()
+                    val maxX = (controls.width - controls.paddingRight - dock.right).toFloat().coerceAtLeast(minX)
+                    val minY = (controls.paddingTop - dock.top).toFloat()
+                    val maxY = (controls.height - controls.paddingBottom - dock.bottom).toFloat().coerceAtLeast(minY)
+                    dock.translationX = (baseX + px - startX).coerceIn(minX, maxX)
+                    dock.translationY = (baseY + py - startY).coerceIn(minY, maxY)
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    if (event.getPointerId(event.actionIndex) == ownerPointerId) {
+                        ownerPointerId = MotionEvent.INVALID_POINTER_ID
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    ownerPointerId = MotionEvent.INVALID_POINTER_ID
                 }
             }
             true
@@ -974,11 +1413,15 @@ class RemoteUi(private val activity: Activity) {
 
     fun setTouchMode(touchpad: Boolean) {
         isTouchpadMode = touchpad
-        touchMode.text = if (touchpad) "触控板" else "直接触摸"
+        val modeLabel = if (touchpad) "触控板" else "直接触摸"
+        touchMode.text = modeLabel
+        stageTouch.text = modeLabel
+        selected(stageTouch, touchpad)
         val mouseControlsVisible = touchpad && !hardwareMouse
-        floatingMouseToggle.visibility = if (mouseControlsVisible) View.VISIBLE else View.GONE
+        floatingMouseToggle.visibility = if (!hardwareMouse) View.VISIBLE else View.GONE
         floatingMouseToggle.text = if (floatingMouseEnabled) "悬浮鼠标：开" else "悬浮鼠标：关"
         selected(floatingMouseToggle, floatingMouseEnabled)
+        selected(stageMouse, floatingMouseEnabled && !hardwareMouse)
         mousePanel.visibility = if (mouseControlsVisible) View.VISIBLE else View.GONE
         rightClick.visibility = if (mouseControlsVisible) View.VISIBLE else View.GONE
         drag.visibility = if (mouseControlsVisible) View.VISIBLE else View.GONE
@@ -991,18 +1434,24 @@ class RemoteUi(private val activity: Activity) {
         floatingMouseEnabled = enabled
         floatingMouseToggle.text = if (enabled) "悬浮鼠标：开" else "悬浮鼠标：关"
         selected(floatingMouseToggle, enabled)
+        selected(stageMouse, enabled && !hardwareMouse)
         if (!enabled) floatingMouse.clearHeldButtons()
         updateFloatingMouseVisibility()
     }
 
     fun isFloatingMouseEnabled(): Boolean = floatingMouseEnabled
 
+    fun clearFloatingMouseButtons(sendReleases: Boolean = true) {
+        floatingMouse.clearHeldButtons(sendReleases)
+    }
+
     private fun updateFloatingMouseVisibility() {
-        val show = connected && isTouchpadMode && floatingMouseEnabled && !hardwareMouse && !drawerOpen
+        val show = connected && floatingMouseEnabled && !hardwareMouse && !drawerOpen
         val visibility = if (show) View.VISIBLE else View.GONE
         if (floatingMouse.visibility != visibility) {
-            if (!show) floatingMouse.clearHeldButtons()
+            if (!show) floatingMouse.clearHeldButtons(sendReleases = true)
             floatingMouse.visibility = visibility
+            positionEdgeHandle()
         }
         if (show) {
             positionFloatingMouse()
@@ -1011,36 +1460,13 @@ class RemoteUi(private val activity: Activity) {
     }
 
     private fun positionFloatingMouse() {
-        val availW = controls.width - controls.paddingLeft - controls.paddingRight
-        val availH = controls.height - controls.paddingTop - controls.paddingBottom
-        if (availW <= 0 || availH <= 0) return
-        val widthPx = dp(FloatingMouseMath.BASE_WIDTH_DP)
-        val heightPx = dp(FloatingMouseMath.BASE_HEIGHT_DP)
         floatingMouse.setKeyboardOcclusion(keyboardOcclusion)
-        val bounds = FloatingMouseMath.safeBounds(
-            availW = availW,
-            availH = availH,
-            widthPx = widthPx,
-            heightPx = heightPx,
-            marginPx = dp(8),
-            keyboardOcclusionPx = keyboardOcclusion
-        )
-        val ratioX = hintPreferences.getFloat("floatingMouseX", 0.96f)
-        val ratioY = hintPreferences.getFloat("floatingMouseY", 0.72f)
-        val (left, top) = FloatingMouseMath.positionFromRatio(ratioX, ratioY, bounds)
-        val lp = (floatingMouse.layoutParams as? FrameLayout.LayoutParams) ?: FrameLayout.LayoutParams(widthPx, heightPx)
-        lp.width = widthPx
-        lp.height = heightPx
-        lp.leftMargin = left
-        lp.topMargin = top
-        floatingMouse.layoutParams = lp
-        floatingMouse.translationX = 0f
-        floatingMouse.translationY = 0f
+        positionEdgeHandle()
     }
 
     fun selected(button: Button, selected: Boolean) {
         button.isSelected = selected
-        button.setTextColor(UiTheme.stagePillText(danger = button === disconnect))
+        button.setTextColor(darkPillText(danger = button === disconnect))
         button.contentDescription = "${button.text}，${if (selected) "已开启" else "未开启"}"
         if (button === drag) {
             mouseDrag.isSelected = selected
@@ -1067,24 +1493,68 @@ class RemoteUi(private val activity: Activity) {
         contentDescription = text
     }
 
-    /** Light pill used by the stage toolbar and the control center (kuku-style). */
-    private fun stagePill(text: String, primary: Boolean = false, danger: Boolean = false) = Button(activity).apply {
+    private fun darkCardBackground(radiusDp: Int, alpha: Int = 236) =
+        UiTheme.shape(activity, Color.argb(alpha, 21, 25, 32), radiusDp, Color.argb(56, 255, 255, 255), 1)
+
+    private fun darkRippleDrawable(normal: Int, pressed: Int, radiusDp: Int): android.graphics.drawable.Drawable {
+        val states = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), UiTheme.shape(activity, pressed, radiusDp))
+            addState(intArrayOf(), UiTheme.shape(activity, normal, radiusDp))
+        }
+        return UiTheme.ripple(activity, states, radiusDp, Color.argb(46, 255, 255, 255))
+    }
+
+    private fun darkPillBackground(accent: Boolean = false, danger: Boolean = false): android.graphics.drawable.Drawable {
+        val r = 10
+        val idle = when {
+            danger -> Color.argb(220, 217, 56, 58)
+            accent -> Color.rgb(47, 124, 246)
+            else -> Color.argb(215, 36, 42, 52)
+        }
+        val idleStroke = when {
+            danger -> Color.argb(120, 255, 130, 130)
+            accent -> Color.argb(160, 120, 175, 255)
+            else -> Color.argb(44, 255, 255, 255)
+        }
+        val active = if (danger) Color.rgb(185, 40, 44) else Color.rgb(47, 124, 246)
+        val pressed = when {
+            danger -> Color.rgb(176, 36, 40)
+            else -> Color.rgb(58, 136, 255)
+        }
+        val states = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), UiTheme.shape(activity, pressed, r, Color.argb(150, 255, 255, 255), 1))
+            addState(intArrayOf(android.R.attr.state_selected), UiTheme.shape(activity, active, r, Color.argb(165, 140, 190, 255), 1))
+            addState(intArrayOf(), UiTheme.shape(activity, idle, r, idleStroke, 1))
+        }
+        return UiTheme.ripple(activity, states, r, Color.argb(48, 255, 255, 255))
+    }
+
+    private fun darkPillText(danger: Boolean = false) = ColorStateList(
+        arrayOf(intArrayOf(android.R.attr.state_selected), intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
+        intArrayOf(
+            Color.WHITE,
+            Color.argb(110, 226, 232, 240),
+            if (danger) Color.WHITE else Color.rgb(232, 236, 244)
+        )
+    )
+
+    private fun darkPill(text: String, accent: Boolean = false, danger: Boolean = false) = Button(activity).apply {
         this.text = text
-        textSize = 12.5f
+        textSize = 12f
         isAllCaps = false
         setSingleLine()
         ellipsize = TextUtils.TruncateAt.END
         minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
-        setPadding(dp(13), 0, dp(13), 0)
+        setPadding(dp(11), 0, dp(11), 0)
         stateListAnimator = null
         elevation = 0f
-        background = UiTheme.stagePillBackground(activity, primary, danger)
-        setTextColor(UiTheme.stagePillText(primary, danger))
+        background = darkPillBackground(accent, danger)
+        setTextColor(darkPillText(danger))
         contentDescription = text
         isFocusable = false
     }
 
-    private fun remoteButton(text: String, danger: Boolean = false) = stagePill(text, danger = danger)
+    private fun remoteButton(text: String, danger: Boolean = false) = darkPill(text, danger = danger)
 
     /** Dark pill used by the floating trackpad and keyboard docks over the picture. */
     private fun dockButton(text: String, danger: Boolean = false) = Button(activity).apply {

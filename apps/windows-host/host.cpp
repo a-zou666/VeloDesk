@@ -210,6 +210,7 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
     const auto refine=std::chrono::milliseconds(300),keepalive=std::chrono::milliseconds(100);
     webrtc::scoped_refptr<D3DFrame> last;clock::time_point last_change{},last_sent{},next{};
     auto lost_since=clock::time_point{};auto convert_since=clock::time_point{};bool convert_pending=false;int64_t pending_capture_us=0;int applied_level=0;
+    int applied_out_w=gpu.width,applied_out_h=gpu.height;uint64_t failed_plan_gen=0;
     auto emit=[&](const webrtc::scoped_refptr<D3DFrame>& frame,int64_t captured_us){
       broadcaster_.OnFrame(webrtc::VideoFrame::Builder().set_video_frame_buffer(frame).set_timestamp_us(captured_us).set_rotation(webrtc::kVideoRotation_0).build());
       // Keep a fixed cadence while frames flow; restart it after an idle gap.
@@ -220,15 +221,41 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
       if(last&&!convert_pending)std::this_thread::sleep_until(next);
       // Retain the copied desktop and output slot across retries, including the
       // last update before the desktop goes idle. Resize only between frames.
-      if(int level=convert_pending?applied_level:scale_step(gpu.width,gpu.height);level!=applied_level){
-        // Only the encoded size changes; geometry_ stays the full capture size.
-        if(gpu.resize(rp::ScaleLadder::width(gpu.width,level),rp::ScaleLadder::width(gpu.height,level))){
-          applied_level=level;
-          // Re-send the current image at the new size so an idle desktop does not keep the old one.
-          if(last){
-            convert_pending=true;convert_since=clock::now();pending_capture_us=webrtc::TimeMicros();
+      if(!convert_pending){
+        const CapturePlan plan=capture_plan_?capture_plan_->read():CapturePlan{};
+        if(plan.active){
+          if(plan.encode_width>0&&plan.encode_height>0&&plan.generation!=failed_plan_gen){
+            const int target_w=std::clamp(plan.encode_width&~1,2,std::max(2,gpu.width));
+            const int target_h=std::clamp(plan.encode_height&~1,2,std::max(2,gpu.height));
+            if(target_w!=applied_out_w||target_h!=applied_out_h){
+              // Only the encoded size changes; geometry_ stays the full logical session size.
+              if(gpu.resize(target_w,target_h)){
+                applied_out_w=target_w;applied_out_h=target_h;applied_level=0;
+                std::cout<<"CAPTURE_PLAN resize "<<target_w<<"x"<<target_h<<" fps="<<plan.capture_fps<<" gen="<<plan.generation<<'\n';
+                if(last){
+                  convert_pending=true;convert_since=clock::now();pending_capture_us=webrtc::TimeMicros();
+                }
+              }else{
+                failed_plan_gen=plan.generation;
+                if(capture_plan_)capture_plan_->report_failed(plan.generation);
+                std::cout<<"CAPTURE_PLAN resize_failed "<<target_w<<"x"<<target_h<<" gen="<<plan.generation<<'\n';
+              }
+            }
           }
-        }else{std::cout<<"SCALE resize_failed level="<<level<<'\n';ladder_->hold(applied_level);}
+        }else{
+          const int level=scale_step(gpu.width,gpu.height);
+          const int target_w=rp::ScaleLadder::width(gpu.width,level),target_h=rp::ScaleLadder::width(gpu.height,level);
+          if(level!=applied_level||target_w!=applied_out_w||target_h!=applied_out_h){
+            // Only the encoded size changes; geometry_ stays the full capture size.
+            if(gpu.resize(target_w,target_h)){
+              applied_level=level;applied_out_w=target_w;applied_out_h=target_h;
+              // Re-send the current image at the new size so an idle desktop does not keep the old one.
+              if(last){
+                convert_pending=true;convert_since=clock::now();pending_capture_us=webrtc::TimeMicros();
+              }
+            }else{std::cout<<"SCALE resize_failed level="<<level<<'\n';ladder_->hold(applied_level);}
+          }
+        }
       }
       auto now=clock::now();
       if(convert_pending){
@@ -261,9 +288,16 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
     return true;
   }
   void stop(){stopping_=true;if(thread_.joinable())thread_.join();}
-  void set_rdpt_active(bool active){rdpt_active_.store(active,std::memory_order_release);scale_reset_requested_.store(true,std::memory_order_release);}
+  void set_rdpt_active(bool active){if(!active&&capture_plan_)capture_plan_->clear();rdpt_active_.store(active,std::memory_order_release);scale_reset_requested_.store(true,std::memory_order_release);}
+  std::shared_ptr<CapturePlanState> capture_plan()const{return capture_plan_;}
   void cap_for_software(int max_w,int max_h,int max_fps){sw_cap_w_.store(max_w);sw_cap_h_.store(max_h);sw_cap_fps_.store(max_fps);}
   std::chrono::microseconds frame_interval()const{
+    if(capture_plan_){
+      const auto plan=capture_plan_->read();
+      if(plan.active&&plan.capture_fps>0){
+        return std::chrono::microseconds(1000000/std::max(1,plan.capture_fps));
+      }
+    }
     const int sw_fps=sw_cap_fps_.load();
     const int base_fps=sw_fps>0?std::min(quality_.fps,sw_fps):quality_.fps;
     return std::chrono::microseconds(1000000/std::max(1,std::min({base_fps,network_fps.load(),path_fps.load()})));
@@ -350,23 +384,34 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
     emit_bgra_frame(frame->data(),frame->stride(),frame->size().width(),frame->size().height(),frame->top_left().x(),frame->top_left().y(),frame->may_contain_cursor());
   }
   void emit_bgra_frame(const uint8_t* data,int stride,int sourceW,int sourceH,int originX,int originY,bool embedded_cursor){
-    // When a software encoder is active, discard captures before allocating or
+    // When a software encoder is active (outside CapturePlan), discard captures before allocating or
     // converting a full desktop frame. Capture cadence can exceed its capacity.
-    const int sw_fps=sw_cap_fps_.load(std::memory_order_acquire);
+    const CapturePlan plan=capture_plan_?capture_plan_->read():CapturePlan{};
+    const int sw_fps=plan.active?0:sw_cap_fps_.load(std::memory_order_acquire);
     const int64_t now=webrtc::TimeMicros();
-    if(sw_fps>0&&last_software_emit_us_&&now-last_software_emit_us_<1000000/sw_fps)return;
+    // Allow 2ms scheduler jitter so a slightly early callback doesn't skip a full frame interval.
+    if(sw_fps>0&&last_software_emit_us_&&now-last_software_emit_us_<std::max(0,1000000/sw_fps-2000))return;
     if(sw_fps>0)last_software_emit_us_=now;
     const double ratio=std::min({1.0,double(quality_.width)/sourceW,double(quality_.height)/sourceH});
     int baseW=std::max(2,int(sourceW*ratio)&~1),baseH=std::max(2,int(sourceH*ratio)&~1);
     {std::lock_guard lock(geometry_mutex_);geometry_={baseW,baseH,originX,originY,sourceW,sourceH};}
     cursor_embedded=embedded_cursor;
-    const int level=scale_step(baseW,baseH);
-    int w=rp::ScaleLadder::width(baseW,level),h=rp::ScaleLadder::width(baseH,level);
-    const int sw_w=sw_cap_w_.load(),sw_h=sw_cap_h_.load();
-    if(sw_w>0&&sw_h>0&&(w>sw_w||h>sw_h)){
-      const double sw_scale=std::min(double(sw_w)/w,double(sw_h)/h);
-      w=std::max(2,int(w*sw_scale)&~1);
-      h=std::max(2,int(h*sw_scale)&~1);
+    int w=baseW,h=baseH;
+    if(plan.active){
+      if(plan.encode_width>0&&plan.encode_height>0){
+        w=std::clamp(plan.encode_width&~1,2,baseW);
+        h=std::clamp(plan.encode_height&~1,2,baseH);
+      }
+    }else{
+      const int level=scale_step(baseW,baseH);
+      w=rp::ScaleLadder::width(baseW,level);
+      h=rp::ScaleLadder::width(baseH,level);
+      const int sw_w=sw_cap_w_.load(),sw_h=sw_cap_h_.load();
+      if(sw_w>0&&sw_h>0&&(w>sw_w||h>sw_h)){
+        const double sw_scale=std::min(double(sw_w)/w,double(sw_h)/h);
+        w=std::max(2,int(w*sw_scale)&~1);
+        h=std::max(2,int(h*sw_scale)&~1);
+      }
     }
     auto i420=webrtc::I420Buffer::Create(w,h);
     if(w!=sourceW||h!=sourceH){scaled_.resize(size_t(w)*h*4);libyuv::ARGBScale(data,stride,sourceW,sourceH,scaled_.data(),w*4,w,h,libyuv::kFilterBilinear);data=scaled_.data();stride=w*4;}
@@ -401,6 +446,7 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
   }
   std::optional<rp::ScaleLadder> ladder_;
   rdpt_host_detail::ResolutionFloor rdpt_min_resolution_;
+  std::shared_ptr<CapturePlanState> capture_plan_=std::make_shared<CapturePlanState>();
   std::atomic<bool> rdpt_active_{false},scale_reset_requested_{false};
   std::mutex geometry_mutex_;rp::DisplayGeometry geometry_;webrtc::VideoBroadcaster broadcaster_;std::thread thread_;std::atomic<bool> stopping_{false};std::atomic<int> sw_cap_fps_{0},sw_cap_w_{0},sw_cap_h_{0};bool synthetic_;rp::Quality quality_;int errors_=0;std::vector<uint8_t> scaled_;int64_t capture_started_us_=0,last_software_emit_us_=0;
 };
@@ -754,28 +800,53 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
         std::vector<TouchContact> contacts;
         if(!TouchInjector::parse_payload(p,geometry_,contacts)){fail("session_processing_failed");break;}
         if(system_host)follow_input_desktop();
-        // Native touch is always preferred; a rejected frame only degrades the
-        // current contact sequence and the next one tries native touch again.
-        if(!touch_injector_.inject(contacts,geometry_,system_host,[]{return follow_input_desktop();},now_ms())){
-          if(!touch_fallback_id_&&!contacts.empty()){
-            touch_fallback_id_=contacts.front().id;
-            std::cerr<<"TOUCH_MOUSE_FALLBACK active id="<<*touch_fallback_id_<<'\n';
+        // Native touch is always preferred; when InjectTouchInput fails, degrade this
+        // contact sequence to tap=left-click and swipe=natural wheel scroll (never
+        // left-button text-selection drag). Once active, keep routing this contact
+        // sequence through fallback until UP/CANCEL, then retry native next sequence.
+        if(!touch_fallback_){
+          if(!touch_injector_.inject(contacts,geometry_,system_host,[]{return follow_input_desktop();},now_ms())&&!contacts.empty()){
+            const auto& first=contacts.front();
+            touch_fallback_=TouchFallback{first.id,first.x,first.y,first.x,first.y,false};
+            std::cerr<<"TOUCH_MOUSE_FALLBACK active id="<<first.id<<'\n';
           }
-        }else if(touch_fallback_id_){
-          if(buttons_[0]&&!mouse_button(0,false))fail("touch_mouse_fallback_failed");
-          buttons_[0]=false;touch_fallback_id_.reset();
         }
-        if(touch_fallback_id_){
+        if(touch_fallback_){
+          auto& fb=*touch_fallback_;
           bool seen=false;
-          for(const auto& c:contacts)if(c.id==*touch_fallback_id_){
+          for(const auto& c:contacts)if(c.id==fb.id){
             seen=true;
-            auto in=absolute_mouse_input(geometry_.native_x(c.x),geometry_.native_y(c.y),GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN),GetSystemMetrics(SM_CXVIRTUALSCREEN),GetSystemMetrics(SM_CYVIRTUALSCREEN));
-            if(in&&!inject(1,&*in)){fail("touch_mouse_fallback_failed");break;}
-            if(c.state==kTouchDown||c.state==kTouchUpdate){if(!buttons_[0]){if(mouse_button(0,true))buttons_[0]=true;else fail("touch_mouse_fallback_failed");}}
-            else{if(buttons_[0]){if(mouse_button(0,false))buttons_[0]=false;else fail("touch_mouse_fallback_failed");}touch_fallback_id_.reset();}
+            if(c.state==kTouchDown){
+              fb.down_x=fb.last_x=c.x;fb.down_y=fb.last_y=c.y;fb.scrolled=false;
+              auto in=absolute_mouse_input(geometry_.native_x(c.x),geometry_.native_y(c.y),GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN),GetSystemMetrics(SM_CXVIRTUALSCREEN),GetSystemMetrics(SM_CYVIRTUALSCREEN));
+              if(in&&!inject(1,&*in))fail("touch_mouse_fallback_failed");
+            }else if(c.state==kTouchUpdate){
+              const double dist=std::hypot(double(c.x-fb.down_x),double(c.y-fb.down_y));
+              if(!fb.scrolled&&dist>=10.0)fb.scrolled=true;
+              if(fb.scrolled){
+                const int32_t dx=std::clamp((fb.last_x-c.x)*3,-12000,12000);
+                const int32_t dy=std::clamp((c.y-fb.last_y)*3,-12000,12000);
+                if(dx||dy){
+                  auto pos=absolute_mouse_input(geometry_.native_x(fb.down_x),geometry_.native_y(fb.down_y),GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN),GetSystemMetrics(SM_CXVIRTUALSCREEN),GetSystemMetrics(SM_CYVIRTUALSCREEN));
+                  if(pos&&!inject(1,&*pos)){fail("touch_mouse_fallback_failed");break;}
+                  if(dx){INPUT in{};in.type=INPUT_MOUSE;in.mi.dwFlags=MOUSEEVENTF_HWHEEL;in.mi.mouseData=DWORD(dx);if(!inject(1,&in)){fail("touch_mouse_fallback_failed");break;}}
+                  if(dy){INPUT in{};in.type=INPUT_MOUSE;in.mi.dwFlags=MOUSEEVENTF_WHEEL;in.mi.mouseData=DWORD(dy);if(!inject(1,&in)){fail("touch_mouse_fallback_failed");break;}}
+                  fb.last_x=c.x;fb.last_y=c.y;
+                }
+              }
+            }else if(c.state==kTouchUp){
+              if(!fb.scrolled){
+                auto pos=absolute_mouse_input(geometry_.native_x(c.x),geometry_.native_y(c.y),GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN),GetSystemMetrics(SM_CXVIRTUALSCREEN),GetSystemMetrics(SM_CYVIRTUALSCREEN));
+                if(pos&&!inject(1,&*pos))fail("touch_mouse_fallback_failed");
+                else if(!mouse_button(0,true)||!mouse_button(0,false))fail("touch_mouse_fallback_failed");
+              }
+              touch_fallback_.reset();
+            }else{
+              touch_fallback_.reset();
+            }
             break;
           }
-          if(!seen){if(buttons_[0]&&mouse_button(0,false))buttons_[0]=false;touch_fallback_id_.reset();}
+          if(!seen)touch_fallback_.reset();
         }
         break;
       }
@@ -908,7 +979,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     static const DWORD ups[]={MOUSEEVENTF_LEFTUP,MOUSEEVENTF_RIGHTUP,MOUSEEVENTF_MIDDLEUP,MOUSEEVENTF_XUP,MOUSEEVENTF_XUP};
     INPUT in{};in.type=INPUT_MOUSE;in.mi.dwFlags=down?downs[index]:ups[index];if(index>=3)in.mi.mouseData=index==3?XBUTTON1:XBUTTON2;return inject(1,&in);
   }
-  void release_all(){for(auto code:keys_)key(code,false);keys_.clear();for(unsigned i=0;i<5;++i)if(buttons_[i]){mouse_button(i,false);buttons_[i]=false;}touch_fallback_id_.reset();touch_injector_.cancel_all(system_host,[]{return follow_input_desktop();});}
+  void release_all(){for(auto code:keys_)key(code,false);keys_.clear();for(unsigned i=0;i<5;++i)if(buttons_[i]){mouse_button(i,false);buttons_[i]=false;}touch_fallback_.reset();touch_injector_.cancel_all(system_host,[]{return follow_input_desktop();});}
   // One line a user can quote when a client still falls back to absolute input.
   void log_session_caps(uint16_t caps){
     if(caps_logged_)return;
@@ -1057,7 +1128,8 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
         }
         if(relay.relays.empty()){rdpt_send("rdpt-reject relay_required");std::cout<<"RDPT_REJECT relay_required\n";continue;}
         desktop_->set_rdpt_active(true);
-        rdpt_=std::make_unique<RdptHost>(*offer,desktop_.get(),quality.fps,start,max_bps,relay);
+        const auto geo=desktop_->geometry();
+        rdpt_=std::make_unique<RdptHost>(*offer,desktop_.get(),quality.fps,start,max_bps,relay,desktop_->capture_plan(),geo.width,geo.height);
         if(!rdpt_->open()){rdpt_.reset();desktop_->set_rdpt_active(false);rdpt_send("rdpt-reject socket");std::cout<<"RDPT_REJECT socket\n";continue;}
         std::cout<<"RDPT_OFFER start_kbps="<<start/1000<<" max_kbps="<<max_bps/1000<<" relays="<<relay.relays.size()<<'\n';
       }else if(kind=="rdpt-start"){
@@ -1124,7 +1196,8 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   std::vector<uint8_t> cursor_sent_;int64_t cursor_sent_at_=0;
   bool cursor_subscribed_=false;HCURSOR cursor_handle_=nullptr;uint32_t cursor_selected_=0;rp::CursorCacheMirror cursor_cache_;
   int64_t relative_exited_at_=0,inject_denied_since_=0;
-  bool welcomed_=false,silence_released_=false,relative_mode_=false,cursor_locked_=false,buttons_[5]={};std::optional<uint16_t> touch_fallback_id_;rp::DisplayGeometry geometry_;std::set<uint16_t> keys_;int64_t last_received_=0;
+  struct TouchFallback { uint16_t id=0; int32_t down_x=0,down_y=0,last_x=0,last_y=0; bool scrolled=false; };
+  bool welcomed_=false,silence_released_=false,relative_mode_=false,cursor_locked_=false,buttons_[5]={};std::optional<TouchFallback> touch_fallback_;rp::DisplayGeometry geometry_;std::set<uint16_t> keys_;int64_t last_received_=0;
   CursorLockDetector cursor_lock_detector_;
   bool caps_logged_=false,relative_logged_=false;
 };
