@@ -263,7 +263,7 @@ class FrameAdmission {
     const bool delay_decreased = previous_delay >= 0 && delay < previous_delay;
     if (delay_decreased) last_delay_progress_us_ = now;
     last_delay_ = delay;
-    const auto limit = std::clamp(1000000 / std::max(1, fps), 50000, 90000);
+    const auto limit = std::clamp(1000000 / std::max(1, fps), 68000, 90000);
     if (delay <= limit) {
       blocked_since_ = -1;
       return Decision::encode;
@@ -452,6 +452,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
     if (floor_pref && *floor_pref) {
       if (auto parsed = rdpt_host_detail::parse_resolution_floor(floor_pref)) {
         min_resolution_ = *parsed;
+        has_env_min_resolution_ = true;
         std::ostringstream line;
         line << "RDPT_CONFIG min_resolution=" << min_resolution_.width << 'x' << min_resolution_.height;
         rdpt_host_detail::write_local_log(line.str());
@@ -460,6 +461,9 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       }
     }
     sender_.set_rfi_enabled(offer_.rfi && use_nvenc_);
+  }
+  void set_lock_resolution(bool locked) {
+    if (!has_env_min_resolution_) lock_resolution_ = locked;
   }
   ~RdptHost() override { stop(); }
 
@@ -588,9 +592,12 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       receiver_needs_rfi_ = fb->ref_invalid && fb->has_ack;
       if (fb->has_ack) { last_ack_frame_.store(fb->ack_frame); has_ack_.store(true); }
       const bool fresh_delivery = fb->received != 0 || fb->lost != 0;
+      // Each feedback resets the receiver's byte counter. Include idle slices
+      // even when the separate loss window has not settled any packets yet.
       const uint32_t delivered_bps = (fb->has_delivery && fb->delivery_window_ms > 0)
-          ? uint32_t(std::min<uint64_t>(500000000ULL, uint64_t(fb->delivered_bytes) * 8000ULL / fb->delivery_window_ms)) : 0;
-      last_delivered_bps_.store(delivered_bps);
+          ? rate_.observe_delivered_window(now, fb->delivered_bytes, fb->delivery_window_ms)
+          : (fresh_delivery ? 0u : last_delivered_bps_.load());
+      if (fresh_delivery || fb->has_delivery) last_delivered_bps_.store(delivered_bps);
       rate_.observe_sent_payload_total(now, link_.payload_sent_bytes());
       rate_.on_feedback(now, fb->delay_ms, sender_.estimator().loss(now), sender_.estimator().raw_loss(now), fresh_delivery, delivered_bps, 0);
       link_.set_swfec_loss(sender_.estimator().loss(now), sender_.estimator().burst());
@@ -682,16 +689,17 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         rate_provisional = rate_.policer_probe_active();
         return rate_.policer_probe_up();
       }();
-      const bool low_rate_floor = target < 2000000u && (base_w * int64_t(base_h) > 900000);
+      const bool low_rate_floor = !lock_resolution_ && target < 1100000u && (base_w * int64_t(base_h) > 900000);
       // Ordinary probes must settle before rebuilding the encoder. At the 10 FPS
       // bitrate floor, a large source already needs emergency scaling to drain.
-      if ((!rate_provisional && rate_state_now == "policer_cap") ||
-          (low_rate_floor && (!rate_provisional || target < 800000))) {
+      // When the user locked a fixed-resolution quality tier, never downscale below it.
+      if (!lock_resolution_ && ((!rate_provisional && rate_state_now == "policer_cap") ||
+          (low_rate_floor && (!rate_provisional || target < 800000u)))) {
         if (!policer_scale_since_us_) policer_scale_since_us_ = now;
       } else {
         policer_scale_since_us_ = 0;
       }
-      const bool policer_scale_active = policer_scale_since_us_ && now - policer_scale_since_us_ >= 400000;
+      const bool policer_scale_active = !lock_resolution_ && policer_scale_since_us_ && now - policer_scale_since_us_ >= 400000;
       if (target < 1200000 && !rate_provisional) {
         dip_min_rate_bps_ = dip_min_rate_bps_ ? std::min(dip_min_rate_bps_, target) : target;
       }
@@ -713,12 +721,16 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       // Continuous motion: prefer higher smooth FPS by allowing resolution scaling down to floor.
       const bool motion_active = now < motion_active_until_us_;
       const int min_fps = std::min(target < 800000 ? 10 : 15, max_fps);
-      const int fps_cap = relayed_ ? std::min(max_fps, rdpplus::relay_fps_cap) : max_fps;
+      const int relay_cap = (fps_ > 60 && queue_ms_.load() < 20 && !policer_scale_active) ? 120 : rdpplus::relay_fps_cap;
+      const int fps_cap = relayed_ ? std::min(max_fps, relay_cap) : max_fps;
+      const auto active_floor = (lock_resolution_ && !mf_hw_fallback_.load())
+          ? rdpt_host_detail::ResolutionFloor{enc_w, enc_h}
+          : (policer_scale_active ? rdpt_host_detail::ResolutionFloor{640, 400} : min_resolution_);
       int eff_fps = fps_cap;
       if (enc_w > 0 && enc_h > 0) {
         if (motion_active) {
           const auto floor_preview = rdpt_host_detail::resolution_floor_for_source(
-              enc_w, enc_h, policer_scale_active ? rdpt_host_detail::ResolutionFloor{640, 400} : min_resolution_);
+              enc_w, enc_h, active_floor);
           const double floor_pixels = double(floor_preview.first) * double(floor_preview.second);
           eff_fps = std::clamp(int((double(target) * 1.15) / (clarity_bpp * std::max(1.0, floor_pixels))), min_fps, fps_cap);
         } else {
@@ -736,7 +748,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         }
       }
       if (applied_fps_ >= min_fps && applied_fps_ <= max_fps &&
-          applied_fps_ <= (relayed_ ? rdpplus::relay_fps_cap : max_fps)) {
+          applied_fps_ <= fps_cap) {
         if ((eff_fps > applied_fps_ && desired_fps < applied_fps_ * 1.15) ||
             (eff_fps < applied_fps_ && desired_fps > applied_fps_ * 0.85)) {
           eff_fps = applied_fps_;
@@ -746,10 +758,8 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       // Keeping the source resolution here makes each IDR too large for a weak path
       // to assemble before the receiver deadline and adds more frames behind it.
       const double resolution_bpp = rdpt_host_detail::clarity_bpp_for_queue(clarity_bpp, queue_ms_.load());
-      const auto emergency_floor = policer_scale_active
-          ? rdpt_host_detail::ResolutionFloor{640, 400} : min_resolution_;
-      auto budget_size = rdpt_host_detail::adapt_resolution(enc_w, enc_h, target, eff_fps, resolution_bpp, emergency_floor);
-      if (policer_scale_active) {
+      auto budget_size = rdpt_host_detail::adapt_resolution(enc_w, enc_h, target, eff_fps, resolution_bpp, active_floor);
+      if (policer_scale_active && !lock_resolution_) {
         const auto quantized = rdpt_host_detail::quantize_emergency_resolution(budget_size.first, budget_size.second, enc_w, enc_h);
         budget_size.first = quantized.first; budget_size.second = quantized.second;
         budget_size.at_floor = budget_size.first == budget_size.floor_width && budget_size.second == budget_size.floor_height;
@@ -872,7 +882,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         refine_frame_.reset();
         webrtc::VideoCodec codec{};
         codec.codecType = webrtc::kVideoCodecH264; codec.width = uint16_t(enc_w); codec.height = uint16_t(enc_h);
-        codec.maxFramerate = uint32_t(max_fps); codec.startBitrate = target / 1000; codec.maxBitrate = 200000; codec.minBitrate = 100;
+        codec.maxFramerate = uint32_t(fps_cap); codec.startBitrate = target / 1000; codec.maxBitrate = 200000; codec.minBitrate = 100;
         const webrtc::VideoEncoder::Settings settings(webrtc::VideoEncoder::Capabilities(false), 1, 1200);
         if (use_nvenc_) {
           auto nv = std::make_unique<NvEncoder>(nullptr, true);
@@ -1095,7 +1105,8 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
     const bool relayed = link_.relayed();
     if (relayed == relayed_) return;
     relayed_ = relayed;
-    const uint32_t cap = relayed ? std::min({max_bps_, rdpplus::relay_bps_cap, 12000000u}) : max_bps_;
+    const uint32_t relay_limit = fps_ > 60 ? rdpplus::relay_bps_cap : 12000000u;
+    const uint32_t cap = relayed ? std::min(max_bps_, relay_limit) : max_bps_;
     force_key_ = true;
     { std::lock_guard admission_lock(admission_mutex_); admission_ = {}; }
     key_guard_until_us_ = recovery_guard_until_us_ = 0;
@@ -1128,6 +1139,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
   // What the encoder may produce once parity and headers are paid for.
   uint32_t encoder_rate(int64_t now) {
     std::lock_guard lock(sender_mutex_);
+    if (rate_.backoff_without_feedback(now)) link_.set_pacing_bps(rate_.rate());
     // Account for transport-level SWFEC parity bytes emitted by UdpLink outside Sender.
     const uint64_t swfec_sent = link_.swfec_sent_bytes();
     if (swfec_sent > last_swfec_sent_bytes_) {
@@ -1186,6 +1198,8 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
   rdpplus::rdpt::RateController rate_;
   const uint32_t max_bps_;
   rdpt_host_detail::ResolutionFloor min_resolution_;
+  bool has_env_min_resolution_ = false;
+  bool lock_resolution_ = false;
   const int64_t created_us_;
   bool relayed_ = false;
   int64_t next_encode_us_ = 0, key_guard_until_us_ = 0, recovery_guard_until_us_ = 0;

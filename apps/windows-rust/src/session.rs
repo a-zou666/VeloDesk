@@ -134,6 +134,161 @@ fn network_summary(rtt: f64, fps: f64) -> String {
     format!("{rtt} · {fps}")
 }
 
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b < MB {
+        format!("{:.0} KB", b / KB)
+    } else if b < 100.0 * MB {
+        format!("{:.1} MB", b / MB)
+    } else if b < GB {
+        format!("{:.0} MB", b / MB)
+    } else {
+        format!("{:.2} GB", b / GB)
+    }
+}
+
+fn format_bandwidth_usage(mbps: f64, session_bytes: u64, today_bytes: u64) -> String {
+    let rate = if !mbps.is_finite() || mbps < 0.0 {
+        "-- Mbps".to_owned()
+    } else if mbps < 1.0 {
+        format!("{:.0} KB/s", mbps * 125.0)
+    } else {
+        format!("{:.1} Mbps", mbps)
+    };
+    format!(
+        "{rate} · 本次 {} / 今日 {}",
+        format_bytes(session_bytes),
+        format_bytes(today_bytes)
+    )
+}
+
+fn evaluate_smoothness(
+    connected: bool,
+    reconnecting_or_frozen: bool,
+    rtt_ms: f64,
+    fps: f64,
+    mbps: f64,
+    loss_percent: f64,
+    dropped_delta_per_sec: u64,
+) -> (i32, &'static str) {
+    if !connected {
+        return (1, "连接中");
+    }
+    if reconnecting_or_frozen {
+        return (2, "卡顿");
+    }
+    let active_motion = mbps.is_finite() && mbps >= 0.8;
+    if (rtt_ms.is_finite() && rtt_ms >= 180.0)
+        || (loss_percent.is_finite() && loss_percent >= 12.0)
+        || dropped_delta_per_sec >= 8
+        || (active_motion && fps.is_finite() && fps < 15.0)
+    {
+        (2, "卡顿")
+    } else if (rtt_ms.is_finite() && rtt_ms >= 110.0)
+        || (loss_percent.is_finite() && loss_percent >= 3.0)
+        || dropped_delta_per_sec >= 3
+        || (active_motion && fps.is_finite() && fps < 28.0)
+    {
+        (1, "一般")
+    } else {
+        (0, "流畅")
+    }
+}
+
+fn traffic_usage_path() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("VeloDesk").join("traffic-usage.json")
+}
+
+struct DailyTrafficTracker {
+    path: std::path::PathBuf,
+    date: String,
+    prior_today_bytes: u64,
+    last_session_bytes: u64,
+    last_saved_today_bytes: u64,
+    last_save_at: Instant,
+}
+
+impl DailyTrafficTracker {
+    fn new(path: std::path::PathBuf) -> Self {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let prior_today_bytes = Self::load_for_date(&path, &today);
+        Self {
+            path,
+            date: today,
+            prior_today_bytes,
+            last_session_bytes: 0,
+            last_saved_today_bytes: prior_today_bytes,
+            last_save_at: Instant::now(),
+        }
+    }
+
+    fn load_for_date(path: &std::path::Path, today: &str) -> u64 {
+        let Ok(raw) = std::fs::read(path) else {
+            return 0;
+        };
+        let Ok(val) = serde_json::from_slice::<Value>(&raw) else {
+            return 0;
+        };
+        if val["date"].as_str() == Some(today) {
+            val["bytes"].as_u64().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    fn update(&mut self, session_bytes: u64) -> u64 {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let delta = session_bytes.saturating_sub(self.last_session_bytes);
+        if today != self.date {
+            self.flush();
+            self.date = today;
+            self.prior_today_bytes = Self::load_for_date(&self.path, &self.date);
+            self.last_saved_today_bytes = self.prior_today_bytes;
+            self.prior_today_bytes = self.prior_today_bytes.saturating_add(delta);
+        } else {
+            self.prior_today_bytes = self.prior_today_bytes.saturating_add(delta);
+        }
+        self.last_session_bytes = session_bytes;
+        if self.last_save_at.elapsed() >= Duration::from_secs(10)
+            && self.prior_today_bytes != self.last_saved_today_bytes
+        {
+            self.flush();
+        }
+        self.prior_today_bytes
+    }
+
+    fn flush(&mut self) {
+        if self.prior_today_bytes == self.last_saved_today_bytes {
+            return;
+        }
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let body = serde_json::json!({
+            "date": self.date,
+            "bytes": self.prior_today_bytes,
+        });
+        if let Ok(data) = serde_json::to_vec(&body) {
+            let tmp = self.path.with_extension("json.tmp");
+            if std::fs::write(&tmp, data).is_ok() {
+                if std::fs::rename(&tmp, &self.path).is_ok() {
+                    self.last_saved_today_bytes = self.prior_today_bytes;
+                    self.last_save_at = Instant::now();
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
+    }
+}
+
 pub struct Panel {
     ui: SessionWindow,
     timer: Timer,
@@ -142,6 +297,7 @@ pub struct Panel {
     clip_sync: Option<Rc<RefCell<crate::clipboard::ClipboardSync>>>,
     cancel_hook: Rc<RefCell<Option<native::PointerCancelHook>>>,
     touch_hwnd: Rc<Cell<isize>>,
+    traffic: Rc<RefCell<DailyTrafficTracker>>,
     manager: Option<Manager>,
     diagnostics: crate::diagnostics::Upload,
     _high_res_timer: native::HighResTimer,
@@ -559,6 +715,8 @@ fn show_session(
     } else {
         ui.window().set_fullscreen(true);
     }
+    ui.set_is_fullscreen(true);
+    ui.set_is_maximized(false);
     ui.show().map_err(|e| e.to_string())?;
     if let Some(m) = target_monitor {
         ui.window().with_winit_window(|w| {
@@ -1351,8 +1509,10 @@ impl Panel {
         let cancel_flags: Rc<RefCell<Option<Arc<AtomicU8>>>> = Rc::new(RefCell::new(None));
         let touch_queue: native::NativeTouchQueue = Arc::new(Mutex::new(VecDeque::new()));
         let touch_hwnd: Rc<Cell<isize>> = Rc::new(Cell::new(0));
+        let traffic = Rc::new(RefCell::new(DailyTrafficTracker::new(traffic_usage_path())));
         let render_in_flight = Arc::new(AtomicBool::new(false));
-        let last_upload_at = Arc::new(Mutex::new(None::<Instant>));
+        let upload_epoch = Instant::now();
+        let last_upload_us = Arc::new(AtomicU64::new(0));
         let touch_move_timer = Rc::new(Timer::default());
         let retry = Rc::new(RefCell::new(sessioninfo::Reconnect::new()));
         let command_retry = retry.clone();
@@ -1369,9 +1529,64 @@ impl Panel {
         let command_input = input.clone();
         let command_render_in_flight = render_in_flight.clone();
         let command_touch_move_timer = touch_move_timer.clone();
+        let command_traffic = traffic.clone();
+        let command_target_monitor = target_monitor.clone();
         ui.on_command(move |command| {
             let u = weak.unwrap();
             match command.as_str() {
+                "drag-window" => {
+                    native::start_window_drag(&u);
+                }
+                "toggle-maximize" => {
+                    let hwnd = native::hwnd(&u);
+                    let was_fs = u.window().with_winit_window(|w| w.fullscreen().is_some()).unwrap_or(false);
+                    if was_fs {
+                        u.window().with_winit_window(|w| {
+                            w.set_fullscreen(None);
+                            w.set_maximized(true);
+                        });
+                        u.set_is_fullscreen(false);
+                        u.set_is_maximized(true);
+                        u.set_hud_visible(false);
+                        u.set_quality_open(false);
+                        native::sync_custom_frame(hwnd, false);
+                    } else {
+                        let next_max = u.window().with_winit_window(|w| {
+                            let m = !w.is_maximized();
+                            w.set_maximized(m);
+                            m
+                        }).unwrap_or(false);
+                        u.set_is_maximized(next_max);
+                        native::sync_custom_frame(hwnd, false);
+                    }
+                }
+                "toggle-fullscreen" => {
+                    let hwnd = native::hwnd(&u);
+                    let was_fs = u.window().with_winit_window(|w| w.fullscreen().is_some()).unwrap_or(false);
+                    if was_fs {
+                        u.window().with_winit_window(|w| {
+                            w.set_fullscreen(None);
+                            w.set_maximized(true);
+                        });
+                        u.set_is_fullscreen(false);
+                        u.set_is_maximized(true);
+                        native::sync_custom_frame(hwnd, false);
+                    } else {
+                        let target = command_target_monitor.clone();
+                        u.window().with_winit_window(|w| {
+                            w.set_fullscreen(Some(winit::window::Fullscreen::Borderless(
+                                target.or_else(|| w.current_monitor()),
+                            )));
+                        });
+                        u.set_is_fullscreen(true);
+                        u.set_is_maximized(false);
+                        u.set_hud_visible(false);
+                        u.set_quality_open(false);
+                        u.set_more_open(false);
+                        u.set_text_open(false);
+                        native::sync_custom_frame(hwnd, true);
+                    }
+                }
                 "pointer" => {
                     if u.get_remote_shape() {
                         send(&command_tx, Command::Wire(viewer::wire(12, &[])), &u);
@@ -1383,12 +1598,14 @@ impl Panel {
                 "touch-keyboard" => {
                     u.set_hud_visible(false);
                     u.set_more_open(false);
+                    u.set_quality_open(false);
                     u.set_text_open(false);
                     command_input.borrow_mut().keyboard.show(&u);
                 }
                 "hide-hud" => {
                     u.set_hud_visible(false);
                     u.set_more_open(false);
+                    u.set_quality_open(false);
                     u.set_text_open(false);
                     u.set_keyboard_error("".into());
                     command_input.borrow_mut().keyboard.close(&u, true);
@@ -1400,6 +1617,7 @@ impl Panel {
                     command_touch_move_timer.stop();
                     command_input.borrow_mut().keyboard.close(&u, true);
                     u.set_more_open(false);
+                    u.set_quality_open(false);
                     u.set_hud_visible(false);
                     u.set_text_open(false);
                     native::set_ime_enabled(native::hwnd(&u), false);
@@ -1529,6 +1747,7 @@ impl Panel {
                         u.set_status(e.into());
                     }
                     send(&command_tx, Command::Release, &u);
+                    command_traffic.borrow_mut().flush();
                     command_closed.set(true);
                     command_closed_signal.store(true, Ordering::Release);
                     command_shared.clear_frame_wake();
@@ -1680,15 +1899,17 @@ impl Panel {
                     let scale = u.window().scale_factor() as f64;
                     let (mx, my) = (position.x / scale, position.y / scale);
                     let was_hud = u.get_hud_visible();
-                    // Keep the remote title bar and corner controls reachable.
-                    if my <= 4.0 && (mx - u.get_viewport_width() as f64 / 2.).abs() <= 80.0
-                        && event_input.borrow().buttons.iter().all(Option::is_none)
-                    {
-                        u.set_hud_visible(true);
-                    } else if my > u.get_bar_height() as f64 + 16.0
-                        && u.get_hud_visible() && !u.get_text_open() && !u.get_more_open()
-                    {
-                        u.set_hud_visible(false);
+                    if u.get_is_fullscreen() {
+                        // Keep the remote title bar and corner controls reachable.
+                        if my <= 4.0 && (mx - u.get_viewport_width() as f64 / 2.).abs() <= 80.0
+                            && event_input.borrow().buttons.iter().all(Option::is_none)
+                        {
+                            u.set_hud_visible(true);
+                        } else if my > u.get_bar_height() as f64 + 16.0
+                            && u.get_hud_visible() && !u.get_text_open() && !u.get_more_open() && !u.get_quality_open()
+                        {
+                            u.set_hud_visible(false);
+                        }
                     }
                     let mut i = event_input.borrow_mut();
                     let was_in_video = i.mouse_in_video;
@@ -1822,6 +2043,7 @@ impl Panel {
         let close_input = input.clone();
         let close_tx = tx.clone();
         let close_logger = logger.clone();
+        let close_traffic = traffic.clone();
         ui.window().on_close_requested(move || {
             let u = weak.unwrap();
             close_render_in_flight.store(false, Ordering::Release);
@@ -1832,6 +2054,7 @@ impl Panel {
                 u.set_status(e.into());
             }
             send(&close_tx, Command::Release, &u);
+            close_traffic.borrow_mut().flush();
             close_flag.set(true);
             close_signal.store(true, Ordering::Release);
             close_shared.clear_frame_wake();
@@ -1863,7 +2086,7 @@ impl Panel {
             let upload_ms = upload_ms.clone();
             let closed_signal = closed_signal.clone();
             let render_in_flight = render_in_flight.clone();
-            let last_upload_at = last_upload_at.clone();
+            let last_upload_us = last_upload_us.clone();
             Arc::new(move || {
                 if closed_signal.load(Ordering::Acquire) {
                     return;
@@ -1874,15 +2097,15 @@ impl Panel {
                 let Some(shared) = shared.upgrade() else {
                     return;
                 };
-                shared.clear_frame_wake_pending();
+                let now_us = upload_epoch.elapsed().as_micros() as u64;
+                let prev_us = last_upload_us.load(Ordering::Acquire);
                 if render_in_flight.load(Ordering::Acquire)
-                    && last_upload_at
-                        .lock()
-                        .expect("last upload mutex")
-                        .is_some_and(|at| at.elapsed() < Duration::from_millis(20))
+                    && prev_us != 0
+                    && now_us.saturating_sub(prev_us) < 10_000
                 {
                     return;
                 }
+                shared.clear_frame_wake_pending();
                 let frame = shared.frame.lock().expect("frame mutex").take();
                 let Some(frame) = frame else {
                     return;
@@ -1893,7 +2116,7 @@ impl Panel {
                     Ok((_, _, image)) => {
                         let now = Instant::now();
                         render_in_flight.store(true, Ordering::Release);
-                        *last_upload_at.lock().expect("last upload mutex") = Some(now);
+                        last_upload_us.store(now_us.max(1), Ordering::Release);
                         u.set_video(image);
                         *frame_time.lock().expect("frame time mutex") = Some(now);
                         uploaded.fetch_add(1, Ordering::Relaxed);
@@ -2007,11 +2230,21 @@ impl Panel {
         let timer_cancel_hook = cancel_hook.clone();
         let timer_cancel_flags = cancel_flags.clone();
         let timer_clip_sync = clip_sync.clone();
+        let timer_traffic = traffic.clone();
         let mut phase = Phase::Connecting;
         let mut last_state = None::<u32>;
         let mut last_path = "unknown".to_owned();
         let mut last_ui_path = String::new();
         let mut last_ui_network = String::new();
+        let mut last_ui_rtt = String::new();
+        let mut last_ui_quality = String::new();
+        let mut last_ui_fps = String::new();
+        let mut last_ui_bandwidth = String::new();
+        let mut last_ui_smoothness = "";
+        let mut last_ui_smooth_level = -1i32;
+        let mut last_dropped_total = 0u64;
+        let mut dropped_delta_per_sec = 0u64;
+        let mut last_fs_synced = true;
         let mut last_duration_sec = u64::MAX;
         let mut last_rtt = None::<f64>;
         let mut last_fps = None::<f64>;
@@ -2031,7 +2264,7 @@ impl Panel {
             let u = weak.unwrap();
             if display_tx.is_some() {
                 let result = match session_monitor(&u, timer_target_monitor.as_ref()) {
-                    Ok((w, h, dpi)) => native::decorate(&u).map(|_| {
+                    Ok((w, h, dpi)) => native::decorate_session(&u).map(|_| {
                         let hwnd = native::hwnd(&u);
                         let hwnd_key = hwnd.0 as isize;
                         timer_touch_hwnd.set(hwnd_key);
@@ -2058,7 +2291,7 @@ impl Panel {
                             }
                         });
                         native::set_ime_enabled(hwnd, u.get_text_open());
-                        let hook = native::PointerCancelHook::install(
+                        let hook = native::PointerCancelHook::install_with_custom_frame(
                             hwnd,
                             timer_touch_queue.clone(),
                             Some(wake),
@@ -2184,6 +2417,9 @@ impl Panel {
                 if let Some(stats) = cached_stats.as_ref() {
                     last_rtt = Some(stats.rtt);
                     last_fps = Some(stats.fps);
+                    dropped_delta_per_sec = stats.dropped.saturating_sub(last_dropped_total);
+                    last_dropped_total = stats.dropped;
+                    let today_bytes = timer_traffic.borrow_mut().update(stats.total_bytes);
                     if stats.path != last_ui_path {
                         last_ui_path = stats.path.clone();
                         u.set_path(stats.path.clone().into());
@@ -2193,10 +2429,54 @@ impl Panel {
                         last_ui_network = net_text.clone();
                         u.set_network(net_text.into());
                     }
+                    let rtt_text = if stats.rtt.is_finite() && stats.rtt >= 0.0 {
+                        format!("延迟 {:.0}ms", stats.rtt)
+                    } else {
+                        "延迟 --".to_owned()
+                    };
+                    if rtt_text != last_ui_rtt {
+                        last_ui_rtt = rtt_text.clone();
+                        u.set_telemetry_rtt(rtt_text.into());
+                    }
+                    let qual_text = if stats.width > 0 && stats.height > 0 {
+                        format!("{}×{}", stats.width, stats.height)
+                    } else {
+                        "--".to_owned()
+                    };
+                    if qual_text != last_ui_quality {
+                        last_ui_quality = qual_text.clone();
+                        u.set_telemetry_quality(qual_text.into());
+                    }
+                    let fps_text = if stats.fps.is_finite() && stats.fps >= 0.0 {
+                        format!("{:.0} FPS", stats.fps)
+                    } else {
+                        "-- FPS".to_owned()
+                    };
+                    if fps_text != last_ui_fps {
+                        last_ui_fps = fps_text.clone();
+                        u.set_telemetry_fps(fps_text.into());
+                    }
+                    let bw_text = format_bandwidth_usage(stats.mbps, stats.total_bytes, today_bytes);
+                    if bw_text != last_ui_bandwidth {
+                        last_ui_bandwidth = bw_text.clone();
+                        u.set_telemetry_bandwidth(bw_text.into());
+                    }
                     if stats.relayed && last_path != "relay" {
                         last_path = "relay".to_owned();
                         queue_viewer_log(&timer_logger, "VIEWER_RELAY_READY", match phase { Phase::Connecting => "connecting", Phase::Connected => "connected", Phase::Reconnecting => "reconnecting", Phase::Failed => "failed", Phase::Ended => "ended" }, &last_path, last_health, last_rtt, last_fps, false, timer_retry.borrow().attempt(), "relay_ready");
                     }
+                }
+            }
+            if let Some((is_fs, is_max)) = u.window().with_winit_window(|w| (w.fullscreen().is_some(), w.is_maximized())) {
+                if u.get_is_fullscreen() != is_fs {
+                    u.set_is_fullscreen(is_fs);
+                }
+                if u.get_is_maximized() != is_max {
+                    u.set_is_maximized(is_max);
+                }
+                if is_fs != last_fs_synced {
+                    last_fs_synced = is_fs;
+                    native::sync_custom_frame(native::hwnd(&u), is_fs);
                 }
             }
             {
@@ -2229,19 +2509,34 @@ impl Panel {
                 u.set_status("已连接".into());
             }
             let reconnect = sessioninfo::reconnect_visible(phase, frozen) || timer_retry.borrow().pending();
-            let network_health = if reconnect || phase == Phase::Reconnecting || frozen {
-                2
-            } else if let Some(stats) = cached_stats.as_ref() {
-                if stats.rtt >= 160. || stats.fps < 12. {
-                    2
-                } else if stats.rtt >= 80. || stats.fps < 25. {
-                    1
-                } else {
-                    0
-                }
-            } else {
-                0
+            let (network_health, smooth_label) = match cached_stats.as_ref() {
+                Some(stats) => evaluate_smoothness(
+                    u.get_connected(),
+                    reconnect || phase == Phase::Reconnecting || frozen,
+                    stats.rtt,
+                    stats.fps,
+                    stats.mbps,
+                    stats.loss_percent,
+                    dropped_delta_per_sec,
+                ),
+                None => evaluate_smoothness(
+                    u.get_connected(),
+                    reconnect || phase == Phase::Reconnecting || frozen,
+                    -1.0,
+                    -1.0,
+                    -1.0,
+                    -1.0,
+                    0,
+                ),
             };
+            if network_health != last_ui_smooth_level {
+                last_ui_smooth_level = network_health;
+                u.set_smoothness_level(network_health);
+            }
+            if smooth_label != last_ui_smoothness {
+                last_ui_smoothness = smooth_label;
+                u.set_telemetry_smoothness(smooth_label.into());
+            }
             if network_health != last_ui_health {
                 last_ui_health = network_health;
                 u.set_network_health(network_health);
@@ -2328,6 +2623,7 @@ impl Panel {
             clip_sync,
             cancel_hook,
             touch_hwnd,
+            traffic,
             manager: Some(manager),
             diagnostics,
             _high_res_timer: high_res_timer,
@@ -2342,6 +2638,7 @@ impl Panel {
 }
 impl Drop for Panel {
     fn drop(&mut self) {
+        self.traffic.borrow_mut().flush();
         self.closed_signal.store(true, Ordering::Release);
         if let Some(clip_sync) = self.clip_sync.take() {
             clip_sync.borrow_mut().stop();
@@ -2581,6 +2878,52 @@ mod tests {
         assert_eq!(super::network_summary(24.4, 59.6), "RTT 24ms · 60 FPS");
         assert_eq!(super::network_summary(-1.0, 0.0), "RTT 未测量 · 0 FPS");
         assert_eq!(super::network_summary(f64::NAN, f64::INFINITY), "RTT 未测量 · FPS 未测量");
+    }
+
+    #[test]
+    fn smoothness_judgment_handles_idle_and_congestion() {
+        use super::evaluate_smoothness;
+        assert_eq!(evaluate_smoothness(false, false, 30.0, 60.0, 2.0, 0.0, 0), (1, "连接中"));
+        assert_eq!(evaluate_smoothness(true, true, 30.0, 60.0, 2.0, 0.0, 0), (2, "卡顿"));
+        // Static desktop keepalive (low FPS & low Mbps, clean RTT/loss) must read 流畅.
+        assert_eq!(evaluate_smoothness(true, false, 80.0, 2.0, 0.1, 0.0, 0), (0, "流畅"));
+        // Active motion at 60 FPS with clean RTT/loss reads 流畅.
+        assert_eq!(evaluate_smoothness(true, false, 85.0, 60.0, 4.2, 0.5, 0), (0, "流畅"));
+        // Mild RTT/FPS/loss degradation reads 一般.
+        assert_eq!(evaluate_smoothness(true, false, 125.0, 55.0, 3.0, 0.5, 0), (1, "一般"));
+        assert_eq!(evaluate_smoothness(true, false, 70.0, 24.0, 2.5, 0.5, 0), (1, "一般"));
+        // Severe RTT/loss/drop/FPS reads 卡顿.
+        assert_eq!(evaluate_smoothness(true, false, 200.0, 60.0, 3.0, 0.0, 0), (2, "卡顿"));
+        assert_eq!(evaluate_smoothness(true, false, 60.0, 60.0, 3.0, 15.0, 0), (2, "卡顿"));
+        assert_eq!(evaluate_smoothness(true, false, 60.0, 10.0, 2.0, 0.0, 0), (2, "卡顿"));
+        assert_eq!(evaluate_smoothness(true, false, 60.0, 60.0, 2.0, 0.0, 9), (2, "卡顿"));
+    }
+
+    #[test]
+    fn bandwidth_formatting_and_daily_persistence() {
+        assert_eq!(
+            super::format_bandwidth_usage(0.4, 512 * 1024, 15 * 1024 * 1024),
+            "50 KB/s · 本次 512 KB / 今日 15.0 MB"
+        );
+        assert_eq!(
+            super::format_bandwidth_usage(4.26, 494 * 1024 * 1024, 3 * 1024 * 1024 * 1024),
+            "4.3 Mbps · 本次 494 MB / 今日 3.00 GB"
+        );
+        let dir = std::env::temp_dir().join(format!("velodesk-traffic-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("traffic-usage.json");
+        {
+            let mut t = super::DailyTrafficTracker::new(path.clone());
+            assert_eq!(t.update(1024), 1024);
+            assert_eq!(t.update(4096), 4096);
+            t.flush();
+        }
+        {
+            let mut t2 = super::DailyTrafficTracker::new(path.clone());
+            assert_eq!(t2.update(2048), 6144);
+            t2.flush();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

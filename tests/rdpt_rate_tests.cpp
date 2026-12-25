@@ -1031,6 +1031,16 @@ void active_policer_up_probe_preserves_state_until_completion() {
   }
   CHECK(!rc.policer_probe_active());
   CHECK(std::string(rc.state()) == "policer_probe_up");
+  CHECK(rc.rate() > 658'000 && rc.rate() <= 658'000 * 1.20);
+  // A token bucket may run dry only at the very end of a clean probe.
+  RateController late_loss = rc;
+  for (int64_t now = 3'800'000; now <= 4'750'000; now += 50'000) {
+    const double loss = now == 4'750'000 ? .11 : 0;
+    const auto sent = late_loss.rate();
+    late_loss.on_feedback(now, 1, loss, loss, true, uint32_t(sent * (1 - loss)), sent);
+  }
+  CHECK(!late_loss.policer_probe_up());
+  CHECK(late_loss.rate() == 658'000 && late_loss.policer_cap() == 658'000);
   // Exercise ordinary recover, probe, effective-max and hold paths during
   // the same one-second up-probe without allowing their labels to hide it.
   for (const std::string branch : {"recover", "probe", "max", "hold"}) {
@@ -1154,7 +1164,172 @@ void payload_rate_policer_up_probe_recovers_while_idle_holds_cap() {
   CHECK(rc.rate() > latched_cap * 1.25);
 }
 
+void inter_frame_10ms_feedback_slices_do_not_latch_false_policer_cap() {
+  for (const double base_loss : {0.25, 0.38}) {
+    RateController rc(12'000'000, 250'000, 12'000'000);
+    rc.on_rtt(83);
+    constexpr double kPayloadRatio = 1100.0 / 1206.0;
+    uint64_t total_payload_bytes = 0;
+    uint32_t delivered_slice_bytes = 0;
+    uint32_t rng = base_loss > 0.30 ? 0x1234ABCDu : 0xCAFEBABEu;
+    int64_t next_frame_us = 0;
+    int64_t next_fb_us = 10'000;
+    for (int64_t now = 0; now <= 10'000'000; now += 1'000) {
+      if (now >= next_frame_us) {
+        // 60 FPS frame bursts sized to the current rate target (~10.9 Mbps payload at 12 Mbps wire).
+        const uint32_t frame_bytes = std::max<uint32_t>(1200, uint32_t(double(rc.rate()) * kPayloadRatio / (8.0 * 60.0)));
+        total_payload_bytes += frame_bytes;
+        const int shards = std::max(1, int(frame_bytes / 1100));
+        const uint32_t shard_bytes = frame_bytes / uint32_t(shards);
+        for (int s = 0; s < shards; ++s) {
+          rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+          if (double(rng) / 4294967296.0 >= base_loss) delivered_slice_bytes += shard_bytes;
+        }
+        next_frame_us += 16'667;
+      }
+      if (now >= next_fb_us) {
+        rc.observe_sent_payload_total(now, total_payload_bytes);
+        const uint32_t deliv_bps = rc.observe_delivered_window(now, delivered_slice_bytes, 10);
+        delivered_slice_bytes = 0;
+        rc.on_feedback(now, 2, base_loss, base_loss, true, deliv_bps, 0);
+        next_fb_us += 10'000;
+      }
+    }
+    CHECK(rc.policer_cap() == 0);
+    CHECK(rc.rate() >= 9'500'000);
+  }
+  // A genuine 800 kbps token-bucket policer must still converge quickly with 10 ms slices.
+  {
+    RateController rc(12'000'000, 250'000, 12'000'000);
+    rc.on_rtt(83);
+    constexpr double kPayloadRatio = 1100.0 / 1206.0;
+    uint64_t total_payload_bytes = 0;
+    uint32_t delivered_slice_bytes = 0;
+    double token_bytes = 800'000.0 / 8.0 * 0.05;
+    int64_t next_frame_us = 0;
+    int64_t next_fb_us = 10'000;
+    bool converged = false;
+    for (int64_t now = 0; now <= 2'000'000; now += 1'000) {
+      token_bytes = std::min(800'000.0 / 8.0 * 0.05, token_bytes + (800'000.0 / 8.0) * 0.001);
+      if (now >= next_frame_us) {
+        const uint32_t frame_bytes = uint32_t(double(rc.rate()) * kPayloadRatio / (8.0 * 60.0));
+        total_payload_bytes += frame_bytes;
+        const uint32_t pass_bytes = std::min(frame_bytes, uint32_t(token_bytes));
+        token_bytes -= pass_bytes;
+        delivered_slice_bytes += pass_bytes;
+        next_frame_us += 16'667;
+      }
+      if (now >= next_fb_us) {
+        rc.observe_sent_payload_total(now, total_payload_bytes);
+        const uint32_t deliv_bps = rc.observe_delivered_window(now, delivered_slice_bytes, 10);
+        const double sent_bps = double(rc.sent_payload_bps());
+        const double loss = sent_bps > 0 ? std::max(0.0, 1.0 - double(deliv_bps) / sent_bps) : 0.0;
+        delivered_slice_bytes = 0;
+        rc.on_feedback(now, 2, loss, loss, true, deliv_bps, 0);
+        if (now <= 1'500'000 && rc.rate() <= 950'000) converged = true;
+        next_fb_us += 10'000;
+      }
+    }
+    CHECK(converged);
+  }
+}
+
+void deep_queue_tracks_delivery_before_rtt_settles() {
+  for (int step_ms : {10, 50, 100}) {
+    RateController rc(8'000'000, 250'000, 8'000'000);
+    rc.on_rtt(80);
+    uint64_t total = 0;
+    for (int ms = step_ms; ms <= 900; ms += step_ms) {
+      const int64_t now = ms * 1000;
+      total += 900 * step_ms;
+      rc.observe_sent_payload_total(now, total);
+      // 800 kbps with an empty feedback interval between packets at 10 ms.
+      const int bytes = ms <= 500 ? 900 * step_ms :
+          step_ms == 10 ? (ms % 20 ? 0 : 2000) : 100 * step_ms;
+      const auto delivered = rc.observe_delivered_window(now, bytes, step_ms);
+      const int queue = std::max(0, ms - 600) * 9 / 10;
+      rc.on_rtt(80 + queue);
+      rc.on_feedback(now, queue, 0, 0, bytes > 0, delivered);
+    }
+    CHECK(rc.rate() >= 550'000 && rc.rate() < 800'000);
+    CHECK(rc.policer_cap() == 0);
+    const auto drain_rate = rc.rate();
+    // Old packets keep arriving at link capacity while the sender has
+    // already slowed down. The deep queue takes more than one RTT to empty.
+    for (int ms = 1000; ms <= 2500; ms += 100) {
+      const int64_t now = ms * 1000;
+      const auto delivered = rc.observe_delivered_window(now, ms < 1400 ? 10000 : 8500, 100);
+      const int queue = 480 - (ms - 1000) / 5;
+      rc.on_rtt(80 + queue);
+      rc.on_feedback(now, queue, 0, 0, true, delivered, drain_rate * 9 / 10);
+      CHECK(rc.rate() == drain_rate);
+    }
+    // A second bandwidth drop must still trigger a new cut.
+    // Allow a full 1.5 RTT periodic cut interval after the mixed window.
+    for (int ms = 2600; ms <= 3300; ms += 100) {
+      const int64_t now = ms * 1000;
+      const auto delivered = rc.observe_delivered_window(now, 4000, 100);
+      rc.on_feedback(now, 350, 0, 0, true, delivered, drain_rate);
+    }
+    CHECK(rc.rate() < 320'000);
+  }
+}
+
+void isolated_queue_spike_does_not_collapse_delivery_target() {
+  RateController rc(8'000'000, 250'000, 8'000'000);
+  rc.on_rtt(80);
+  for (int ms = 100; ms <= 600; ms += 100) {
+    const int64_t now = ms * 1000;
+    const auto delivered = rc.observe_delivered_window(now, 10000, 100);
+    // A late feedback burst at a scene change skews the send/delivery ratio.
+    rc.on_feedback(now, ms == 400 ? 350 : 0, 0, 0, true, delivered, 7'200'000);
+  }
+  CHECK(rc.rate() > 5'000'000);
+}
+
+void missing_feedback_backs_off_but_idle_heartbeats_do_not() {
+  RateController high_floor(3'000'000, 2'000'000, 8'000'000);
+  high_floor.on_rtt(500);
+  high_floor.on_feedback(0, 0, 0, 0, false);
+  CHECK(!high_floor.backoff_without_feedback(1'500'000));
+  CHECK(high_floor.backoff_without_feedback(2'000'000));
+  CHECK(high_floor.rate() == 2'000'000);
+  RateController rc(8'000'000, 250'000, 8'000'000);
+  CHECK(!rc.backoff_without_feedback(5'000'000));
+  for (int i = 0; i < 10; ++i) {
+    rc.on_feedback(i * 500'000, 0, 0, 0, false);
+    CHECK(!rc.backoff_without_feedback(i * 500'000 + 499'999));
+  }
+  CHECK(rc.backoff_without_feedback(5'500'000));
+  CHECK(rc.rate() == 4'000'000);
+  CHECK(!rc.backoff_without_feedback(5'600'000));
+  CHECK(rc.backoff_without_feedback(6'500'000));
+  CHECK(rc.backoff_without_feedback(7'500'000));
+  CHECK(!rc.backoff_without_feedback(8'500'000));
+  CHECK(rc.rate() == 1'000'000);
+  for (int i = 0; i < 20; ++i) rc.on_feedback(9'000'000 + i * 100'000, 0, 0);
+  CHECK(rc.rate() > 1'000'000);
+  rc.reset_sent_payload();
+  CHECK(!rc.backoff_without_feedback(15'000'000));
+}
+
+void provisional_cap_corrects_mixed_delivery_window() {
+  RateController rc(8'000'000, 250'000, 8'000'000);
+  for (int ms = 100; ms <= 900; ms += 100) {
+    const bool initial = ms <= 200;
+    auto delivered = rc.observe_delivered_window(ms * 1000, initial ? 14000 : 10500, 100);
+    rc.on_feedback(ms * 1000, 2, 0.5, initial ? 0.70 : 0.16, true, delivered,
+                   initial ? 4'000'000 : 1'000'000);
+    if (ms == 200) CHECK(rc.rate() > 1'000'000);
+  }
+  CHECK(rc.rate() >= 750'000 && rc.rate() < 840'000);
+}
+
 int main() {
+  provisional_cap_corrects_mixed_delivery_window();
+  missing_feedback_backs_off_but_idle_heartbeats_do_not();
+  deep_queue_tracks_delivery_before_rtt_settles();
+  isolated_queue_spike_does_not_collapse_delivery_target();
   {
     RateController fast(10'000'000, 250'000, 24'000'000);
     bool converged = false;
@@ -1223,5 +1398,6 @@ int main() {
   app_limited_traffic_does_not_clear_policer_cap();
   aligned_sent_payload_rate_avoids_overhead_distortion();
   payload_rate_policer_up_probe_recovers_while_idle_holds_cap();
+  inter_frame_10ms_feedback_slices_do_not_latch_false_policer_cap();
   std::puts("rdpt_rate_tests passed");
 }

@@ -64,7 +64,7 @@ class Receiver {
   void set_queue_delay_ms(uint16_t queue_ms) { queue_delay_ms_ = queue_ms; }
   void set_delivery_enabled(bool enabled) { delivery_enabled_ = enabled; }
   void set_jitter_ms(int jitter_ms) { jitter_ms_ = jitter_ms; }
-  void require_key() { need_key_ = true; need_recovery_ = false; recovery_requested_at_ = 0; }
+  void require_key() { need_key_ = true; need_recovery_ = false; recovery_requested_at_ = 0; key_reset_requested_ = true; }
 
   std::vector<Frame> on_packet(int64_t now_us, const uint8_t* p, size_t n, bool count_loss = true) {
     std::vector<Frame> out;
@@ -189,7 +189,8 @@ class Receiver {
     pf.done = true;
   }
   bool is_useless(const Pending& pf) const {
-    return (need_key_ && !pf.key) || (need_recovery_ && !pf.key && !pf.recovery);
+    return (need_key_ && !pf.key && !(pf.recovery && !key_reset_requested_)) ||
+        (need_recovery_ && !pf.key && !pf.recovery);
   }
   bool is_stale(const Pending& pf, int64_t now_us) const {
     // Independent recovery points must remain deliverable even when the queue is deep.
@@ -199,11 +200,12 @@ class Receiver {
     if (!delivered_any_ || !pf.done || queue_delay_ms_ <= effective_stale_queue_ms())
       return false;
     if (!delivery_enabled_) return true;
-    // Short Wi-Fi spikes in modern delivery mode should drain complete frames.
-    // Stale recovery triggers only after sustained buildup indicates real congestion.
+    // Path delay alone cannot be drained by discarding the only decodable
+    // frame. Breaking that reference would stall playback until a repair
+    // traverses the same queue. Require a sustained delay and a local backlog.
     return stale_queue_since_us_ != 0 &&
         now_us - stale_queue_since_us_ >= 350000 &&
-        (frames_.size() >= 4 || queue_delay_ms_ > 400);
+        frames_.size() >= 4;
   }
   void drop(uint32_t id) { frames_.erase(id); next_ = id + 1; }
   int64_t effective_give_up_us() const {
@@ -216,7 +218,10 @@ class Receiver {
       need_recovery_ = true;
       if (recovery_requested_at_ == 0) recovery_requested_at_ = now_us;
     } else {
+      // A recovery request may already be in flight. Keep that independent
+      // recovery point eligible unless the decoder explicitly demanded a key.
       need_key_ = true;
+      key_reset_requested_ = false;
     }
   }
   void deliver(int64_t now_us, std::vector<Frame>& out) {
@@ -274,6 +279,7 @@ class Receiver {
             need_key_ = false;
             need_recovery_ = false;
             recovery_requested_at_ = 0;
+            if (pf.key) key_reset_requested_ = false;
           }
           out.push_back({next_, pf.key, std::move(pf.data), pf.capture_ms, pf.recovery, pf.droppable});
           delivered_any_ = true;
@@ -306,6 +312,7 @@ class Receiver {
   }
   uint32_t session_, next_ = 0, feedback_seq_ = 0, last_delivered_ = 0;
   bool started_ = false, delivered_any_ = false, need_key_ = true, need_recovery_ = false, rfi_enabled_ = false;
+  bool key_reset_requested_ = false;
   bool delivery_enabled_ = false, delivery_window_started_ = false;
   int jitter_ms_ = 0;
   double rtt_ms_ = 60.0;

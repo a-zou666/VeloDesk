@@ -49,6 +49,9 @@ typedef struct {
     /* Labels/path and interval summaries mirror Android ConnectionDiagnostics.
      * Text is UTF-8, excludes credentials, SDP, IPs and typed input. */
     rpv_bytes path, diagnostics;
+    uint64_t total_bytes;
+    double loss_percent;
+    uint64_t transport_dropped;
 } rpv_stats;
 typedef struct {
     uint32_t struct_size;

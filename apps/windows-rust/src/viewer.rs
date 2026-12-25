@@ -92,6 +92,9 @@ struct CStats {
     hardware: u8,
     path: Bytes,
     diagnostics: Bytes,
+    total_bytes: u64,
+    loss_percent: f64,
+    transport_dropped: u64,
 }
 unsafe extern "C" {
     fn rpv_create(c: *const Config, out: *mut *mut c_void) -> u32;
@@ -149,6 +152,12 @@ impl Frame {
 pub struct Stats {
     pub rtt: f64,
     pub fps: f64,
+    pub mbps: f64,
+    pub total_bytes: u64,
+    pub loss_percent: f64,
+    pub dropped: u64,
+    pub width: u32,
+    pub height: u32,
     pub path: String,
     pub diagnostics: String,
     pub hardware: bool,
@@ -270,6 +279,12 @@ unsafe extern "C" fn on_stats(u: *mut c_void, b: *const CStats) {
     *s.stats.lock().expect("stats mutex") = Some(Stats {
         rtt: b.rtt,
         fps: b.fps,
+        mbps: b.mbps,
+        total_bytes: b.total_bytes,
+        loss_percent: b.loss_percent,
+        dropped: b.transport_dropped,
+        width: b.width,
+        height: b.height,
         path,
         diagnostics,
         hardware: b.hardware != 0,

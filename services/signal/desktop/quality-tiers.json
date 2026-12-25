@@ -4,7 +4,8 @@
     {"value":"smooth","label":"跟手 · 1080p 60（推荐）"},
     {"value":"clear60","label":"清晰 · 原分辨率 60"},
     {"value":"fast","label":"高刷 · 1080p 120"},
-    {"value":"saver","label":"省流 · 720p 30"}
+    {"value":"saver","label":"省流 · 720p 30"},
+    {"value":"auto","label":"自动 · 自适应 60"}
   ],
   "legacy": {
     "ultra": "fast",

@@ -1,24 +1,27 @@
-import { ComboBox, LineEdit } from "std-widgets.slint";
-// Ink-Jade Lacquer HUD session chrome: unified 40px top bar + full-height desktop viewport.
+import { LineEdit } from "std-widgets.slint";
+// Ink-Jade Lacquer unified outer window frame bar + desktop viewport.
+// In windowed/maximized mode this bar IS the outermost Win32 title bar (zero duplicate OS caption
+// or duplicate minimize/disconnect buttons); in borderless fullscreen it auto-hides to a pull-tab.
 component HudAction inherits Rectangle {
     in property <string> text;
     in property <string> reason;
     in property <bool> enabled: true;
     in property <bool> primary: false;
     in property <bool> danger: false;
+    in property <bool> compact: false;
     callback clicked();
-    in property <bool> large: false;
-    min-height: large ? 44px : 26px; max-height: large ? 44px : 28px;
-    min-width: max(large ? 88px : 48px, label.preferred-width + 18px);
+    min-height: compact ? 24px : 28px;
+    max-height: compact ? 26px : 32px;
+    min-width: max(compact ? 42px : 52px, label.preferred-width + (compact ? 14px : 18px));
     horizontal-stretch: 0;
-    preferred-width: label.preferred-width + 18px;
-    border-radius: 7px;
+    preferred-width: label.preferred-width + (compact ? 14px : 18px);
+    border-radius: 6px;
     border-width: 1px;
     border-color: !enabled ? #222c2a : danger ? #8d4238 : primary ? #56b8a8 : #30413e;
     background: !enabled ? #161f1e : danger ? (touch.has-hover ? #6b2920 : #4d221d) : primary ? (touch.has-hover ? #237c72 : #1d6b62) : (touch.has-hover ? #263634 : #1d2927);
     label := Text {
-        x: 7px; width: parent.width - 14px; overflow: elide;
-        text: root.text; font-size: root.large ? 15px : 12px;
+        x: 6px; width: parent.width - 12px; overflow: elide;
+        text: root.text; font-size: root.compact ? 11.5px : 12.5px;
         color: !root.enabled ? #6e7d79 : root.danger ? #f6b8ae : root.primary ? #fcf9f2 : #f4efe4;
         horizontal-alignment: center; vertical-alignment: center;
     }
@@ -29,249 +32,434 @@ component HudAction inherits Rectangle {
     Tooltip { text: @markdown("\{!root.enabled ? root.reason : root.text}"); }
 }
 
+component CaptionBtn inherits Rectangle {
+    in property <string> glyph;
+    in property <string> tip;
+    in property <bool> danger: false;
+    in property <float> btn-width: 40;
+    in property <float> glyph-size: 13;
+    callback clicked();
+    width: root.btn-width * 1px;
+    vertical-stretch: 1;
+    horizontal-stretch: 0;
+    background: touch.has-hover ? (danger ? #c42b1c : #273532) : transparent;
+    Text {
+        text: root.glyph;
+        font-size: root.glyph-size * 1px;
+        color: touch.has-hover && root.danger ? #ffffff : #dce8e5;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Tooltip { text: @markdown("\{root.tip}"); }
+}
+
 export component SessionWindow inherits Window {
     in property <image> brand-image;
     icon: root.brand-image;
- title: "VeloDesk · " + root.device-name;
- background: #0c1211;
- default-font-family: "Microsoft YaHei UI";
- default-font-size: 13px;
- min-width: 640px; min-height: 380px;
- in property <image> video;
- in property <string> device-name;
- in property <string> status: "正在连接…";
- in property <string> path: "未取得";
- in property <string> duration: "00:00";
- in property <string> network: "正在测量";
- in property <int> network-health: 0;
- in property <bool> connected;
- in property <bool> failed;
- in property <string> retry-text;
- in-out property <bool> status-open: false;
- in property <bool> reconnect-visible: false;
- in property <float> reconnect-angle: 0;
- in property <bool> view-only;
- in-out property <bool> captured;
- in-out property <bool> hud-visible: false;
- in-out property <bool> more-open;
- in-out property <bool> remote-shape;
- in property <bool> surface;
- out property <float> bar-height: root.surface ? (root.hud-visible ? 60 + (root.more-open ? 48 * root.quality-labels.length : 0) : 0) : !root.hud-visible && !root.text-open && !root.more-open ? 0 : 40 + (root.more-open ? 80 : 0) + (root.text-open && !root.view-only ? 44 : 0);
- in property <int> pointer-kind;
- in property <bool> hide-local-cursor: false;
- in-out property <bool> audio: true;
- in-out property <bool> clipboard: true;
- in property <[string]> quality-labels;
- in-out property <int> quality-index;
- in-out property <string> message-text;
- in-out property <bool> text-open;
- in-out property <bool> smooth-wheel: true;
- in property <image> cursor-image;
- in property <float> cursor-x;
- in property <float> cursor-y;
- in property <float> cursor-width;
- in property <float> cursor-height;
- in property <bool> cursor-visible;
- in property <float> viewport-x: screen.x / 1px;
- in property <float> viewport-y: screen.y / 1px;
- in property <float> viewport-width: screen.width / 1px;
- in property <float> viewport-height: screen.height / 1px;
- callback command(string);
+    title: "VeloDesk · " + root.device-name;
+    background: #0c1211;
+    default-font-family: "Microsoft YaHei UI";
+    default-font-size: 13px;
+    min-width: 640px; min-height: 380px;
+    in property <image> video;
+    in property <string> device-name;
+    in property <string> status: "正在连接…";
+    in property <string> path: "未取得";
+    in property <string> duration: "00:00";
+    in property <string> network: "正在测量";
+    in property <int> network-health: 0;
+    in property <string> telemetry-rtt: "延迟 --";
+    in property <string> telemetry-quality: "--";
+    in property <string> telemetry-fps: "-- FPS";
+    in property <string> telemetry-smoothness: "连接中";
+    in property <int> smoothness-level: 1;
+    in property <string> telemetry-bandwidth: "-- Mbps · 本次 0 KB";
+    in property <bool> connected;
+    in property <bool> failed;
+    in property <string> retry-text;
+    in-out property <bool> status-open: false;
+    in property <bool> reconnect-visible: false;
+    in property <float> reconnect-angle: 0;
+    in property <bool> view-only;
+    in-out property <bool> captured;
+    in-out property <bool> hud-visible: false;
+    in-out property <bool> more-open: false;
+    in-out property <bool> quality-open: false;
+    in-out property <bool> remote-shape;
+    in-out property <bool> is-fullscreen: true;
+    in-out property <bool> is-maximized: false;
+    in property <bool> surface;
+    property <float> top-strip-height: root.surface ? 46 : 38;
+    property <bool> bar-shown: !root.is-fullscreen || root.hud-visible || root.more-open || root.text-open || root.quality-open;
+    property <float> pinned-bar-height: root.is-fullscreen ? 0 : root.top-strip-height;
+    property <float> quality-panel-height: root.quality-open ? root.quality-labels.length * (root.surface ? 40 : 32) + 8 : 0;
+    property <float> more-panel-height: root.more-open ? (root.surface ? 48 : 40) : 0;
+    property <float> text-panel-height: root.text-open && !root.view-only ? 44 : 0;
+    out property <float> bar-height: !root.bar-shown ? 0 : root.top-strip-height + root.quality-panel-height + root.more-panel-height + root.text-panel-height;
+    in property <int> pointer-kind;
+    in property <bool> hide-local-cursor: false;
+    in-out property <bool> audio: true;
+    in-out property <bool> clipboard: true;
+    in property <[string]> quality-labels;
+    in-out property <int> quality-index;
+    in-out property <string> message-text;
+    in-out property <bool> text-open;
+    in-out property <bool> smooth-wheel: true;
+    in property <image> cursor-image;
+    in property <float> cursor-x;
+    in property <float> cursor-y;
+    in property <float> cursor-width;
+    in property <float> cursor-height;
+    in property <bool> cursor-visible;
+    in property <float> viewport-x: screen.x / 1px;
+    in property <float> viewport-y: screen.y / 1px;
+    in property <float> viewport-width: screen.width / 1px;
+    in property <float> viewport-height: screen.height / 1px;
+    callback command(string);
 
- in property <float> keyboard-lift;
- screen := Rectangle {
-  x: 0px;
-  y: -root.keyboard-lift * 1px;
-  animate y { duration: 150ms; easing: ease-out; }
-  width: parent.width;
-  height: parent.height;
-  background: #0c1211;
-  TouchArea {
-   width: parent.width;
-   height: parent.height;
-   mouse-cursor: root.hide-local-cursor ? none :
-     root.view-only || !root.connected || root.hud-visible || root.more-open || root.text-open ? default :
-     root.pointer-kind < 0 ? none :
-     root.pointer-kind == 1 ? text : root.pointer-kind == 2 ? pointer :
-     root.pointer-kind == 3 ? crosshair : root.pointer-kind == 4 ? ew-resize :
-     root.pointer-kind == 5 ? ns-resize : root.pointer-kind == 6 ? nwse-resize :
-     root.pointer-kind == 7 ? nesw-resize : root.pointer-kind == 8 ? move :
-     root.pointer-kind == 9 ? wait : root.pointer-kind == 10 ? progress :
-     root.pointer-kind == 11 ? not-allowed : root.pointer-kind == 12 ? help : default;
-  }
-  Image { source: root.video; image-fit: contain; width: parent.width; height: parent.height; }
-  if root.cursor-visible : Image { source: root.cursor-image; x: root.cursor-x * 1px; y: root.cursor-y * 1px; width: root.cursor-width * 1px; height: root.cursor-height * 1px; }
-  if root.connected && root.status-open : Rectangle {
-   background: #131b1aeb; border-width: 1px; border-color: #364744;
-   x: 12px; y: 12px + root.bar-height * 1px; height: 36px; width: min(720px, parent.width - 24px); border-radius: 10px;
-   Text { text: (root.view-only ? "正在查看 " : "正在控制 ") + root.device-name + " · 已加密 · " + root.path + " · " + root.duration + " · " + root.network; color: root.network-health == 2 ? #f6b8ae : root.network-health == 1 ? #f2c97d : #f4efe4; overflow: elide; vertical-alignment: center; x: 12px; width: parent.width - 24px; }
-  }
-  if root.captured : Rectangle {
-   background: #131b1ad9; border-width: 1px; border-color: #30413e; border-radius: 12px;
-   width: hint-text.preferred-width + 20px; height: 26px;
-   x: parent.width - self.width - 12px; y: parent.height - self.height - 10px;
-   hint-text := Text { text: "Ctrl+Alt+Backspace 释放键盘"; color: #7ce0ce; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
-  }
-  if root.reconnect-visible : Rectangle {
-   background: #131b1aeb; border-width: 1px; border-color: #364744;
-   width: pill-text.preferred-width + 42px; height: 32px; border-radius: 16px;
-   x: parent.width - self.width - 12px; y: parent.height - self.height - (root.captured ? 42px : 12px);
-   HorizontalLayout {
-    padding-left: 10px; padding-right: 12px; spacing: 8px;
-    VerticalLayout {
-     alignment: center;
-     Rectangle {
-      width: 14px; height: 14px; border-radius: 7px; border-width: 2px; border-color: #2c5e56;
-      transform-origin: { x: self.width / 2, y: self.height / 2 }; transform-rotation: root.reconnect-angle * 1deg;
-      Rectangle { width: 4px; height: 4px; x: 5px; y: -1px; border-radius: 2px; background: #56b8a8; }
-     }
+    in property <float> keyboard-lift;
+    screen := Rectangle {
+        x: 0px;
+        y: (root.pinned-bar-height - root.keyboard-lift) * 1px;
+        animate y { duration: 150ms; easing: ease-out; }
+        width: parent.width;
+        height: parent.height - root.pinned-bar-height * 1px;
+        background: #0c1211;
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+            mouse-cursor: root.hide-local-cursor ? none :
+                root.view-only || !root.connected || (root.is-fullscreen && root.hud-visible) || root.more-open || root.text-open || root.quality-open ? default :
+                root.pointer-kind < 0 ? none :
+                root.pointer-kind == 1 ? text : root.pointer-kind == 2 ? pointer :
+                root.pointer-kind == 3 ? crosshair : root.pointer-kind == 4 ? ew-resize :
+                root.pointer-kind == 5 ? ns-resize : root.pointer-kind == 6 ? nwse-resize :
+                root.pointer-kind == 7 ? nesw-resize : root.pointer-kind == 8 ? move :
+                root.pointer-kind == 9 ? wait : root.pointer-kind == 10 ? progress :
+                root.pointer-kind == 11 ? not-allowed : root.pointer-kind == 12 ? help : default;
+        }
+        Image { source: root.video; image-fit: contain; width: parent.width; height: parent.height; }
+        if root.cursor-visible : Image { source: root.cursor-image; x: root.cursor-x * 1px; y: root.cursor-y * 1px; width: root.cursor-width * 1px; height: root.cursor-height * 1px; }
+        if root.connected && root.status-open : Rectangle {
+            background: #131b1aeb; border-width: 1px; border-color: #364744;
+            x: 12px; y: 12px + (root.bar-height - root.pinned-bar-height) * 1px; height: 36px; width: min(820px, parent.width - 24px); border-radius: 10px;
+            Text { text: (root.view-only ? "正在查看 " : "正在控制 ") + root.device-name + " · 已加密 · " + root.path + " · " + root.duration + " · " + root.telemetry-smoothness + " · " + root.telemetry-rtt + " · " + root.telemetry-quality + " · " + root.telemetry-fps + " · " + root.telemetry-bandwidth; color: root.smoothness-level == 2 ? #f6b8ae : root.smoothness-level == 1 ? #f2c97d : #f4efe4; overflow: elide; vertical-alignment: center; x: 12px; width: parent.width - 24px; }
+        }
+        if root.captured : Rectangle {
+            background: #131b1ad9; border-width: 1px; border-color: #30413e; border-radius: 12px;
+            width: hint-text.preferred-width + 20px; height: 26px;
+            x: parent.width - self.width - 12px; y: parent.height - self.height - 10px;
+            hint-text := Text { text: "Ctrl+Alt+Backspace 释放键盘"; color: #7ce0ce; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+        }
+        if root.reconnect-visible : Rectangle {
+            background: #131b1aeb; border-width: 1px; border-color: #364744;
+            width: pill-text.preferred-width + 42px; height: 32px; border-radius: 16px;
+            x: parent.width - self.width - 12px; y: parent.height - self.height - (root.captured ? 42px : 12px);
+            HorizontalLayout {
+                padding-left: 10px; padding-right: 12px; spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 14px; height: 14px; border-radius: 7px; border-width: 2px; border-color: #2c5e56;
+                        transform-origin: { x: self.width / 2, y: self.height / 2 }; transform-rotation: root.reconnect-angle * 1deg;
+                        Rectangle { width: 4px; height: 4px; x: 5px; y: -1px; border-radius: 2px; background: #56b8a8; }
+                    }
+                }
+                pill-text := Text { text: root.retry-text == "" ? "重连中" : root.retry-text; color: #f4efe4; font-size: 12px; vertical-alignment: center; }
+            }
+        }
+        if !root.connected && !root.reconnect-visible : Rectangle {
+            background: #182220; border-width: 1px; border-color: #32433f; border-radius: 16px;
+            width: min(460px, parent.width - 32px); height: root.failed ? 156px : 96px;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            VerticalLayout {
+                padding: 18px; spacing: 12px;
+                Text { text: root.failed ? "连接已断开" : "正在连接 " + root.device-name; font-size: 16px; font-weight: 700; color: root.failed ? #f6b8ae : #f4efe4; horizontal-alignment: center; }
+                Text { text: root.status; color: #9eadaa; wrap: word-wrap; horizontal-alignment: center; }
+                if root.failed : HorizontalLayout {
+                    alignment: center; spacing: 10px;
+                    HudAction { text: "重新连接"; primary: true; clicked => { root.command("reconnect"); } }
+                    HudAction { text: "关闭窗口"; clicked => { root.command("disconnect"); } }
+                }
+            }
+        }
     }
-    pill-text := Text { text: root.retry-text == "" ? "重连中" : root.retry-text; color: #f4efe4; font-size: 12px; vertical-alignment: center; }
-   }
-  }
-  if !root.connected && !root.reconnect-visible : Rectangle {
-   background: #182220; border-width: 1px; border-color: #32433f; border-radius: 16px;
-   width: min(460px, parent.width - 32px); height: root.failed ? 156px : 96px;
-   x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
-   VerticalLayout {
-    padding: 18px; spacing: 12px;
-    Text { text: root.failed ? "连接已断开" : "正在连接 " + root.device-name; font-size: 16px; font-weight: 700; color: root.failed ? #f6b8ae : #f4efe4; horizontal-alignment: center; }
-    Text { text: root.status; color: #9eadaa; wrap: word-wrap; horizontal-alignment: center; }
-    if root.failed : HorizontalLayout {
-     alignment: center; spacing: 10px;
-     HudAction { text: "重新连接"; primary: true; clicked => { root.command("reconnect"); } }
-     HudAction { text: "关闭窗口"; clicked => { root.command("disconnect"); } }
-    }
-   }
-  }
- }
 
- in property <string> keyboard-error;
- if root.connected && root.keyboard-error != "" : Rectangle {
-  x: (parent.width - self.width) / 2; y: root.bar-height * 1px + 12px;
-  width: min(580px, parent.width - 24px); height: 48px;
-  background: #131b1af5; border-radius: 8px;
-  Text { text: root.keyboard-error; color: #ffcdab; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
- }
-
- // Always-reachable translucent top-center pull-tab for Surface/touch-only users.
- if !root.hud-visible && !root.more-open && !root.text-open : Rectangle {
-  x: (parent.width - self.width) / 2;
-  y: 0px;
-  width: 96px;
-  height: 24px;
-  background: transparent;
-  Rectangle {
-   x: (parent.width - self.width) / 2;
-   y: 0px;
-   width: 68px;
-   height: 14px;
-   border-bottom-left-radius: 7px;
-   border-bottom-right-radius: 7px;
-   border-width: 1px;
-   border-color: #364744;
-   background: #131b1aa8;
-   Rectangle {
-    x: (parent.width - self.width) / 2;
-    y: (parent.height - self.height) / 2;
-    width: 26px;
-    height: 3px;
-    border-radius: 1.5px;
-    background: #56b8a8;
-   }
-  }
-  TouchArea {
-   width: parent.width;
-   height: parent.height;
-   mouse-cursor: pointer;
-   clicked => { root.hud-visible = true; }
-  }
- }
-
- // Compact Ink-Jade HUD top control strip (overlays video in fullscreen, auto-hidden when idle)
- if root.surface && root.hud-visible : Rectangle {
-  x: 0px; y: 0px; width: parent.width; height: 60px; background: #131b1af5;
-  HorizontalLayout {
-   padding: 8px; spacing: 10px; alignment: center;
-   HudAction {
-    large: true; text: "画质  " + root.quality-labels[root.quality-index];
-    enabled: root.connected && root.quality-labels.length > 1;
-    primary: root.more-open;
-    clicked => { root.more-open = !root.more-open; }
-   }
-   HudAction { large: true; text: root.audio ? "声音 开" : "声音 关"; primary: root.audio; clicked => { root.audio = !root.audio; root.command("audio"); } }
-   HudAction { large: true; text: "最小化"; clicked => { root.command("minimize"); } }
-   HudAction { large: true; text: "断开"; danger: true; clicked => { root.command("disconnect"); } }
-  }
- }
- if root.surface && root.hud-visible && root.more-open : Rectangle {
-  x: 0px; y: 60px; width: parent.width; height: root.quality-labels.length * 48px;
-  background: #131b1af5;
-  VerticalLayout {
-   alignment: center; spacing: 4px;
-   for label[index] in root.quality-labels : HudAction {
-    large: true; text: label; primary: index == root.quality-index;
-    clicked => {
-     root.more-open = false;
-     if root.quality-index != index {
-      root.quality-index = index;
-      root.command("quality");
-     }
+    in property <string> keyboard-error;
+    if root.connected && root.keyboard-error != "" : Rectangle {
+        x: (parent.width - self.width) / 2; y: root.bar-height * 1px + 12px;
+        width: min(580px, parent.width - 24px); height: 48px;
+        background: #131b1af5; border-radius: 8px;
+        Text { text: root.keyboard-error; color: #ffcdab; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
     }
-   }
-  }
- }
- if !root.surface && (root.hud-visible || root.text-open || root.more-open) : VerticalLayout {
-  x: 0px; y: 0px; width: parent.width;
-  padding: 0px; spacing: 0px;
-  Rectangle {
-   height: 40px; background: #131b1aeb;
-   Rectangle { x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: #2a3835; }
-   HorizontalLayout {
-    padding-left: 12px; padding-right: 10px; padding-top: 6px; padding-bottom: 6px; spacing: 6px;
-    VerticalLayout {
-     alignment: center;
-     Rectangle { width: 8px; height: 8px; border-radius: 4px; background: root.connected ? #1f8a65 : root.failed ? #b84231 : #b08b4f; }
+
+    // Translucent top-center pull-tab only when fullscreen bar is collapsed.
+    if root.is-fullscreen && !root.bar-shown : Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 0px;
+        width: 96px;
+        height: 24px;
+        background: transparent;
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: 0px;
+            width: 68px;
+            height: 14px;
+            border-bottom-left-radius: 7px;
+            border-bottom-right-radius: 7px;
+            border-width: 1px;
+            border-color: #364744;
+            background: #131b1aa8;
+            Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 26px;
+                height: 3px;
+                border-radius: 1.5px;
+                background: #56b8a8;
+            }
+        }
+        TouchArea {
+            width: parent.width;
+            height: parent.height;
+            mouse-cursor: pointer;
+            clicked => { root.hud-visible = true; }
+        }
     }
-    Text { text: root.device-name == "" ? "远程电脑" : root.device-name; font-weight: 700; color: #f4efe4; font-size: 12.5px; vertical-alignment: center; overflow: elide; max-width: 140px; }
-    Rectangle { horizontal-stretch: 1; }
-    HudAction { text: "最小化"; clicked => { root.command("minimize"); } }
-    HudAction { text: root.more-open ? "收起更多" : "更多"; primary: root.more-open; clicked => { root.more-open = !root.more-open; } }
-    HudAction { text: "断开"; danger: true; clicked => { root.command("disconnect"); } }
-    HudAction { text: "隐藏"; clicked => { root.command("hide-hud"); } }
-   }
-  }
-  if root.more-open : Rectangle {
-   height: 40px; background: #182220;
-   HorizontalLayout {
-    padding: 6px; spacing: 6px; alignment: center;
-    ComboBox { model: root.quality-labels; current-index <=> root.quality-index; enabled: root.connected; min-width: 136px; max-width: 176px; horizontal-stretch: 0; height: 28px; selected => { root.command("quality"); } }
-    HudAction { text: root.audio ? "声音 开" : "声音 关"; primary: root.audio; clicked => { root.audio = !root.audio; root.command("audio"); } }
-    if !root.view-only : HudAction { text: "发送文本"; primary: root.text-open; clicked => { root.text-open = !root.text-open; root.captured = false; root.command("capture"); } }
-    if !root.view-only : HudAction { text: root.remote-shape ? "远端鼠标样式" : "本机鼠标样式"; primary: root.remote-shape; clicked => { root.remote-shape = !root.remote-shape; root.command("pointer"); } }
-   }
-  }
-  if root.more-open : Rectangle {
-   height: 40px; background: #182220;
-   HorizontalLayout {
-    padding: 6px; spacing: 6px; alignment: center;
-    if !root.view-only : HudAction { text: "触摸键盘"; enabled: root.connected && !root.captured; reason: root.captured ? "请先关闭快捷键转发" : "连接后可用"; clicked => { root.command("touch-keyboard"); } }
-    if !root.view-only : HudAction { text: root.captured ? "快捷键转发 开" : "快捷键转发 关"; primary: root.captured; enabled: root.connected; reason: "连接后可用"; clicked => { root.captured = !root.captured; root.command("capture"); } }
-    HudAction { text: "状态"; primary: root.status-open; clicked => { root.command("status"); } }
-    HudAction { text: "复制诊断"; clicked => { root.command("diagnostics"); } }
-    HudAction { text: "上传日志"; clicked => { root.command("upload-diagnostics"); } }
-   }
-  }
-  if root.text-open && !root.view-only : Rectangle {
-   height: 44px; background: #182220eb;
-   Rectangle { x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: #2a3835; }
-   HorizontalLayout {
-    padding-left: 12px; padding-right: 10px; padding-top: 7px; padding-bottom: 7px; spacing: 8px;
-    LineEdit { text <=> root.message-text; placeholder-text: "输入文字，确认后发送（支持中文输入法）"; accepted => { root.command("text"); } }
-    HudAction { text: "发送文字"; primary: true; clicked => { root.command("text"); } }
-    HudAction { text: root.clipboard ? "剪贴板 开" : "剪贴板 关"; primary: root.clipboard; clicked => { root.clipboard = !root.clipboard; root.command("clipboard"); } }
-    HudAction { text: root.smooth-wheel ? "平滑滚轮" : "整格滚轮"; primary: root.smooth-wheel; clicked => { root.smooth-wheel = !root.smooth-wheel; } }
-   }
-  }
- }
+
+    // Unified outer window frame title bar (windowed/maximized) & pull-down HUD (fullscreen).
+    if root.bar-shown : VerticalLayout {
+        x: 0px; y: 0px; width: parent.width;
+        padding: 0px; spacing: 0px;
+        Rectangle {
+            height: root.top-strip-height * 1px;
+            background: #131b1af5;
+            // Background drag & double-click maximize area (underneath interactive controls).
+            TouchArea {
+                width: parent.width;
+                height: parent.height;
+                pointer-event(event) => {
+                    if !root.is-fullscreen && event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        root.command("drag-window");
+                    }
+                }
+                double-clicked => {
+                    if !root.is-fullscreen {
+                        root.command("toggle-maximize");
+                    }
+                }
+            }
+            Rectangle { x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: #2a3835; }
+            HorizontalLayout {
+                padding-left: 10px; padding-right: 0px; spacing: 6px;
+                // Left: Brand icon + status dot + device name.
+                HorizontalLayout {
+                    spacing: 6px;
+                    horizontal-stretch: 0;
+                    max-width: root.width < 920px ? 140px : 240px;
+                    VerticalLayout {
+                        alignment: center;
+                        Image { source: root.brand-image; width: 16px; height: 16px; image-fit: contain; }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            width: 7px; height: 7px; border-radius: 3.5px;
+                            background: root.connected ? #1f8a65 : root.failed ? #b84231 : #b08b4f;
+                        }
+                    }
+                    Text {
+                        text: root.device-name == "" ? "远程电脑" : root.device-name;
+                        font-weight: 600; color: #f4efe4; font-size: 12px;
+                        vertical-alignment: center; overflow: elide;
+                    }
+                }
+
+                Rectangle { horizontal-stretch: 1; min-width: 4px; }
+
+                // Center: Live smoothness badge + RTT + actual resolution + FPS + bandwidth usage.
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Rectangle {
+                        height: root.surface ? 30px : 26px;
+                        border-radius: 13px;
+                        border-width: 1px;
+                        border-color: root.smoothness-level == 2 ? #7d3830 : root.smoothness-level == 1 ? #6b562e : #2b544d;
+                        background: #0f1716e8;
+                        width: min(max(240px, root.width - 520px), tel-row.preferred-width + 18px);
+                        tel-row := HorizontalLayout {
+                            padding-left: 9px; padding-right: 9px; spacing: 6px;
+                            alignment: center;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 7px; height: 7px; border-radius: 3.5px;
+                                    background: root.smoothness-level == 2 ? #e06152 : root.smoothness-level == 1 ? #e5b85c : #3fd0a5;
+                                }
+                            }
+                            Text {
+                                text: root.telemetry-smoothness;
+                                font-size: 11.5px; font-weight: 700;
+                                color: root.smoothness-level == 2 ? #f6b8ae : root.smoothness-level == 1 ? #f2c97d : #7ce0ce;
+                                vertical-alignment: center;
+                            }
+                            Text { text: "·"; font-size: 11.5px; color: #475a56; vertical-alignment: center; }
+                            Text { text: root.telemetry-rtt; font-size: 11.5px; color: #e6ecea; vertical-alignment: center; }
+                            Text { text: "·"; font-size: 11.5px; color: #475a56; vertical-alignment: center; }
+                            Text { text: root.telemetry-quality; font-size: 11.5px; color: #e6ecea; vertical-alignment: center; }
+                            Text { text: "·"; font-size: 11.5px; color: #475a56; vertical-alignment: center; }
+                            Text { text: root.telemetry-fps; font-size: 11.5px; color: #e6ecea; vertical-alignment: center; }
+                            if root.width >= 820px : Text { text: "·"; font-size: 11.5px; color: #475a56; vertical-alignment: center; }
+                            if root.width >= 820px : Text { text: root.telemetry-bandwidth; font-size: 11.5px; color: #9fc4bc; vertical-alignment: center; overflow: elide; }
+                        }
+                        TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.command("status"); }
+                        }
+                        Tooltip { text: @markdown("点击切换详细状态\n\{root.path} · \{root.duration}\n\{root.telemetry-bandwidth}"); }
+                    }
+                }
+
+                Rectangle { horizontal-stretch: 1; min-width: 4px; }
+
+                // Right: Compact quick controls + reused outer window caption buttons.
+                HorizontalLayout {
+                    spacing: 4px;
+                    horizontal-stretch: 0;
+                    padding-right: 4px;
+                    VerticalLayout {
+                        alignment: center;
+                        HudAction {
+                            compact: !root.surface;
+                            text: "画质";
+                            enabled: root.connected && root.quality-labels.length > 1;
+                            primary: root.quality-open;
+                            reason: "连接后可切换画质";
+                            clicked => {
+                                root.quality-open = !root.quality-open;
+                                if root.quality-open { root.more-open = false; }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        HudAction {
+                            compact: !root.surface;
+                            text: root.audio ? "声音" : "静音";
+                            primary: root.audio;
+                            clicked => { root.audio = !root.audio; root.command("audio"); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        HudAction {
+                            compact: !root.surface;
+                            text: root.more-open ? "收起" : "更多";
+                            primary: root.more-open;
+                            clicked => {
+                                root.more-open = !root.more-open;
+                                if root.more-open { root.quality-open = false; }
+                            }
+                        }
+                    }
+                }
+
+                // Reused outer frame window buttons (zero duplicate minimize/disconnect buttons).
+                HorizontalLayout {
+                    spacing: 0px;
+                    padding: 0px;
+                    horizontal-stretch: 0;
+                    height: parent.height;
+                    if !root.is-fullscreen : CaptionBtn {
+                        glyph: "⛶";
+                        tip: "进入全屏";
+                        btn-width: root.surface ? 42 : 36;
+                        glyph-size: 13;
+                        clicked => { root.command("toggle-fullscreen"); }
+                    }
+                    CaptionBtn {
+                        glyph: "─";
+                        tip: "最小化";
+                        btn-width: root.surface ? 46 : 40;
+                        glyph-size: 12;
+                        clicked => { root.command("minimize"); }
+                    }
+                    CaptionBtn {
+                        glyph: root.is-fullscreen ? "❐" : (root.is-maximized ? "❐" : "□");
+                        tip: root.is-fullscreen ? "退出全屏（窗口最大化）" : (root.is-maximized ? "向下还原窗口" : "最大化窗口");
+                        btn-width: root.surface ? 46 : 40;
+                        glyph-size: 12;
+                        clicked => { root.command("toggle-maximize"); }
+                    }
+                    CaptionBtn {
+                        glyph: "×";
+                        tip: "关闭并断开连接";
+                        danger: true;
+                        btn-width: root.surface ? 48 : 42;
+                        glyph-size: 16;
+                        clicked => { root.command("disconnect"); }
+                    }
+                }
+            }
+        }
+        // Quality tier dropdown drawer.
+        if root.quality-open : Rectangle {
+            height: root.quality-panel-height * 1px;
+            background: #131b1af5;
+            Rectangle { x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: #2a3835; }
+            HorizontalLayout {
+                alignment: center;
+                padding: 4px;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: 4px;
+                    for label[index] in root.quality-labels : HudAction {
+                        compact: !root.surface;
+                        text: label;
+                        primary: index == root.quality-index;
+                        clicked => {
+                            root.quality-open = false;
+                            if root.quality-index != index {
+                                root.quality-index = index;
+                                root.command("quality");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Secondary actions drawer.
+        if root.more-open : Rectangle {
+            height: root.more-panel-height * 1px;
+            background: #182220f5;
+            Rectangle { x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: #2a3835; }
+            HorizontalLayout {
+                padding: 6px; spacing: 6px; alignment: center;
+                if !root.view-only : HudAction { compact: !root.surface; text: "发送文本"; primary: root.text-open; clicked => { root.text-open = !root.text-open; root.captured = false; root.command("capture"); } }
+                if !root.view-only : HudAction { compact: !root.surface; text: "触摸键盘"; enabled: root.connected && !root.captured; reason: root.captured ? "请先关闭快捷键转发" : "连接后可用"; clicked => { root.command("touch-keyboard"); } }
+                if !root.view-only : HudAction { compact: !root.surface; text: root.captured ? "快捷键转发 开" : "快捷键转发 关"; primary: root.captured; enabled: root.connected; reason: "连接后可用"; clicked => { root.captured = !root.captured; root.command("capture"); } }
+                if !root.view-only : HudAction { compact: !root.surface; text: root.remote-shape ? "远端鼠标" : "本机鼠标"; primary: root.remote-shape; clicked => { root.remote-shape = !root.remote-shape; root.command("pointer"); } }
+                HudAction { compact: !root.surface; text: "状态"; primary: root.status-open; clicked => { root.command("status"); } }
+                HudAction { compact: !root.surface; text: "复制诊断"; clicked => { root.command("diagnostics"); } }
+                HudAction { compact: !root.surface; text: "上传日志"; clicked => { root.command("upload-diagnostics"); } }
+                if root.is-fullscreen : HudAction { compact: !root.surface; text: "隐藏"; clicked => { root.command("hide-hud"); } }
+            }
+        }
+        if root.text-open && !root.view-only : Rectangle {
+            height: 44px; background: #182220f5;
+            Rectangle { x: 0px; y: parent.height - 1px; width: parent.width; height: 1px; background: #2a3835; }
+            HorizontalLayout {
+                padding-left: 12px; padding-right: 10px; padding-top: 7px; padding-bottom: 7px; spacing: 8px;
+                LineEdit { text <=> root.message-text; placeholder-text: "输入文字，确认后发送（支持中文输入法）"; accepted => { root.command("text"); } }
+                HudAction { compact: true; text: "发送文字"; primary: true; clicked => { root.command("text"); } }
+                HudAction { compact: true; text: root.clipboard ? "剪贴板 开" : "剪贴板 关"; primary: root.clipboard; clicked => { root.clipboard = !root.clipboard; root.command("clipboard"); } }
+                HudAction { compact: true; text: root.smooth-wheel ? "平滑滚轮" : "整格滚轮"; primary: root.smooth-wheel; clicked => { root.smooth-wheel = !root.smooth-wheel; } }
+            }
+        }
+    }
 }

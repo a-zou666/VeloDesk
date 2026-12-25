@@ -137,7 +137,7 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
     network_bps=0;
     const char* configured_floor=std::getenv("RDPPLUS_RDPT_MIN_RESOLUTION");
     if(configured_floor&&*configured_floor)
-      if(auto parsed=rdpt_host_detail::parse_resolution_floor(configured_floor))rdpt_min_resolution_=*parsed;
+      if(auto parsed=rdpt_host_detail::parse_resolution_floor(configured_floor)){rdpt_min_resolution_=*parsed;has_env_min_resolution_=true;}
   }
   rp::Quality quality()const{return quality_;}
   ~DesktopSource() override { stop(); }
@@ -441,6 +441,7 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
  private:
   // The encoded size follows the send rate (see scale_ladder.hpp); capture thread only.
   int scale_step(int base_width,int base_height){
+    if(quality_.lock_resolution&&!has_env_min_resolution_&&sw_cap_w_.load()==0&&sw_cap_h_.load()==0)return 0;
     if(scale_reset_requested_.exchange(false,std::memory_order_acq_rel))ladder_.reset();
     if(!ladder_||!ladder_->same_base(base_width,base_height))ladder_.emplace(base_width,base_height,quality_.fps,quality_.bitrate);
     static const uint32_t forced=[]{const char* v=std::getenv("RDPPLUS_TEST_TARGET_KBPS");return v?uint32_t(std::atoi(v))*1000u:0u;}();
@@ -460,6 +461,7 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
   }
   std::optional<rp::ScaleLadder> ladder_;
   rdpt_host_detail::ResolutionFloor rdpt_min_resolution_;
+  bool has_env_min_resolution_=false;
   std::shared_ptr<CapturePlanState> capture_plan_=std::make_shared<CapturePlanState>();
   std::atomic<bool> rdpt_active_{false},scale_reset_requested_{false};
   std::mutex geometry_mutex_;rp::DisplayGeometry geometry_;webrtc::VideoBroadcaster broadcaster_;std::thread thread_;std::atomic<bool> stopping_{false};std::atomic<int> sw_cap_fps_{0},sw_cap_w_{0},sw_cap_h_{0};bool synthetic_;rp::Quality quality_;int errors_=0;std::vector<uint8_t> scaled_;int64_t capture_started_us_=0,last_software_emit_us_=0;
@@ -1144,6 +1146,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
         desktop_->set_rdpt_active(true);
         const auto geo=desktop_->geometry();
         rdpt_=std::make_unique<RdptHost>(*offer,desktop_.get(),quality.fps,start,max_bps,relay,desktop_->capture_plan(),geo.width,geo.height);
+        rdpt_->set_lock_resolution(quality.lock_resolution);
         if(!rdpt_->open()){rdpt_.reset();desktop_->set_rdpt_active(false);rdpt_send("rdpt-reject socket");std::cout<<"RDPT_REJECT socket\n";continue;}
         std::cout<<"RDPT_OFFER start_kbps="<<start/1000<<" max_kbps="<<max_bps/1000<<" relays="<<relay.relays.size()<<'\n';
       }else if(kind=="rdpt-start"){

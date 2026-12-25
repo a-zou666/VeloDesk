@@ -41,6 +41,10 @@ int main() {
   CHECK(!better_mode({1920,1080},{1920,1200},std::nullopt));
 #endif
   CHECK(quality_from_offer("a=x-rdpplus-quality:fast\r\n").fps==120);
+  CHECK(quality_from_offer("a=x-rdpplus-quality:smooth\r\n").lock_resolution);
+  CHECK(quality_from_offer("a=x-rdpplus-quality:fast\r\n").lock_resolution);
+  CHECK(quality_from_offer("a=x-rdpplus-quality:saver\r\n").lock_resolution);
+  CHECK(!quality_from_offer("a=x-rdpplus-quality:auto\r\n").lock_resolution);
   // Retired tiers map onto current ones: ultra (144) -> fast (120), clear120/native -> clear60.
   CHECK(quality_from_offer("a=x-rdpplus-quality:ultra\r\n").fps==120);
   CHECK(quality_from_offer("a=x-rdpplus-quality:clear60\r\n").fps==60&&quality_from_offer("a=x-rdpplus-quality:clear60\r\n").width==3840);

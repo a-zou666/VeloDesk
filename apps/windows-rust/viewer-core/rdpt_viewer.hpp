@@ -174,6 +174,9 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
   double rtt_ms() const { return link_.rtt_ms(); }
   uint64_t frames() const { return frames_.load(); }
   uint64_t bytes() const { return bytes_.load(); }
+  uint64_t packets_received() { std::lock_guard lock(rx_mutex_); return packets_; }
+  uint64_t packets_lost() { std::lock_guard lock(rx_mutex_); return lost_; }
+  uint64_t dropped_frames() { std::lock_guard lock(rx_mutex_); return receiver_.dropped_frames(); }
   rdpplus::rdpt::UdpLink& link() { return link_; }  // tests: simulated loss
   // One diagnostics line, like RDPT_SAMPLE on Android.
   std::string sample() {

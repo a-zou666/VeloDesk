@@ -98,6 +98,9 @@ struct rpv_session {
  // Commit desktop transport before the first renderer submission and keep it for the session.
  static constexpr int rdpt_peer=0x7FFF0001;
  bool rdpt_channel_created=false,rdpt_attempted=false,rdpt_committed=false,rdpt_recovering=false,webrtc_selected=false;int64_t rdpt_channel_at=0,rdpt_fallback_deadline=0;uint64_t rdpt_last_bytes=0;
+ uint64_t prior_session_bytes=0,accounted_transport_bytes=0,rdpt_prev_packets=0,rdpt_prev_lost=0;
+ bool have_rdpt_loss_sample=false;
+ std::atomic<bool> rdpt_direct_delivery{false};
  std::atomic<bool> rdpt_fallback_active{false},rdpt_fallback_ready{false},rdpt_fallback_frame_seen{false};
  RdptViewer::Relay rdpt_relay;
  std::unique_ptr<RdptViewer> rdpt;webrtc::scoped_refptr<webrtc::DataChannelInterface> rdpt_channel;
@@ -125,6 +128,8 @@ struct rpv_session {
  void start_rdpt(){
    if(rdpt_attempted||rdpt_committed||webrtc_selected||!open(rdpt_channel)||closed||state==RPV_FAILED||rdpt_fallback_active.load())return;
    rdpt_attempted=true;rdpt_channel_at=0;event("RDPT_BEGIN");rdpt_last_bytes=0;
+   accounted_transport_bytes=0;rdpt_prev_packets=0;rdpt_prev_lost=0;have_rdpt_loss_sample=false;
+   rdpt_direct_delivery.store(false,std::memory_order_release);
    // Pause WebRTC during the initial RDPT selection. rdpt-fallback resumes it if setup fails.
    if(rdpt_channel->Send(webrtc::DataBuffer("rdpt-strict")))event("RDPT_STRICT sent");
    RdptViewer::Hooks hooks;
@@ -134,11 +139,17 @@ struct rpv_session {
    hooks.event=[this](const std::string& e){event(e);std::cerr<<e<<'\n';};
    rdpt=std::make_unique<RdptViewer>(rdpt_relay,std::move(hooks),metrics);rdpt->begin();
  }
- void stop_rdpt(const std::string& reason,bool tell){if(rdpt){rdpt->stop(reason,tell);finish_rdpt();}}
- void give_up_rdpt(const std::string& reason){rdpt_fallback_ready.store(false);rdpt_fallback_deadline=0;event("RDPT_GIVE_UP reason="+reason);std::cerr<<"RDPT_GIVE_UP reason="<<reason<<'\n';fail(rdpt_message(reason));}
+ void fold_transport_bytes(){
+   const uint64_t cur=rdpt?rdpt->bytes():last_bytes;
+   if(cur>accounted_transport_bytes){prior_session_bytes+=(cur-accounted_transport_bytes);accounted_transport_bytes=cur;}
+ }
+ void stop_rdpt(const std::string& reason,bool tell){rdpt_direct_delivery.store(false,std::memory_order_release);if(rdpt){fold_transport_bytes();rdpt->stop(reason,tell);finish_rdpt();}}
+ void give_up_rdpt(const std::string& reason){rdpt_direct_delivery.store(false,std::memory_order_release);rdpt_fallback_ready.store(false);rdpt_fallback_deadline=0;event("RDPT_GIVE_UP reason="+reason);std::cerr<<"RDPT_GIVE_UP reason="<<reason<<'\n';fail(rdpt_message(reason));}
  void finish_rdpt(){
+   rdpt_direct_delivery.store(false,std::memory_order_release);
    if(!rdpt)return;
-   auto reason=rdpt->reason();rdpt_committed=rdpt_committed||rdpt->committed();rdpt.reset();
+   fold_transport_bytes();
+   auto reason=rdpt->reason();rdpt_committed=rdpt_committed||rdpt->committed();rdpt.reset();accounted_transport_bytes=0;rdpt_prev_packets=0;rdpt_prev_lost=0;have_rdpt_loss_sample=false;
    if(closed||reason=="close"||reason=="reconnect"||rdpt_fallback_active.load())return;
    // Keep startup fallback eligibility identical to Android RdptPolicy.
    if(reason=="channel_closed"||reason=="channel_create"||reason=="channel"||reason=="bad_answer"||rdpt_committed){give_up_rdpt(reason);return;}
@@ -148,6 +159,7 @@ struct rpv_session {
    if(closed||rdpt_fallback_active.load())return;
    if(!viewer_rdpt::can_request_startup_fallback(rdpt_committed,webrtc_selected)){give_up_rdpt(reason);return;}
    if(!open(rdpt_channel)){give_up_rdpt("channel");return;}
+   rdpt_direct_delivery.store(false,std::memory_order_release);
    rdpt_fallback_active.store(true);rdpt_fallback_ready.store(false);rdpt_fallback_frame_seen.store(false);rdpt_fallback_deadline=now()+10000;rdpt_recovering=true;
    event("RDPT_FALLBACK_BEGIN reason="+reason);notify(RPV_RECOVERING,"正在建立兼容连接");
    if(!rdpt_channel->Send(webrtc::DataBuffer("rdpt-fallback"))){give_up_rdpt("channel");return;}
@@ -165,8 +177,10 @@ struct rpv_session {
    if(frame->peer==rdpt_peer&&!rdpt_committed){
      rdpt_committed=true;
      if(rdpt){rdpt->submitted();if(rdpt->stopped()){finish_rdpt();return false;}}
+     rdpt_direct_delivery.store(true,std::memory_order_release);
    }
-   width=frame->width;height=frame->height;
+   width.store(frame->width,std::memory_order_relaxed);
+   height.store(frame->height,std::memory_order_relaxed);
    if(cb.on_frame)cb.on_frame(cb.user,frame);
    return true;
  }
@@ -186,7 +200,7 @@ struct rpv_session {
    }
    if(rdpt)rdpt->control(text);
  }
- uint32_t width=0,height=0;std::deque<double> input_samples;std::map<uint64_t,int64_t> input_times,pings;std::vector<std::string> events;double latest_input=-1,latest_rtt=-1;std::string path="未取得",diagnostics;
+ std::atomic<uint32_t> width{0},height{0};std::deque<double> input_samples;std::map<uint64_t,int64_t> input_times,pings;std::vector<std::string> events;double latest_input=-1,latest_rtt=-1;std::string path="未取得",diagnostics;
  ~rpv_session(){shutdown();}
  static bool open(const webrtc::scoped_refptr<webrtc::DataChannelInterface>& c){return c&&c->state()==webrtc::DataChannelInterface::kOpen;}
  void event(const std::string& e){if(events.size()==48)events.erase(events.begin());events.push_back(std::to_string(now()-connect_at)+"ms "+e);}
@@ -284,7 +298,7 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
  void deliver(const webrtc::scoped_refptr<webrtc::DataChannelInterface>& d,const webrtc::DataBuffer& b){
  if(!b.binary){std::string text(b.data.cdata<char>(),b.size());if(text=="session-takeover"){d->Send(webrtc::DataBuffer("session-takeover-ack"));fail("会话已被另一台设备接管");}return;}
  auto msg=rp::decode({b.data.data(),b.size()});if(!msg)return;
- if(msg->type==rp::Type::welcome){if(epoch&&epoch!=msg->epoch)throw std::runtime_error("Session epoch changed");epoch=msg->epoch;width=uint32_t(rp::get(msg->payload,0,4));height=uint32_t(rp::get(msg->payload,4,4));if(!welcomed){welcomed=true;create_channel(primary,"rdpplus-clipboard-v1");}if(!rdpt_recovering)notify(RPV_CONNECTED);}
+ if(msg->type==rp::Type::welcome){if(epoch&&epoch!=msg->epoch)throw std::runtime_error("Session epoch changed");epoch=msg->epoch;width.store(uint32_t(rp::get(msg->payload,0,4)),std::memory_order_relaxed);height.store(uint32_t(rp::get(msg->payload,4,4)),std::memory_order_relaxed);if(!welcomed){welcomed=true;create_channel(primary,"rdpplus-clipboard-v1");}if(!rdpt_recovering)notify(RPV_CONNECTED);}
  if(msg->epoch!=epoch)return;
  // Android InputLatency measures every PONG copy before wire deduplication.
  if(msg->type==rp::Type::pong){auto arrived=now();auto stamp=rp::get(msg->payload,0,8);if(stamp<=uint64_t(arrived)){auto rtt=double(arrived-int64_t(stamp));input_pongs.push_back({arrived,rtt});latest_input=rtt;}while(!input_pongs.empty()&&input_pongs.front().received<=arrived-5000)input_pongs.pop_front();}
@@ -304,6 +318,13 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
   }
   void on_rgba_frame(int id,uint64_t generation,uint32_t w,uint32_t h,int64_t timestamp_us,std::vector<uint8_t> rgba){const bool fallback_frame=viewer_rdpt::accepts_video_frame(id,rdpt_peer,active_video.load(),rdpt_fallback_active.load(std::memory_order_acquire),rdpt_fallback_ready.load(std::memory_order_acquire));if(!lifetime->load()||generation!=video_generation.load()||!fallback_frame)return;if(w<1||h<1||w>16384||h>16384||rgba.size()!=size_t(w)*h*4)return;
   auto out=new rpv_frame;out->peer=id;out->generation=generation;out->width=w;out->height=h;out->timestamp=timestamp_us;out->rgba=std::move(rgba);received++;
+  if(id==rdpt_peer&&rdpt_direct_delivery.load(std::memory_order_acquire)&&!rdpt_fallback_active.load(std::memory_order_acquire)){
+    {std::lock_guard lock(frame_mutex);if(latest){rpv_frame_release(latest);latest=nullptr;}}
+    width.store(w,std::memory_order_relaxed);height.store(h,std::memory_order_relaxed);
+    if(cb.on_frame)cb.on_frame(cb.user,out);
+    rpv_frame_release(out);
+    return;
+  }
   enqueue_frame(generation,out);
   }
   void on_frame(int id,uint64_t generation,const webrtc::VideoFrame& f){const bool fallback_frame=viewer_rdpt::accepts_video_frame(id,rdpt_peer,active_video.load(),rdpt_fallback_active.load(std::memory_order_acquire),rdpt_fallback_ready.load(std::memory_order_acquire));if(!lifetime->load()||generation!=video_generation.load()||!fallback_frame)return;auto i=f.video_frame_buffer()->ToI420();if(!i||i->width()<1||i->height()<1||i->width()>16384||i->height()>16384)return;
@@ -329,10 +350,10 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
      }
    }
  }
- void reconnect(){++video_generation;stop_rdpt("reconnect",false);{std::lock_guard lock(frame_mutex);if(latest){rpv_frame_release(latest);latest=nullptr;}}rdpt_channel=nullptr;rdpt_channel_created=false;rdpt_channel_at=0;rdpt_attempted=rdpt_committed=rdpt_recovering=webrtc_selected=false;rdpt_fallback_deadline=0;rdpt_fallback_active.store(false);rdpt_fallback_ready.store(false);rdpt_fallback_frame_seen.store(false);clipboard_opened=false;release();pending_release_all=false;input_times.clear();pings.clear();input_pongs.clear();pointer_pongs.clear();last_bytes=0;rdpt_last_bytes=0;latest_input=latest_rtt=-1;lost_at=0;answer_at=0;have_packet_sample=false;have_video_stage_sample=false;last_delivered=last_applied=0;primary_sent=false;media_mode="rdpt";active_media_connected=false;std::vector<int> ids;for(auto& [id,p]:peers)ids.push_back(id);for(auto id:ids)retire(id);input=pointer=clip=nullptr;primary=0;active_video=0;requests.clear();request("reconnect");}
+ void reconnect(){++video_generation;rdpt_direct_delivery.store(false,std::memory_order_release);fold_transport_bytes();stop_rdpt("reconnect",false);{std::lock_guard lock(frame_mutex);if(latest){rpv_frame_release(latest);latest=nullptr;}}rdpt_channel=nullptr;rdpt_channel_created=false;rdpt_channel_at=0;rdpt_attempted=rdpt_committed=rdpt_recovering=webrtc_selected=false;rdpt_fallback_deadline=0;rdpt_fallback_active.store(false);rdpt_fallback_ready.store(false);rdpt_fallback_frame_seen.store(false);clipboard_opened=false;release();pending_release_all=false;input_times.clear();pings.clear();input_pongs.clear();pointer_pongs.clear();last_bytes=0;rdpt_last_bytes=0;accounted_transport_bytes=0;rdpt_prev_packets=0;rdpt_prev_lost=0;have_rdpt_loss_sample=false;latest_input=latest_rtt=-1;lost_at=0;answer_at=0;have_packet_sample=false;have_video_stage_sample=false;last_delivered=last_applied=0;primary_sent=false;media_mode="rdpt";active_media_connected=false;std::vector<int> ids;for(auto& [id,p]:peers)ids.push_back(id);for(auto id:ids)retire(id);input=pointer=clip=nullptr;primary=0;active_video=0;requests.clear();request("reconnect");}
  void set_quality(const std::string& value){/* The catalog (quality-tiers.json) is the source of truth; the host maps unknown tiers to smooth. */if(value.empty()||value.size()>32||value.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789")!=std::string::npos)throw std::runtime_error("Unknown quality tier");quality=value;event("QUALITY "+quality);/* Initial and subsequent quality use the same authenticated offer semantics. */reconnect();}
  static double percentile(std::vector<double> values,double p){if(values.empty())return -1;std::sort(values.begin(),values.end());return values[size_t(std::ceil(p*values.size()))-1];}
- void stats(const webrtc::RTCStatsReport& r,int id){if(closed||id!=active_video.load())return;rpv_stats s{};s.struct_size=sizeof(s);s.frames_received=received;s.frames_decoded=received;s.frames_presented=presented;s.frames_dropped=dropped;s.rtt_ms=latest_rtt;s.input_rtt_ms=latest_input;s.decode_ms=-1;s.jitter_buffer_ms=-1;s.width=width;s.height=height;s.view_only=view_only;s.input_applied_sequence=last_applied;int64_t t=now();s.fps=last_stats_at?double(received-last_frames)*1000/(t-last_stats_at):0;auto interval_ms=last_stats_at?t-last_stats_at:1000;last_frames=received;last_stats_at=t;
+ void stats(const webrtc::RTCStatsReport& r,int id){if(closed||id!=active_video.load())return;rpv_stats s{};s.struct_size=sizeof(s);s.frames_received=received;s.frames_decoded=received;s.frames_presented=presented;s.frames_dropped=dropped;s.rtt_ms=latest_rtt;s.input_rtt_ms=latest_input;s.decode_ms=-1;s.jitter_buffer_ms=-1;s.width=width.load(std::memory_order_relaxed);s.height=height.load(std::memory_order_relaxed);s.view_only=view_only;s.input_applied_sequence=last_applied;s.loss_percent=-1;int64_t t=now();s.fps=last_stats_at?double(received-last_frames)*1000/(t-last_stats_at):0;auto interval_ms=last_stats_at?t-last_stats_at:1000;last_frames=received;last_stats_at=t;
  double buffer_target_ms=-1,buffer_minimum_ms=-1;uint64_t nack_count=0,pli_count=0,fir_count=0;std::map<std::string,const webrtc::RTCStats*> byid;for(auto& stat:r)byid[stat.id()]=&stat;
  for(auto* pair:r.GetStatsOfType<webrtc::RTCIceCandidatePairStats>())if(pair->nominated==true&&pair->state=="succeeded"){if(pair->current_round_trip_time)s.rtt_ms=*pair->current_round_trip_time*1000;bool relayed=false;for(auto& cid:{pair->local_candidate_id,pair->remote_candidate_id})if(cid&&byid.contains(*cid)){auto* candidate=byid[*cid];if(candidate->type()==webrtc::RTCLocalIceCandidateStats::kType){auto* c=static_cast<const webrtc::RTCLocalIceCandidateStats*>(candidate);if(c->candidate_type=="relay")relayed=true;}else if(candidate->type()==webrtc::RTCRemoteIceCandidateStats::kType){auto* c=static_cast<const webrtc::RTCRemoteIceCandidateStats*>(candidate);if(c->candidate_type=="relay")relayed=true;}}s.relayed=relayed;path="服务器中转";}
  for(auto* in:r.GetStatsOfType<webrtc::RTCInboundRtpStreamStats>())if(in->kind=="video"){if(in->nack_count)nack_count=*in->nack_count;if(in->pli_count)pli_count=*in->pli_count;if(in->fir_count)fir_count=*in->fir_count;if(in->packets_received)s.packets_received=*in->packets_received;if(in->packets_lost)s.packets_lost=*in->packets_lost;if(in->jitter_buffer_delay&&in->jitter_buffer_emitted_count){auto delay=*in->jitter_buffer_delay;auto count=*in->jitter_buffer_emitted_count;if(have_video_stage_sample&&count>previous_jitter_count){if(in->jitter_buffer_target_delay)buffer_target_ms=(*in->jitter_buffer_target_delay-previous_target_delay)*1000/(count-previous_jitter_count);if(in->jitter_buffer_minimum_delay)buffer_minimum_ms=(*in->jitter_buffer_minimum_delay-previous_min_delay)*1000/(count-previous_jitter_count);}if(in->jitter_buffer_target_delay)previous_target_delay=*in->jitter_buffer_target_delay;if(in->jitter_buffer_minimum_delay)previous_min_delay=*in->jitter_buffer_minimum_delay;if(have_video_stage_sample&&count>previous_jitter_count&&delay>=previous_jitter_delay)s.jitter_buffer_ms=(delay-previous_jitter_delay)*1000/(count-previous_jitter_count);previous_jitter_delay=delay;previous_jitter_count=count;}
@@ -341,9 +362,29 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
  if(have_packet_sample&&s.packets_received>=previous_packets&&s.packets_lost>=previous_lost){auto good=s.packets_received-previous_packets,bad=s.packets_lost-previous_lost;if(good+bad)loss_percent=double(bad)*100/(good+bad);}
  previous_packets=s.packets_received;previous_lost=s.packets_lost;have_packet_sample=true;
  // WebRTC media statistics become meaningful after the host confirms video resume.
- if(rdpt&&rdpt->active()){s.rtt_ms=rdpt->rtt_ms();s.relayed=rdpt->relayed();path="抗丢包线路·服务器中转";auto b=rdpt->bytes();s.mbps=rdpt_last_bytes&&b>=rdpt_last_bytes?double(b-rdpt_last_bytes)*8/1000/interval_ms:0;rdpt_last_bytes=b;}else if(rdpt_fallback_ready.load()){path="兼容连接·服务器中转";rdpt_last_bytes=0;}else{s.mbps=0;rdpt_last_bytes=0;}
+ uint64_t rdpt_transport_dropped=0;
+ if(rdpt&&rdpt->active()){
+   s.rtt_ms=rdpt->rtt_ms();s.relayed=rdpt->relayed();path="抗丢包线路·服务器中转";
+   auto b=rdpt->bytes();
+   if(b>accounted_transport_bytes){prior_session_bytes+=(b-accounted_transport_bytes);accounted_transport_bytes=b;}
+   s.mbps=rdpt_last_bytes&&b>=rdpt_last_bytes?double(b-rdpt_last_bytes)*8/1000/interval_ms:0;rdpt_last_bytes=b;
+   const uint64_t rp=rdpt->packets_received(),rl=rdpt->packets_lost();
+   if(have_rdpt_loss_sample&&rp>=rdpt_prev_packets&&rl>=rdpt_prev_lost){
+     const uint64_t good=rp-rdpt_prev_packets,bad=rl-rdpt_prev_lost;
+     loss_percent=(good+bad)>0?double(bad)*100.0/(good+bad):0.0;
+   }
+   rdpt_prev_packets=rp;rdpt_prev_lost=rl;have_rdpt_loss_sample=true;
+   rdpt_transport_dropped=rdpt->dropped_frames();
+   s.packets_received=rp;s.packets_lost=rl;
+ }else if(rdpt_fallback_ready.load()){
+   path="兼容连接·服务器中转";rdpt_last_bytes=0;
+   if(last_bytes>accounted_transport_bytes){prior_session_bytes+=(last_bytes-accounted_transport_bytes);accounted_transport_bytes=last_bytes;}
+ }else{s.mbps=0;rdpt_last_bytes=0;}
  if(rdpt_recovering)path="抗丢包线路恢复中…";
- if(!rdpt_fallback_ready.load()){s.decode_ms=-1;s.jitter_buffer_ms=-1;s.packets_received=s.packets_lost=0;loss_percent=-1;}
+ if(!rdpt_fallback_ready.load()){s.decode_ms=-1;s.jitter_buffer_ms=-1;if(!(rdpt&&rdpt->active())){s.packets_received=s.packets_lost=0;loss_percent=-1;}}
+ s.total_bytes=prior_session_bytes;
+ s.loss_percent=loss_percent;
+ s.transport_dropped=dropped.load()+rdpt_transport_dropped;
  uint64_t audio_packets=0,audio_samples=0;double audio_energy=-1;for(auto* in:r.GetStatsOfType<webrtc::RTCInboundRtpStreamStats>())if(in->kind=="audio"){if(in->packets_received)audio_packets=*in->packets_received;if(in->total_samples_received)audio_samples=*in->total_samples_received;if(in->total_audio_energy)audio_energy=*in->total_audio_energy;}
  double decode50=-1,decode95=-1,read50=-1,read95=-1,convert50=-1,convert95=-1;{std::lock_guard lock(metrics->mutex);auto& m=metrics->samples;convert50=percentile(m.convert_ms,.5);convert95=percentile(m.convert_ms,.95);if(m.frames){decode50=percentile(m.decode_ms,.5);decode95=percentile(m.decode_ms,.95);read50=percentile(m.readback_ms,.5);read95=percentile(m.readback_ms,.95);s.hardware_decoder=m.d3d11;}}
  while(!input_pongs.empty()&&input_pongs.front().received<=t-5000)input_pongs.pop_front();
@@ -367,7 +408,7 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
  if(t>=next_stats&&peers.contains(active_video.load())){int id=active_video.load();auto live=lifetime;auto observer=webrtc::make_ref_counted<Stats>([this,live,id](const auto& r){if(live->load()&&!closed)stats(r,id);});peers[id]->pc->GetStats(observer.get());next_stats=t+1000;}
  if(t>=next_ice&&!has_request("viewer-info"))request("viewer-info");
  }
- void close(){if(closed)return;answer_at=0;stop_rdpt("close",true);release();pending_release_all=false;notify(RPV_CLOSED,"会话已结束");closed=true;active_video=0;for(auto& watched:channels){watched.dc->UnregisterObserver();watched.dc->Close();}channels.clear();for(auto& [id,p]:peers){p->close();}peers.clear();input=pointer=clip=nullptr;requests.clear();}
+ void close(){if(closed)return;rdpt_direct_delivery.store(false,std::memory_order_release);answer_at=0;stop_rdpt("close",true);release();pending_release_all=false;notify(RPV_CLOSED,"会话已结束");closed=true;active_video=0;for(auto& watched:channels){watched.dc->UnregisterObserver();watched.dc->Close();}channels.clear();for(auto& [id,p]:peers){p->close();}peers.clear();input=pointer=clip=nullptr;requests.clear();}
  void shutdown(){clock_stop=true;if(clock.joinable())clock.join();if(signaling&&signal_started){signaling->BlockingCall([this]{close();lifetime->store(false);});}else lifetime->store(false);{std::lock_guard lock(frame_mutex);if(latest){rpv_frame_release(latest);latest=nullptr;}}factory=nullptr;adm=nullptr;if(signaling)signaling->Stop();if(worker)worker->Stop();if(net)net->Stop();if(mf_started){MFShutdown();mf_started=false;}}
 };
 extern "C" {

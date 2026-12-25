@@ -45,6 +45,22 @@ struct WinPointerInfo {
 const _: () = assert!(std::mem::size_of::<WinPointerInfo>() == 96);
 const _: () = assert!(std::mem::offset_of!(WinPointerInfo, pt_pixel_location) == 32);
 
+#[repr(C)]
+struct WinNcCalcSizeParams {
+    rgrc: [RECT; 3],
+    lppos: *mut std::ffi::c_void,
+}
+#[repr(C)]
+struct WinMargins {
+    cx_left_width: i32,
+    cx_right_width: i32,
+    cy_top_height: i32,
+    cy_bottom_height: i32,
+}
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    fn DwmExtendFrameIntoClientArea(hwnd: HWND, margins: *const WinMargins) -> i32;
+}
 #[link(name = "user32")]
 unsafe extern "system" {
     fn PrintWindow(hwnd: HWND, hdc: HDC, flags: u32) -> i32;
@@ -55,6 +71,8 @@ unsafe extern "system" {
     fn ScreenToClient(hwnd: HWND, point: *mut WinPoint) -> i32;
     fn ClientToScreen(hwnd: HWND, point: *mut WinPoint) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
+    fn IsZoomed(hwnd: HWND) -> i32;
+    fn ReleaseCapture() -> i32;
 }
 
 pub fn enable_per_monitor_dpi() {
@@ -150,6 +168,7 @@ struct CancelHookEntry {
     active_touch_ids: std::collections::HashSet<u32>,
     generation: u64,
     detached: bool,
+    custom_frame: bool,
 }
 static CANCEL_HOOKS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<isize, CancelHookEntry>>,
@@ -169,11 +188,66 @@ unsafe extern "system" fn pointer_cancel_wndproc(
     const WM_POINTERCAPTURECHANGED_MSG: u32 = 0x024C;
     const WM_CANCELMODE_MSG: u32 = 0x001F;
     const WM_ACTIVATEAPP_MSG: u32 = 0x001C;
+    const WM_NCCALCSIZE_MSG: u32 = 0x0083;
+    const WM_NCHITTEST_MSG: u32 = 0x0084;
     const WM_NCDESTROY_MSG: u32 = 0x0082;
     const PT_TOUCH: u32 = 2;
     const POINTER_FLAG_CANCELED: u32 = 0x0000_8000;
 
     let key = hwnd.0 as isize;
+    if msg == WM_NCCALCSIZE_MSG || msg == WM_NCHITTEST_MSG {
+        let custom_frame = cancel_hooks()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).map(|e| !e.detached && e.custom_frame))
+            .unwrap_or(false);
+        if custom_frame {
+            let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+            let has_caption = (style & WS_CAPTION.0) != 0;
+            if has_caption && msg == WM_NCCALCSIZE_MSG && wparam.0 != 0 && lparam.0 != 0 {
+                if unsafe { IsZoomed(hwnd) } != 0 {
+                    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                    let mut info = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+                        let params = unsafe { &mut *(lparam.0 as *mut WinNcCalcSizeParams) };
+                        params.rgrc[0] = info.rcWork;
+                    }
+                }
+                return windows::Win32::Foundation::LRESULT(0);
+            }
+            if has_caption && msg == WM_NCHITTEST_MSG && unsafe { IsZoomed(hwnd) } == 0 {
+                let mut rect = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+                    let x = (lparam.0 as i16) as i32;
+                    let y = ((lparam.0 >> 16) as i16) as i32;
+                    let dpi = unsafe { GetDpiForWindow(hwnd) };
+                    let scale = if dpi >= 48 { dpi as f64 / 96.0 } else { 1.0 };
+                    let b = (6.0 * scale).round() as i32;
+                    let left = x < rect.left + b;
+                    let right = x >= rect.right - b;
+                    let top = y < rect.top + b;
+                    let bottom = y >= rect.bottom - b;
+                    let hit = match (top, bottom, left, right) {
+                        (true, _, true, _) => 13isize,  // HTTOPLEFT
+                        (true, _, _, true) => 14isize,  // HTTOPRIGHT
+                        (_, true, true, _) => 16isize,  // HTBOTTOMLEFT
+                        (_, true, _, true) => 17isize,  // HTBOTTOMRIGHT
+                        (_, _, true, _) => 10isize,     // HTLEFT
+                        (_, _, _, true) => 11isize,     // HTRIGHT
+                        (true, _, _, _) => 12isize,     // HTTOP
+                        (_, true, _, _) => 15isize,     // HTBOTTOM
+                        _ => 0isize,
+                    };
+                    if hit != 0 {
+                        return windows::Win32::Foundation::LRESULT(hit);
+                    }
+                }
+            }
+        }
+    }
     if msg == WM_POINTERDOWN_MSG || msg == WM_POINTERUPDATE_MSG || msg == WM_POINTERUP_MSG {
         let pointer_id = (wparam.0 & 0xFFFF) as u32;
         let mut ptype = 0u32;
@@ -332,6 +406,21 @@ impl PointerCancelHook {
         touch_queue: NativeTouchQueue,
         touch_wake: Option<NativeTouchWake>,
     ) -> Self {
+        Self::install_inner(hwnd, touch_queue, touch_wake, false)
+    }
+    pub fn install_with_custom_frame(
+        hwnd: HWND,
+        touch_queue: NativeTouchQueue,
+        touch_wake: Option<NativeTouchWake>,
+    ) -> Self {
+        Self::install_inner(hwnd, touch_queue, touch_wake, true)
+    }
+    fn install_inner(
+        hwnd: HWND,
+        touch_queue: NativeTouchQueue,
+        touch_wake: Option<NativeTouchWake>,
+        custom_frame: bool,
+    ) -> Self {
         let flags = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
         let generation = NEXT_CANCEL_HOOK_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let key = hwnd.0 as isize;
@@ -345,6 +434,7 @@ impl PointerCancelHook {
                 existing.active_touch_ids.clear();
                 existing.generation = generation;
                 existing.detached = false;
+                existing.custom_frame = custom_frame;
                 return Self {
                     hwnd,
                     flags,
@@ -366,6 +456,7 @@ impl PointerCancelHook {
                     active_touch_ids: std::collections::HashSet::new(),
                     generation,
                     detached: false,
+                    custom_frame,
                 },
             );
         }
@@ -591,6 +682,78 @@ pub fn decorate<C: ComponentHandle>(ui: &C) -> Result<(), String> {
             );
         }
         Ok(())
+    }
+}
+pub fn decorate_session<C: ComponentHandle>(ui: &C) -> Result<(), String> {
+    unsafe {
+        let handle = hwnd(ui);
+        let background = 0x001a1b13u32; // #131b1a (BGR)
+        let ink = 0x00e4eff4u32;        // #f4efe4 (BGR)
+        let border = 0x0035382au32;     // #2a3835 (BGR)
+        for (attribute, color) in [
+            (DWMWA_CAPTION_COLOR, background),
+            (DWMWA_TEXT_COLOR, ink),
+            (DWMWA_BORDER_COLOR, border),
+        ] {
+            let _ = DwmSetWindowAttribute(handle, attribute, &color as *const u32 as *const _, 4);
+        }
+        let module = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+        for (kind, size) in [(ICON_SMALL, 16), (ICON_BIG, 48)] {
+            if let Ok(icon) = LoadImageW(
+                Some(module.into()),
+                PCWSTR(1usize as *const u16),
+                IMAGE_ICON,
+                size,
+                size,
+                LR_SHARED,
+            ) {
+                SendMessageW(
+                    handle,
+                    WM_SETICON,
+                    Some(WPARAM(kind as usize)),
+                    Some(LPARAM(icon.0 as isize)),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+pub fn sync_custom_frame(hwnd: HWND, is_fullscreen: bool) {
+    unsafe {
+        let margins = WinMargins {
+            cx_left_width: 0,
+            cx_right_width: 0,
+            cy_top_height: if is_fullscreen { 0 } else { 1 },
+            cy_bottom_height: 0,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+pub fn start_window_drag<C: ComponentHandle>(ui: &C) {
+    let mut started = false;
+    ui.window().with_winit_window(|w| {
+        if w.fullscreen().is_none() {
+            started = w.drag_window().is_ok();
+        }
+    });
+    if !started {
+        let handle = hwnd(ui);
+        unsafe {
+            let style = GetWindowLongW(handle, GWL_STYLE) as u32;
+            if (style & WS_CAPTION.0) != 0 {
+                let _ = ReleaseCapture();
+                let _ = PostMessageW(Some(handle), WM_SYSCOMMAND, WPARAM(0xF012), LPARAM(0));
+            }
+        }
     }
 }
 pub fn restore<C: ComponentHandle>(ui: &C, saved: Option<&Placement>) -> Result<Placement, String> {

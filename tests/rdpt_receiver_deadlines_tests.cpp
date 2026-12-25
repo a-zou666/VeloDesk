@@ -70,6 +70,24 @@ void newer_complete_recovery_bypasses_stalled_recovery() {
   CHECK(out.size() == 1 && out[0].id == 4 && out[0].recovery);
   CHECK(!receiver.recovery_needed() && !receiver.key_needed());
 }
+void late_recovery_can_beat_requested_key_unless_decoder_reset() {
+  for (bool reset : {false, true}) {
+    Receiver receiver(7, true);
+    CHECK(receive(receiver, 1000, shard(0, 100, 0, true, 1u)).size() == 1);
+    CHECK(receive(receiver, 20000, shard(2, 100, 0, false, 20u)).empty());
+    CHECK(receiver.poll(200000).empty() && receiver.recovery_needed());
+    CHECK(receiver.poll(710000).empty() && receiver.feedback(710000).key_request);
+    if (reset) receiver.require_key();
+    CHECK(receive(receiver, 720000, shard(3, 100, 0, false, 720u)).empty());
+    auto out = receive(receiver, 730000, shard(4, 100, 0, false, 730u, true));
+    if (reset) {
+      CHECK(out.empty() && receiver.key_needed());
+    } else {
+      CHECK(out.size() == 1 && out[0].id == 4 && out[0].recovery);
+      CHECK(!receiver.key_needed() && !receiver.recovery_needed());
+    }
+  }
+}
 void late_startup_key_recovers_after_early_delta() {
   Receiver receiver(7);
   CHECK(receive(receiver, 1000, shard(1, 100, 0, false)).empty());
@@ -301,6 +319,7 @@ int main() {
   newer_complete_key_bypasses_stalled_key();
   newer_complete_recovery_bypasses_stalled_recovery();
   late_startup_key_recovers_after_early_delta();
+  late_recovery_can_beat_requested_key_unless_decoder_reset();
   time_varying_queue_burst_loss_reorder_and_replay();
   incomplete_frame_is_not_discarded_while_queue_is_high();
   high_queue_preserves_complete_recovery_points();

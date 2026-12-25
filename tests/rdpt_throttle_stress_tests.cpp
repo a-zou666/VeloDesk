@@ -47,13 +47,20 @@ using namespace rdpplus::rdpt;
 namespace {
 
 struct TimerPeriodGuard {
-  TimerPeriodGuard() : acquired_(timeBeginPeriod(1) == TIMERR_NOERROR) {}
-  ~TimerPeriodGuard() {
-    if (acquired_) timeEndPeriod(1);
+  TimerPeriodGuard() {
+    // Keep background test runs on the requested timer cadence. A 15.6 ms
+    // relay tick would add several ticks to the configured 78 ms round trip.
+#ifdef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+    PROCESS_POWER_THROTTLING_STATE policy{};
+    policy.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    policy.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+    if (!SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &policy, sizeof(policy))) {
+      std::fprintf(stderr, "Timer policy unavailable (Windows error %lu)\n", GetLastError());
+    }
+#endif
+    CHECK(timeBeginPeriod(1) == TIMERR_NOERROR);
   }
-
- private:
-  bool acquired_;
+  ~TimerPeriodGuard() { timeEndPeriod(1); }
 };
 
 struct LinkProfile {
@@ -72,7 +79,6 @@ struct LinkProfile {
 class ShapedTestRelay {
  public:
   explicit ShapedTestRelay(std::string password) : password_(std::move(password)) {
-    timeBeginPeriod(1);
     WSADATA wsa{};
     CHECK(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
     socket_ = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
@@ -98,7 +104,6 @@ class ShapedTestRelay {
     if (thread_.joinable()) thread_.join();
     closesocket(socket_);
     WSACleanup();
-    timeEndPeriod(1);
   }
 
   uint16_t port() const { return port_; }
@@ -320,16 +325,16 @@ class ShapedTestRelay {
   std::atomic<double> ingress_kbps_{0.0}, tx_kbps_{0.0};
 };
 
-class Source2560 : public webrtc::VideoSourceInterface<webrtc::VideoFrame> {
+class StressSource : public webrtc::VideoSourceInterface<webrtc::VideoFrame> {
  public:
-  Source2560() {
+  StressSource(int width, int height) {
     for (int k = 0; k < 10; ++k) {
-      auto b = webrtc::I420Buffer::Create(2560, 1600);
+      auto b = webrtc::I420Buffer::Create(width, height);
       uint8_t* y = b->MutableDataY();
       const int stride = b->StrideY();
-      for (int row = 0; row < 1600; ++row) {
+      for (int row = 0; row < height; ++row) {
         uint8_t* dst = y + row * stride;
-        for (int col = 0; col < 2560; ++col) {
+        for (int col = 0; col < width; ++col) {
           int v = ((col + k * 41) + (row * 2 + k * 19)) & 0xFF;
           if (((col / 96 + k) % 10) < 2 && row >= 160 && row < 1440) v = 235;
           if (col >= 220 + k * 140 && col < 440 + k * 140 && row >= 260 && row < 1340) v = 20;
@@ -339,8 +344,8 @@ class Source2560 : public webrtc::VideoSourceInterface<webrtc::VideoFrame> {
           dst[col] = uint8_t(v);
         }
       }
-      std::memset(b->MutableDataU(), 128, size_t(b->StrideU()) * 800);
-      std::memset(b->MutableDataV(), 128, size_t(b->StrideV()) * 800);
+      std::memset(b->MutableDataU(), 128, size_t(b->StrideU()) * b->ChromaHeight());
+      std::memset(b->MutableDataV(), 128, size_t(b->StrideV()) * b->ChromaHeight());
       ring_.push_back(std::move(b));
     }
   }
@@ -444,7 +449,7 @@ struct PhaseStats {
   int res_changes = 0;
 };
 
-std::string run_scenario(const std::string& scenario) {
+std::string run_scenario(const std::string& scenario, bool locked_1080p) {
   using clock = std::chrono::steady_clock;
   const auto ps = build_phases(scenario);
   CHECK(!ps.empty());
@@ -515,7 +520,7 @@ std::string run_scenario(const std::string& scenario) {
 
   RdptViewer viewer({{{"127.0.0.1", relay.port()}}, "100:room:client", "pw"}, hooks);
   viewer.begin();
-  Source2560 source;
+  StressSource source(locked_1080p ? 1920 : 2560, locked_1080p ? 1080 : 1600);
   std::unique_ptr<RdptHost> host;
   bool start_wanted = false;
   int src_idx = 0;
@@ -533,6 +538,7 @@ std::string run_scenario(const std::string& scenario) {
         CHECK(offer && offer->relays.size() == 1);
         RdptRelaySetup setup{offer->relays, "100:room:host", "pw"};
         host = std::make_unique<RdptHost>(*offer, &source, 60, 4'000'000, 12'000'000, setup);
+        host->set_lock_resolution(locked_1080p);
         CHECK(host->open());
       } else if (kind == "rdpt-start") {
         start_wanted = true;
@@ -711,6 +717,10 @@ std::string run_scenario(const std::string& scenario) {
   CHECK(!viewer.stopped());
   CHECK(viewer.active());
   CHECK(shown.load() > 0);
+  if (scenario == "blackout") CHECK(blackout_rec_ms.load() >= 0);
+  if (locked_1080p) {
+    CHECK(cur_w.load() == 1920 && cur_h.load() == 1080);
+  }
   const std::string sample = viewer.sample();
 
   int64_t stall_snap = 0, max_gap_snap = 0;
@@ -720,6 +730,7 @@ std::string run_scenario(const std::string& scenario) {
     stall_snap = total_stall_ms;
     max_gap_snap = total_max_gap_ms;
     res_chg_snap = total_res_changes;
+    if (locked_1080p) CHECK(res_chg_snap == 0);
   }
 
   char summary[1024];
@@ -746,11 +757,17 @@ std::string run_scenario(const std::string& scenario) {
 int main(int argc, char** argv) {
   TimerPeriodGuard timer_period_guard;
   std::string scenario = "all";
+  bool locked_1080p = false;
   std::string report;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--scenario" && i + 1 < argc) scenario = argv[++i];
     else if (arg == "--report" && i + 1 < argc) report = argv[++i];
+    else if (arg == "--locked-1080p") locked_1080p = true;
+    else {
+      std::fprintf(stderr, "Invalid or incomplete argument: %s\n", arg.c_str());
+      return 2;
+    }
   }
   CHECK(SUCCEEDED(MFStartup(MF_VERSION)));
   if (!NvEncoder::available() && !MfH264Encoder::available()) {
@@ -763,7 +780,7 @@ int main(int argc, char** argv) {
           ? std::vector<std::string>{"rollercoaster", "bufferbloat", "random_loss", "sawtooth", "blackout"}
           : std::vector<std::string>{scenario};
   std::string full_output;
-  for (const auto& name : names) full_output += run_scenario(name);
+  for (const auto& name : names) full_output += run_scenario(name, locked_1080p);
   if (!report.empty()) {
     std::ofstream f(report, std::ios::binary);
     CHECK(bool(f));

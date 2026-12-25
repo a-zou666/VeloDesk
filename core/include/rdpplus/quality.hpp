@@ -7,7 +7,7 @@
 #include <optional>
 #include <utility>
 namespace rdpplus {
-struct Quality {int width=1920,height=1080,fps=60,bitrate=16000000;bool cellular=false;std::string client="unknown";};
+struct Quality {int width=1920,height=1080,fps=60,bitrate=16000000;bool cellular=false;std::string client="unknown";bool lock_resolution=true;};
 // Selectable tiers (services/signal/desktop/quality-tiers.json): smooth, clear60, fast, saver.
 // Desktop content rarely benefits from more than 60 FPS while every extra frame costs bitrate,
 // so the catalog tops out at 1080p120 for LAN use; older clients that still send the retired
@@ -44,6 +44,7 @@ inline Quality quality_from_offer(std::string_view sdp) {
     else if(line=="a=x-rdpplus-quality:balanced")quality={1920,1080,30,10000000};
     else if(line=="a=x-rdpplus-quality:clear")quality={3840,2160,30,30000000};
     else if(line=="a=x-rdpplus-quality:smooth")quality={};
+    else if(line=="a=x-rdpplus-quality:auto"){quality={};quality.lock_resolution=false;}
     else chosen=false;
   }
   // Pixel-exact video: a client that reports its screen gets the picture encoded at that size

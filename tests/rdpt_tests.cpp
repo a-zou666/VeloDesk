@@ -597,10 +597,27 @@ void wifi_jitter_does_not_stale_complete_p_frames() {
   CHECK(receiver.dropped_frames() == 0);
   CHECK(!receiver.recovery_needed() && !receiver.key_needed());
 
+  // A long path queue without a local backlog must not break the reference
+  // chain, even well beyond the stale-delay timer.
+  receiver.set_queue_delay_ms(500);
+  for (uint32_t id = 4; id <= 34; ++id) {
+    const int64_t capture = int64_t(id) * 33333;
+    for (auto& p : sender.on_frame(capture, id, std::vector<uint8_t>(1200, uint8_t(id)), false, false))
+      for (auto& frame : receiver.on_packet(capture + 500000, p.data(), p.size())) {
+        CHECK(frame.id == id);
+        ++delivered;
+      }
+    CHECK(delivered == id);
+    CHECK(!receiver.recovery_needed() && !receiver.key_needed());
+  }
+  CHECK(receiver.dropped_frames() == 0);
+
   // A real backlog still recovers once high queueing persists and at least four
   // complete P frames are waiting behind a stalled reference.
   Sender congested(0xCAFF);
   Receiver backed_up(0xCAFF, true);
+  backed_up.set_delivery_enabled(true);
+  backed_up.set_rtt_ms(200);  // retain the incomplete reference for 450 ms
   for (auto& p : congested.on_frame(0, 0, std::vector<uint8_t>(1200, 1), true, false))
     backed_up.on_packet(1000, p.data(), p.size());
   auto stalled = congested.on_frame(16667, 1, std::vector<uint8_t>(5000, 2), false, false);
@@ -609,7 +626,9 @@ void wifi_jitter_does_not_stale_complete_p_frames() {
   for (uint32_t id = 2; id <= 5; ++id)
     for (auto& p : congested.on_frame(int64_t(id) * 16667, id, std::vector<uint8_t>(1200, uint8_t(id)), false, false))
       backed_up.on_packet(30000 + int64_t(id) * 1000, p.data(), p.size());
-  backed_up.poll(700000);
+  // Complete the reference after the stale timer but before assembly timeout.
+  for (size_t i = 1; i < stalled.size(); ++i)
+    CHECK(backed_up.on_packet(400000, stalled[i].data(), stalled[i].size()).empty());
   CHECK(backed_up.dropped_frames() >= 4 && backed_up.recovery_needed());
 }
 
