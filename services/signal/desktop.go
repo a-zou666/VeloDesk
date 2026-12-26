@@ -28,6 +28,8 @@ var desktopFiles embed.FS
 type viewerPair struct {
 	remote            *pinnedRemote
 	key, room         string
+	accessTicket      string
+	ownerDevice       string
 	clipboardEnabled  bool
 	diagnosticSession string
 }
@@ -54,7 +56,14 @@ func parseViewerPair(link string) (*viewerPair, error) {
 	}
 	return &viewerPair{remote: remote, key: key, room: room}, nil
 }
-func (p *viewerPair) request(method, path, body string) (int, string, error) {
+
+// A method value captured by a diagnostic worker owns a snapshot of the
+// admission, even if resume replaces the bridge's viewer while it uploads.
+func (p viewerPair) request(method, path, body string) (int, string, error) {
+	return p.requestPreferred(method, path, body, "")
+}
+
+func (p viewerPair) requestPreferred(method, path, body, prefer string) (int, string, error) {
 	token := p.key
 	remotePath := path
 	if p.room != "" {
@@ -68,7 +77,7 @@ func (p *viewerPair) request(method, path, body string) (int, string, error) {
 			body = sealSDP(p.key, "offer", secret(), body)
 		}
 	}
-	code, out, e := p.remote.request(method, remotePath, token, body)
+	code, out, e := p.remote.requestWithAccess(method, remotePath, token, body, p.accessTicket, prefer)
 	if e == nil && code == 200 && p.room != "" && method == "GET" && strings.HasPrefix(path, "/v1/answer?id=") {
 		out, _, e = openSDP(p.key, "answer", strings.TrimPrefix(path, "/v1/answer?id="), out)
 	}
@@ -123,6 +132,7 @@ type desktopBridge struct {
 	lastSeen                                          time.Time
 	closingAt                                         time.Time
 	trayManaged                                       bool
+	trayOnly                                          bool
 	exiting                                           bool
 	parentAlive                                       func() bool
 	viewers                                           map[string]*viewerPair
@@ -300,7 +310,9 @@ type desktopRequest struct {
 	Link              string                   `json:"link"`
 	Handle            string                   `json:"handle"`
 	ID                string                   `json:"id"`
+	SessionID         string                   `json:"sessionId"`
 	SDP               string                   `json:"sdp"`
+	Prefer            string                   `json:"prefer"`
 	Text              string                   `json:"text"`
 	Enabled           bool                     `json:"enabled"`
 	Admin             bool                     `json:"admin"`
@@ -332,6 +344,9 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 		return map[string]any{"phase": phase, "exiting": d.exiting}, nil
 	}
 	if in.Action == "open-window" {
+		if d.trayOnly {
+			return nil, errors.New("仅托盘模式不打开窗口")
+		}
 		return map[string]bool{"ok": true}, openDesktopWindow(d.origin+"/#"+d.token, filepath.Join(d.dir, "browser"))
 	}
 	if in.Action == "viewer-log" {
@@ -391,6 +406,9 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 		out["logDir"] = d.sessionDir
 		out["canShare"] = p.Token != "" || d.config.EnrollmentToken != ""
 		out["adminSharing"] = sharing && d.adminSharing
+		for key, value := range unattendedStatusFor(p) {
+			out[key] = value
+		}
 		if p.Token == "" {
 			out["username"] = ""
 		}
@@ -416,6 +434,34 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 			}
 		}
 		return out, nil
+	case "unattended-status":
+		out := unattendedStatusFor(p)
+		if p.Token != "" && d.remote != nil && p.Device != "" {
+			var remote remoteHostState
+			if err := call(registryRequest{Action: "host-status", Device: p.Device}, &remote); err != nil {
+				out["unattendedReady"] = false
+				out["hostError"] = strings.TrimSpace(out["hostError"].(string) + "\n" + err.Error())
+			} else {
+				out["enabled"], out["ready"], out["revision"] = remote.Enabled, remote.Ready, remote.Revision
+				out["unattendedReady"] = out["unattendedReady"] == true && remote.Enabled && remote.Ready
+			}
+		}
+		return out, nil
+	case "unattended-set":
+		if in.Enabled {
+			if d.host != nil && !d.host.exited() {
+				return nil, errors.New("请先停止共享")
+			}
+			if e = d.provisionUnattended(&p); e != nil {
+				return nil, e
+			}
+			if e = saveProfile(d.profilePath, p); e != nil {
+				return nil, e
+			}
+		} else if e = d.disableUnattended(&p); e != nil {
+			return nil, e
+		}
+		return unattendedStatusFor(p), nil
 	case "register", "login":
 		if d.host != nil && !d.host.exited() {
 			return nil, errors.New("请先停止共享")
@@ -448,10 +494,13 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 			p.Device = ""
 			p.DeviceToken = ""
 			p.Revision = 0
+			p.Unattended = false
 		}
 		p.Username = out.Username
 		p.Token = out.Token
 		p.Vault = vault
+		// Login must also work on portable installations and must never
+		// silently re-enable a disabled service. Enrollment is an explicit action.
 		return result, saveProfile(d.profilePath, p)
 	case "logout":
 		if e = d.stopSharing(); e != nil {
@@ -529,6 +578,22 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 		}
 		kept := make([]savedDevice, 0, len(p.Saved))
 		changed := false
+		var revokeErr error
+		if p.Device == device {
+			// The service may have disabled but retained this enrollment.
+			// Never revoke a different device on an account switch.
+			state, err := helperExchange("status", nil)
+			if err == nil && state.Enrolled && state.Device == device {
+				state, revokeErr = helperExchange("revoke", nil)
+				if revokeErr == nil && state.Enrolled {
+					revokeErr = errors.New("无人值守服务未确认撤销")
+				}
+			} else if err != nil && p.Unattended {
+				revokeErr = err
+			}
+			p.Device, p.DeviceToken, p.Revision, p.Unattended = "", "", 0, false
+			changed = true
+		}
 		for _, s := range p.Saved {
 			if s.ID == device {
 				changed = true
@@ -538,7 +603,7 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 		}
 		if changed {
 			p.Saved = kept
-			return result, saveProfile(d.profilePath, p)
+			return result, errors.Join(revokeErr, saveProfile(d.profilePath, p))
 		}
 		return result, nil
 	case "rename-device":
@@ -565,12 +630,13 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 		return map[string]any{"ok": true, "device": device, "name": renamed.Name}, nil
 	case "resolve":
 		var out struct {
-			Box   string `json:"box"`
-			Salt  string `json:"salt"`
-			Name  string `json:"name"`
-			Grant string `json:"grant"`
-			Token string `json:"grantToken"`
-			Key   string `json:"grantKey"`
+			Box          string `json:"box"`
+			Salt         string `json:"salt"`
+			Name         string `json:"name"`
+			Grant        string `json:"grant"`
+			Token        string `json:"grantToken"`
+			Key          string `json:"grantKey"`
+			AccessTicket string `json:"accessTicket"`
 		}
 		e = call(registryRequest{Action: "resolve", Device: in.Device, Code: in.Code, Remember: in.Remember, Name: p.Name, Kind: "windows"}, &out)
 		if e != nil {
@@ -590,33 +656,26 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 				return nil, e
 			}
 		}
-		return d.newViewer(link)
-	case "owned":
-		var out struct {
-			Devices []struct {
-				ID     string `json:"id"`
-				Box    string `json:"box"`
-				Online bool   `json:"online"`
-			} `json:"devices"`
+		return d.newViewerWithAdmission(link, out.AccessTicket)
+	case "owned", "owner-connect":
+		var owner struct {
+			Box          string `json:"box"`
+			AccessTicket string `json:"accessTicket"`
 		}
-		if e = call(registryRequest{Action: "devices"}, &out); e != nil {
+		if e = call(registryRequest{Action: "owner-connect", Device: in.Device}, &owner); e != nil {
 			return nil, e
 		}
-		for _, dev := range out.Devices {
-			if dev.ID == in.Device && dev.Online {
-				link, e := openBox(p.Vault, dev.Box)
-				if e != nil {
-					return nil, e
-				}
-				return d.newViewer(link)
-			}
+		link, err := openBox(p.Vault, owner.Box)
+		if err != nil {
+			return nil, err
 		}
-		return nil, errors.New("设备当前不在线")
+		return d.openViewer(link, owner.AccessTicket, in.Device)
 	case "saved":
 		for _, s := range p.Saved {
 			if s.Grant == in.Grant {
 				var out struct {
-					Box string `json:"box"`
+					Box          string `json:"box"`
+					AccessTicket string `json:"accessTicket"`
 				}
 				if e = call(registryRequest{Action: "grant-connect", Grant: s.Grant, GrantToken: s.Token}, &out); e != nil {
 					return nil, e
@@ -625,7 +684,7 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 				if e != nil {
 					return nil, e
 				}
-				return d.newViewer(link)
+				return d.newViewerWithAdmission(link, out.AccessTicket)
 			}
 		}
 		return nil, errors.New("找不到保存的授权")
@@ -675,7 +734,46 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 			return nil, errors.New("会话已关闭")
 		}
 		return d.viewerInfo(in.Handle, pair)
-	case "offer", "answer", "disconnect", "reconnect":
+	case "resume-connect":
+		pair := d.viewers[in.Handle]
+		if pair == nil {
+			return nil, errors.New("会话已关闭")
+		}
+		if pair.accessTicket == "" {
+			return d.action(desktopRequest{Action: "reconnect", Handle: in.Handle})
+		}
+		session := d.sessions[in.Handle]
+		if in.Device != pair.ownerDevice || !validRoomID(session) || in.SessionID != session {
+			return nil, errors.New("需要重新获取连接授权")
+		}
+		var resume struct {
+			AccessTicket string `json:"accessTicket"`
+		}
+		if pair.ownerDevice != "" {
+			if err := call(registryRequest{Action: "resume-connect", Device: pair.ownerDevice, SessionID: session}, &resume); err != nil {
+				return nil, err
+			}
+		} else {
+			status, body, err := pair.request("POST", "/v1/resume?id="+url.QueryEscape(session), "")
+			if err != nil || status != http.StatusOK || json.Unmarshal([]byte(body), &resume) != nil {
+				return nil, errors.New("恢复会话授权失败")
+			}
+		}
+		if !validRoomID(resume.AccessTicket) {
+			return nil, errors.New("恢复会话授权无效")
+		}
+		next := *pair
+		next.accessTicket = resume.AccessTicket
+		info, err := d.viewerInfo(in.Handle, &next)
+		if err != nil {
+			return nil, err
+		}
+		d.viewers[in.Handle] = &next
+		delete(d.sessions, in.Handle)
+		return info, nil
+	case "answer":
+		return viewerAnswer(d.viewers[in.Handle], d.sessions[in.Handle], in.Prefer)
+	case "offer", "disconnect", "reconnect":
 		pair := d.viewers[in.Handle]
 		if pair == nil {
 			return nil, errors.New("会话已关闭")
@@ -705,20 +803,14 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 			}
 			return map[string]any{"status": code, "body": out}, nil
 		}
-		method, path, body := "GET", "/v1/answer?id="+url.QueryEscape(d.sessions[in.Handle]), ""
-		if in.Action == "offer" {
-			if d.sessions[in.Handle] != "" {
-				return nil, errors.New("已经发送连接请求")
-			}
-			method = "POST"
-			path = "/v1/offer"
-			body = in.SDP
+		if d.sessions[in.Handle] != "" {
+			return nil, errors.New("已经发送连接请求")
 		}
-		code, out, e := pair.request(method, path, body)
+		code, out, e := pair.request("POST", "/v1/offer", in.SDP)
 		if e != nil {
 			return nil, errors.New("信令连接失败")
 		}
-		if in.Action == "offer" && code == 201 {
+		if code == 201 {
 			if !capabilityPattern.MatchString(out) {
 				return nil, errors.New("会话标识无效")
 			}
@@ -748,7 +840,47 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 		return nil, errors.New("未知操作")
 	}
 }
+func viewerAnswer(pair *viewerPair, session, prefer string) (any, error) {
+	if pair == nil || !validRoomID(session) {
+		return nil, errors.New("会话已关闭")
+	}
+	code, out, err := pair.requestPreferred("GET", "/v1/answer?id="+url.QueryEscape(session), "", prefer)
+	if err != nil {
+		return nil, errors.New("信令连接失败")
+	}
+	if code >= 400 {
+		return nil, fmt.Errorf("连接失败 (%d)，请确认电脑正在共享且没有其他连接", code)
+	}
+	return map[string]any{"status": code, "body": out}, nil
+}
+
+// Do not hold the bridge lock across an event-driven answer wait. A
+// concurrent resume or disconnect makes the old response stale.
+func (d *desktopBridge) handleAction(in desktopRequest) (any, error) {
+	d.mu.Lock()
+	if in.Action != "answer" || d.exiting || d.viewers[in.Handle] == nil {
+		defer d.mu.Unlock()
+		return d.action(in)
+	}
+	pair := *d.viewers[in.Handle]
+	session := d.sessions[in.Handle]
+	d.mu.Unlock()
+	result, err := viewerAnswer(&pair, session, in.Prefer)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.sessions[in.Handle] != session || d.viewers[in.Handle] == nil {
+		return nil, errors.New("会话已关闭")
+	}
+	return result, err
+}
+
 func (d *desktopBridge) newViewer(link string) (any, error) {
+	return d.newViewerWithAdmission(link, "")
+}
+func (d *desktopBridge) newViewerWithAdmission(link, accessTicket string) (any, error) {
+	return d.openViewer(link, accessTicket, "")
+}
+func (d *desktopBridge) openViewer(link, accessTicket, device string) (any, error) {
 	if len(d.viewers) >= 8 {
 		return nil, errors.New("请关闭其他连接后重试")
 	}
@@ -756,6 +888,11 @@ func (d *desktopBridge) newViewer(link string) (any, error) {
 	if e != nil {
 		return nil, e
 	}
+	if accessTicket != "" && (!validRoomID(accessTicket) || d.remote == nil || pair.room == "" ||
+		pair.remote.config.Server != d.remote.config.Server || !strings.EqualFold(pair.remote.config.Pin, d.remote.config.Pin)) {
+		return nil, errors.New("授权与中继服务器不匹配")
+	}
+	pair.accessTicket, pair.ownerDevice = accessTicket, device
 	pair.diagnosticSession, e = newDiagnosticUUID()
 	if e != nil {
 		return nil, e
@@ -780,11 +917,11 @@ func (d *desktopBridge) viewerInfo(handle string, pair *viewerPair) (any, error)
 		if e = json.Unmarshal([]byte(out), &cfg); e != nil {
 			return nil, e
 		}
-		ice = append(ice, map[string]any{"urls": cfg.URLs, "username": cfg.Username, "credential": cfg.Password})
-		rdptRelay = cfg.RdptRelay
-		if len(cfg.URLs) == 0 {
-			return nil, errors.New("服务器没有提供中继线路")
+		if !cfg.validRelay(pair.accessTicket != "") {
+			return nil, errors.New("服务器没有提供有效中继线路")
 		}
+		ice = append(ice, map[string]any{"urls": cfg.URLs[:1], "username": cfg.Username, "credential": cfg.Password})
+		rdptRelay = cfg.RdptRelay[:1]
 	}
 	if len(ice) == 0 {
 		return nil, errors.New("此连接需要配置服务器中继")
@@ -835,15 +972,22 @@ func (d *desktopBridge) handler() http.Handler {
 				return
 			}
 			if in.Action == "shutdown" || in.Action == "stop" || in.Action == "logout" || in.Action == "window-closed" {
-				if d.host != nil && !d.host.exited() {
+				d.mu.Lock()
+				sharing := d.host != nil && !d.host.exited()
+				d.mu.Unlock()
+				if sharing {
 					if _, err := d.uploadDiagnosticsBounded(2 * time.Second); err != nil {
 						log.Printf("DIAG shutdown_flush_failed error=%v", err)
 					}
 				}
 			}
-			d.mu.Lock()
-			defer d.mu.Unlock()
-			out, e := d.action(in)
+			if values := r.Header.Values("Prefer"); len(values) != 0 {
+				in.Prefer = ""
+				if len(values) == 1 {
+					in.Prefer = strings.TrimSpace(values[0])
+				}
+			}
+			out, e := d.handleAction(in)
 			w.Header().Set("Content-Type", "application/json")
 			if e != nil {
 				w.WriteHeader(400)
@@ -861,7 +1005,7 @@ func (d *desktopBridge) handler() http.Handler {
 		http.NotFound(w, r)
 	})
 }
-func runDesktop(configFile, directory string) error {
+func runDesktop(configFile, directory string, trayOnly bool) error {
 	root, e := os.Executable()
 	if e != nil {
 		return e
@@ -878,24 +1022,39 @@ func runDesktop(configFile, directory string) error {
 		return e
 	}
 	d := &desktopBridge{token: secret(), root: root, dir: directory, profilePath: filepath.Join(directory, "profile.dat"), configPath: filepath.Join(directory, "server.json"), lastSeen: time.Now(), viewers: map[string]*viewerPair{}, sessions: map[string]string{}}
-	d.trayManaged = os.Getenv("RDPPLUS_DESKTOP_TRAY") == "1"
+	// Explicit --tray-only disables bridge window commands. A tray parent
+	// sets RDPPLUS_TRAY_ONLY to suppress startup UI but can still request
+	// open-window later in response to an authenticated user click.
+	d.trayOnly = trayOnly
+	trayOnly = trayOnly || os.Getenv("RDPPLUS_TRAY_ONLY") == "1"
+	d.trayManaged = trayOnly || os.Getenv("RDPPLUS_DESKTOP_TRAY") == "1"
 	alive, closeParent := desktopParent()
 	defer closeParent()
-	d.parentAlive = alive
+	if !trayOnly || os.Getenv("RDPPLUS_DESKTOP_PARENT") != "" {
+		d.parentAlive = alive
+	}
 	unlock, e := lockDesktop(directory)
 	if e != nil {
 		var previous struct {
 			URL string `json:"url"`
 		}
-		if b, readErr := os.ReadFile(filepath.Join(directory, "window.json")); readErr == nil && json.Unmarshal(b, &previous) == nil {
-			if target, parseErr := url.Parse(previous.URL); parseErr == nil && target.Scheme == "http" && target.Hostname() == "127.0.0.1" {
-				return openDesktopWindow(previous.URL, filepath.Join(directory, "browser"))
+		if !d.trayManaged {
+			if b, readErr := os.ReadFile(filepath.Join(directory, "window.json")); readErr == nil && json.Unmarshal(b, &previous) == nil {
+				if target, parseErr := url.Parse(previous.URL); parseErr == nil && target.Scheme == "http" && target.Hostname() == "127.0.0.1" {
+					return openDesktopWindow(previous.URL, filepath.Join(directory, "browser"))
+				}
 			}
 		}
 		return e
 	}
 	defer unlock()
-	defer d.stopSharing()
+	if !d.trayManaged {
+		defer func() {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			d.stopSharing()
+		}()
+	}
 	b, e := os.ReadFile(d.configPath)
 	if os.IsNotExist(e) {
 		if configFile != "" {
@@ -953,8 +1112,10 @@ func runDesktop(configFile, directory string) error {
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- server.Serve(listener) }()
 	defer server.Close()
-	if e = openDesktopWindow(d.origin+"/#"+d.token, filepath.Join(directory, "browser")); e != nil {
-		return e
+	if !d.trayManaged {
+		if e = openDesktopWindow(d.origin+"/#"+d.token, filepath.Join(directory, "browser")); e != nil {
+			return e
+		}
 	}
 	e = <-serveDone
 	if errors.Is(e, http.ErrServerClosed) {

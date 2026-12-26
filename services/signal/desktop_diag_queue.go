@@ -319,15 +319,19 @@ func (d *desktopBridge) runDesktopDiagnosticUploads(done <-chan struct{}) {
 			active[pair.diagnosticSession] = true
 			contexts[diagnosticServerScope(pair.remote)] = pair.request
 		}
-		remote, profilePath := d.remote, d.profilePath
+		remote := d.remote
+		var profile clientProfile
+		var profileErr error
+		if remote != nil {
+			profile, profileErr = readProfile(d.profilePath)
+		}
 		d.mu.Unlock()
 		if err := u.importPending(active); err != nil {
 			log.Printf("VIEWER_DIAG import_failed error=%v", err)
 		}
 		if remote != nil {
-			profile, err := readProfile(profilePath)
-			if err != nil {
-				log.Printf("VIEWER_DIAG profile_failed error=%v", err)
+			if profileErr != nil {
+				log.Printf("VIEWER_DIAG profile_failed error=%v", profileErr)
 			} else if profile.Token != "" {
 				token := profile.Token
 				contexts[diagnosticServerScope(remote)] = func(method, path, body string) (int, string, error) { return remote.request(method, path, token, body) }

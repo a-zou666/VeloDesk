@@ -4,14 +4,20 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
-#include <map>
+#include <array>
+#include <bitset>
 #include <vector>
 
-#include "rdpplus/rdpt/gf256.hpp"
+#include "rdpplus/rdpt/rs.hpp"
 #include "rdpplus/rdpt/wire.hpp"
 
 namespace rdpplus::rdpt {
+// A short run can be diluted by a large delivery window. Keep the higher
+// threshold for isolated loss and never activate on a stale burst alone.
+inline constexpr bool sliding_fec_active(double loss, double burst) {
+  return loss >= 0.008 || (loss >= 0.001 && burst >= 1.5);
+}
+
 inline uint8_t sliding_fec_coefficient(uint32_t seed, uint16_t j) {
   uint32_t h = seed + uint32_t(j) * 0x9E3779B9u;
   h ^= h >> 16;
@@ -20,191 +26,204 @@ inline uint8_t sliding_fec_coefficient(uint32_t seed, uint16_t j) {
   return uint8_t((h % 254u) + 1u);
 }
 
+inline uint8_t window_coefficient(bool swrs, uint32_t seed, uint16_t j) {
+  return swrs ? cauchy(max_window_shards, int(seed), j) : sliding_fec_coefficient(seed, j);
+}
+
 class SlidingFecEncoder {
  public:
+  explicit SlidingFecEncoder(bool swrs = false) : swrs_(swrs) {}
+  void set_swrs(bool enabled) {
+    if (swrs_ != enabled) { reset(); swrs_ = enabled; }
+  }
+  void reset() { clear_window(); parity_seq_ = 0; }
+  void clear_window() { count_ = since_parity_ = 0; }
+
   std::vector<std::vector<uint8_t>> on_shard(const uint8_t* pkt, size_t n,
                                              uint32_t session, double loss,
-                                             double burst) {
+                                             double burst, bool idle = false) {
     std::vector<std::vector<uint8_t>> out;
-    const auto h = decode_shard(pkt, n);
-    if (!h) return out;
-    Tail t{h->seq, std::vector<uint8_t>(pkt + common_size,
-                                        pkt + std::min(n, common_size + size_t(1150)))};
-    recent_.push_back(std::move(t));
-    while (recent_.size() > 64) recent_.pop_front();
-    if (!recent_.empty() && recent_.back().bytes.size() > max_tail_) max_tail_ = recent_.back().bytes.size();
+    const auto h = decode_shard(pkt, n, idle);
+    if (!h || session != h->session) return out;
+    if (!sliding_fec_active(loss, burst)) { clear_window(); return out; }
+    if (session != session_ || h->seq != next_) clear_window();
+    session_ = session;
+    next_ = h->seq + 1;
+    recent_[h->seq % max_window_shards].assign(pkt + common_size, pkt + n);
+    count_ = std::min<size_t>(count_ + 1, max_window_shards);
 
-    const double l = std::max(0.0, std::min(loss, 1.0));
-    const double loss_score = std::clamp((l - 0.008) / 0.15, 0.0, 1.0);
-    // `burst` is the average burst length (>= 1.0), not a 0..1 ratio.
+    const double loss_score = std::clamp((loss - 0.008) / 0.15, 0.0, 1.0);
     const double burst_score = std::clamp((burst - 1.0) / 5.0, 0.0, 1.0);
-    // Move from an eight shard cadence toward three as measured loss/burst rises.
     const double severity = std::max(loss_score, burst_score * 0.8);
     const size_t stride = size_t(std::lround(8.0 - 5.0 * severity));
-    if (loss < 0.008 || ++since_parity_ < stride) return out;
+    if (++since_parity_ < stride || count_ < (swrs_ ? 4u : 2u)) return out;
     since_parity_ = 0;
-
-    size_t count = std::min<size_t>(16, recent_.size());
-    while (count >= 2) {
-      bool complete = true;
-      for (size_t j = 0; j < count; ++j) {
-        const uint32_t expected = h->seq - uint32_t(count - 1 - j);
-        if (std::none_of(recent_.begin(), recent_.end(), [expected](const Tail& t) { return t.seq == expected; })) {
-          complete = false;
-          break;
-        }
-      }
-      if (complete) break;
-      --count;
-    }
-    if (count < 2 || !max_tail_) return out;
-    std::vector<uint8_t> parity(max_tail_, 0);
-    for (size_t i = 0; i < count; ++i) {
-      const uint32_t expected = h->seq - uint32_t(count - 1 - i);
-      const auto found = std::find_if(recent_.begin(), recent_.end(), [expected](const Tail& t) { return t.seq == expected; });
-      const auto& tail = found->bytes;
-      gf_mul_add(parity.data(), tail.data(), std::min(parity.size(), tail.size()),
-                 sliding_fec_coefficient(parity_seq_ ^ h->seq, uint16_t(i)));
-    }
     WindowParityHeader ph;
     ph.session = session;
     ph.seq = parity_seq_++;
-    ph.base_seq = h->seq - uint32_t(count - 1);
-    ph.window_len = uint16_t(count);
+    ph.window_len = uint16_t(std::min<size_t>(count_, swrs_ ? max_window_shards : 16));
+    ph.base_seq = next_ - ph.window_len;
+    ph.seed = swrs_ ? ph.seq % (max_swrs_row + 1) : ph.seq ^ h->seq;
+    std::vector<uint8_t> parity;
+    for (uint16_t j = 0; j < ph.window_len; ++j) {
+      const auto& tail = recent_[(ph.base_seq + j) % max_window_shards];
+      if (parity.size() < tail.size()) parity.resize(tail.size());
+      gf_mul_add(parity.data(), tail.data(), tail.size(), window_coefficient(swrs_, ph.seed, j));
+    }
     ph.payload_len = uint16_t(parity.size());
-    ph.seed = ph.seq ^ h->seq;
-    out.push_back(encode_window_parity(ph, parity.data()));
+    out.push_back(encode_window_parity(ph, parity.data(), swrs_));
     return out;
   }
-
-  void reset() { recent_.clear(); max_tail_ = 0; since_parity_ = 0; parity_seq_ = 0; }
-
  private:
-  struct Tail { uint32_t seq; std::vector<uint8_t> bytes; };
-  std::deque<Tail> recent_;
-  size_t max_tail_ = 0, since_parity_ = 0;
-  uint32_t parity_seq_ = 0;
+  std::array<std::vector<uint8_t>, max_window_shards> recent_;
+  size_t count_ = 0, since_parity_ = 0;
+  uint32_t session_ = 0, next_ = 0, parity_seq_ = 0;
+  bool swrs_;
 };
 
 class SlidingFecDecoder {
  public:
-  std::vector<std::vector<uint8_t>> on_shard(const uint8_t* p, size_t n) {
+  explicit SlidingFecDecoder(bool swrs = false) : swrs_(swrs) {}
+  void set_swrs(bool enabled) {
+    if (swrs_ != enabled) *this = SlidingFecDecoder(enabled);
+  }
+  std::vector<std::vector<uint8_t>> on_shard(const uint8_t* p, size_t n, bool idle = false) {
     std::vector<std::vector<uint8_t>> out;
-    const auto h = decode_shard(p, n);
-    if (!h) return out;
-    const uint64_t seq = unwrap(h->seq);
-    shards_[seq] = std::vector<uint8_t>(p + common_size, p + n);
-    trim();
-    solve(out);
+    const auto h = decode_shard(p, n, idle);
+    if (!h || !admit(h->session, h->seq, 1) || known(h->seq)) return out;
+    if (remember(h->seq, p + common_size, n - common_size)) solve(out, idle);
     return out;
   }
 
-  std::vector<std::vector<uint8_t>> on_parity(const uint8_t* p, size_t n) {
+  std::vector<std::vector<uint8_t>> on_parity(const uint8_t* p, size_t n, bool idle = false) {
     std::vector<std::vector<uint8_t>> out;
-    const auto h = decode_window_parity(p, n);
-    if (!h) return out;
-    Equation e{*h, unwrap(h->base_seq), std::vector<uint8_t>(p + 24, p + n)};
+    const auto h = decode_window_parity(p, n, swrs_);
+    if (!h || !admit(h->session, h->base_seq, h->window_len)) return out;
+    Equation e{*h, {}, std::vector<uint8_t>(p + parity_header_size, p + n)};
+    for (uint16_t j = 0; j < h->window_len; ++j) {
+      const auto seq = h->base_seq + j;
+      if (!known(seq)) e.missing.set(j);
+      else if (!subtract(e, j, shards_[seq % history].bytes)) return out;
+    }
+    if (e.missing.none()) return out;
+    if (equations_.size() == max_equations) equations_.erase(equations_.begin());
     equations_.push_back(std::move(e));
-    while (equations_.size() > 48) equations_.pop_front();
-    solve(out);
+    solve(out, idle);
     return out;
   }
 
  private:
-  struct Equation { WindowParityHeader h; uint64_t base; std::vector<uint8_t> bytes; };
-
-  uint64_t unwrap(uint32_t raw) {
-    if (!have_top_) { top_ = raw; have_top_ = true; return top_; }
-    const int64_t diff = int64_t(int32_t(raw - uint32_t(top_)));
-    if (diff < 0 && uint64_t(-diff) > top_) return uint64_t(raw);
-    const uint64_t candidate = uint64_t(int64_t(top_) + diff);
-    if (candidate > top_) top_ = candidate;
-    return candidate;
-  }
-
-  void trim() {
-    for (auto i = shards_.begin(); i != shards_.end();) {
-      if (i->first + 256 < top_) i = shards_.erase(i); else ++i;
+  static constexpr size_t history = 256, max_equations = 48;
+  struct Slot { uint32_t seq = 0; std::vector<uint8_t> bytes; };
+  struct Equation {
+    WindowParityHeader h;
+    std::bitset<max_window_shards> missing;
+    std::vector<uint8_t> bytes;
+  };
+  // All live sequences are within one ring revolution, including at u32 wrap.
+  bool admit(uint32_t session, uint32_t base, uint16_t len) {
+    if (session_ && session != session_) return false;
+    const uint32_t end = base + len - 1;
+    if (!session_ || int32_t(end - top_) > 0) {
+      session_ = session;
+      top_ = end;
+      std::erase_if(equations_, [&](const Equation& e) { return top_ - e.h.base_seq >= history; });
     }
-    while (!equations_.empty() && equations_.front().base + 64 + 256 < top_)
-      equations_.pop_front();
+    return top_ - base < history;
   }
-
-  void solve(std::vector<std::vector<uint8_t>>& out) {
-    // Iterate because each recovered packet can reduce equations that arrived earlier.
-    for (unsigned pass = 0; pass < 7; ++pass) {
-      std::map<uint64_t, size_t> vars;
-      for (const auto& e : equations_) for (uint16_t j = 0; j < e.h.window_len; ++j) {
-        const uint64_t s = e.base + j;
-        if (!shards_.count(s) && s + 256 >= top_) vars.emplace(s, 0);
+  bool known(uint32_t seq) const {
+    const auto& slot = shards_[seq % history];
+    return slot.seq == seq && !slot.bytes.empty();
+  }
+  bool subtract(Equation& e, uint16_t j, const std::vector<uint8_t>& bytes) const {
+    if (bytes.size() > e.bytes.size()) return false;
+    gf_mul_add(e.bytes.data(), bytes.data(), bytes.size(), window_coefficient(swrs_, e.h.seed, j));
+    e.missing.reset(j);
+    return true;
+  }
+  bool remember(uint32_t seq, const uint8_t* data, size_t size) {
+    auto& slot = shards_[seq % history];
+    slot.seq = seq;
+    slot.bytes.assign(data, data + size);
+    // Cancel each known tail once. An unrelated new sequence cannot
+    // increase the rank of a pending window, so skip elimination for it.
+    bool changed = false;
+    std::erase_if(equations_, [&](Equation& e) {
+      const uint32_t j = seq - e.h.base_seq;
+      if (j >= e.h.window_len || !e.missing[j]) return false;
+      changed = true;
+      return !subtract(e, uint16_t(j), slot.bytes) || e.missing.none();
+    });
+    return changed;
+  }
+  void solve(std::vector<std::vector<uint8_t>>& out, bool idle) {
+    if (equations_.empty()) return;
+    std::array<int, history> columns;
+    columns.fill(-1);
+    std::array<uint32_t, history> sequences{};
+    size_t width = 0, payload = 0;
+    for (const auto& e : equations_) {
+      payload = std::max(payload, e.bytes.size());
+      for (uint16_t j = 0; j < e.h.window_len; ++j) if (e.missing[j]) {
+        const auto seq = e.h.base_seq + j;
+        auto& col = columns[seq % history];
+        if (col < 0) { col = int(width); sequences[width++] = seq; }
       }
-      if (vars.empty() || vars.size() > 6) return;
-      size_t vi = 0; for (auto& v : vars) v.second = vi++;
-      const size_t width = vars.size();
-      struct Row { std::vector<uint8_t> a, rhs; };
-      std::vector<Row> rows;
-      size_t payload = 0;
-      for (const auto& e : equations_) payload = std::max(payload, e.bytes.size());
-      for (const auto& e : equations_) {
-        Row row{std::vector<uint8_t>(width, 0), std::vector<uint8_t>(payload, 0)};
-        std::copy(e.bytes.begin(), e.bytes.end(), row.rhs.begin());
-        bool usable = true;
-        for (uint16_t j = 0; j < e.h.window_len; ++j) {
-          const uint64_t s = e.base + j;
-          const uint8_t c = sliding_fec_coefficient(e.h.seed, j);
-          auto found = shards_.find(s);
-          if (found != shards_.end()) gf_mul_add(row.rhs.data(), found->second.data(),
-                 std::min(payload, found->second.size()), c);
-          else if (auto v = vars.find(s); v != vars.end()) row.a[v->second] ^= c;
-          else { usable = false; break; }
-        }
-        if (usable) rows.push_back(std::move(row));
+    }
+    // RREF also isolates solvable subwindows when an older unrelated burst
+    // remains underdetermined. Never assume a missing column is zero.
+    struct Row { std::array<uint8_t, history> a{}; std::vector<uint8_t> rhs; };
+    std::vector<Row> rows(equations_.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const auto& e = equations_[i];
+      auto& row = rows[i];
+      row.rhs = e.bytes;
+      row.rhs.resize(payload);
+      for (uint16_t j = 0; j < e.h.window_len; ++j) if (e.missing[j]) {
+        const auto col = columns[(e.h.base_seq + j) % history];
+        row.a[size_t(col)] = window_coefficient(swrs_, e.h.seed, j);
       }
-      size_t rank = 0;
-      std::vector<int> pivot(width, -1);
-      for (size_t col = 0; col < width && rank < rows.size(); ++col) {
-        size_t r = rank;
-        while (r < rows.size() && rows[r].a[col] == 0) ++r;
-        if (r == rows.size()) continue;
-        std::swap(rows[rank], rows[r]);
-        const uint8_t inv = gf_inv(rows[rank].a[col]);
-        for (size_t c = col; c < width; ++c) rows[rank].a[c] = gf_mul(rows[rank].a[c], inv);
-        for (auto& b : rows[rank].rhs) b = gf_mul(b, inv);
-        for (size_t rr = 0; rr < rows.size(); ++rr) if (rr != rank && rows[rr].a[col]) {
-          const uint8_t f = rows[rr].a[col];
-          for (size_t c = col; c < width; ++c) rows[rr].a[c] ^= gf_mul(f, rows[rank].a[c]);
-          gf_mul_add(rows[rr].rhs.data(), rows[rank].rhs.data(), payload, f);
-        }
-        pivot[col] = int(rank++);
+    }
+    size_t rank = 0;
+    std::array<size_t, max_equations> pivot{};
+    for (size_t col = 0; col < width && rank < rows.size(); ++col) {
+      size_t r = rank;
+      while (r < rows.size() && !rows[r].a[col]) ++r;
+      if (r == rows.size()) continue;
+      std::swap(rows[rank], rows[r]);
+      const uint8_t inv = gf_inv(rows[rank].a[col]);
+      for (size_t c = col; c < width; ++c) rows[rank].a[c] = gf_mul(rows[rank].a[c], inv);
+      for (auto& b : rows[rank].rhs) b = gf_mul(b, inv);
+      for (size_t rr = 0; rr < rows.size(); ++rr) if (rr != rank && rows[rr].a[col]) {
+        const uint8_t f = rows[rr].a[col];
+        gf_mul_add(rows[rr].a.data() + col, rows[rank].a.data() + col, width - col, f);
+        gf_mul_add(rows[rr].rhs.data(), rows[rank].rhs.data(), payload, f);
       }
-      bool progress = false;
-      for (size_t col = 0; col < width; ++col) if (pivot[col] >= 0) {
-        const auto& row = rows[size_t(pivot[col])];
-        bool isolated = true;
-        for (size_t c = 0; c < width; ++c) if (c != col && row.a[c]) { isolated = false; break; }
-        if (!isolated) continue;
-        std::vector<uint8_t> tail = row.rhs;
-        if (tail.size() < 20) continue;
-        const uint16_t len = uint16_t(tail[18] | (uint16_t(tail[19]) << 8));
-        if (!len || size_t(20) + len > tail.size()) continue;
-        tail.resize(20 + len);
-        const uint64_t seq = std::next(vars.begin(), col)->first;
-        std::vector<uint8_t> packet;
-        detail::common(packet, Type::shard, equations_.empty() ? 0 : equations_.back().h.session, uint32_t(seq));
-        packet.insert(packet.end(), tail.begin(), tail.end());
-        if (!decode_shard(packet.data(), packet.size())) continue;
-        shards_[seq] = std::move(tail);
-        out.push_back(std::move(packet));
-        progress = true;
-      }
-      if (!progress) return;
-      trim();
+      pivot[rank++] = col;
+    }
+    for (size_t r = 0; r < rank; ++r) {
+      const auto& row = rows[r];
+      const auto col = pivot[r];
+      if (std::any_of(row.a.begin() + col + 1, row.a.begin() + width, [](uint8_t x) { return x != 0; })) continue;
+      const auto& tail = row.rhs;
+      constexpr auto prefix = shard_header_size - common_size;
+      if (tail.size() <= prefix) continue;
+      const size_t len = size_t(detail::get(tail.data() + prefix - 2, 2));
+      if (!len || prefix + len > tail.size() ||
+          std::any_of(tail.begin() + prefix + len, tail.end(), [](uint8_t x) { return x != 0; })) continue;
+      const uint32_t seq = sequences[col];
+      std::vector<uint8_t> packet;
+      detail::common(packet, Type::shard, session_, seq);
+      packet.insert(packet.end(), tail.begin(), tail.begin() + prefix + len);
+      if (!decode_shard(packet.data(), packet.size(), idle)) continue;
+      remember(seq, tail.data(), prefix + len);
+      out.push_back(std::move(packet));
     }
   }
 
-  std::map<uint64_t, std::vector<uint8_t>> shards_;
-  std::deque<Equation> equations_;
-  uint64_t top_ = 0;
-  bool have_top_ = false;
+  std::array<Slot, history> shards_;
+  std::vector<Equation> equations_;
+  uint32_t top_ = 0, session_ = 0;
+  bool swrs_;
 };
 }  // namespace rdpplus::rdpt

@@ -57,7 +57,7 @@ class Source : public webrtc::VideoSourceInterface<webrtc::VideoFrame> {
 
 struct Result { uint64_t shown; int width, height; bool active; std::string path, sample, events; };
 
-// stall_steps > 0: the source stays dark for that many 16 ms steps after frame 200 (a brief outage the viewer must ride out).
+// stall_steps > 0: the relay drops media for that many 16 ms steps after frame 200 (a brief outage the viewer must ride out).
 static Result run(int loss_permille, int stall_steps = 0) {
   TestRelay relay("pw");
   RdptViewer::Relay viewer_relay={{{"127.0.0.1", relay.port()}}, "100:room:client", "pw"};
@@ -93,13 +93,18 @@ static Result run(int loss_permille, int stall_steps = 0) {
     }
     if (host) {
       if (auto a = host->take_answer()) viewer.control(*a);
+      while (auto m = host->take_control()) viewer.control(*m);
       if (start_wanted && host->locked()) { start_wanted = false; host->start(); }
     }
     // A frame can reach the renderer before the next signaling tick marks active.
     if(width.load()>0)viewer.submitted();
     viewer.tick();
     CHECK(!viewer.stopped());
-    if (n < 200 || n >= 200 + stall_steps) source.push(n);
+    // A static source now negotiates idle. Exercise a real link outage
+    // instead, keeping the source live and the selected UDP endpoint fixed.
+    if (stall_steps && n == 200) relay.set_forwarding(false);
+    if (stall_steps && n == 200 + stall_steps) relay.set_forwarding(true);
+    source.push(n);
     std::this_thread::sleep_for(std::chrono::milliseconds(16));
   }
   CHECK(active_notifications == 1);

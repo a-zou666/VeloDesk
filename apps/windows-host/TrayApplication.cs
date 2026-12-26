@@ -18,6 +18,7 @@ using System.Windows.Forms;
 internal sealed class TrayApplication : ApplicationContext
 {
     readonly string root, client;
+    readonly bool trayOnly;
     readonly Process backend;
     readonly NotifyIcon tray;
     readonly Icon icon;
@@ -41,7 +42,7 @@ internal sealed class TrayApplication : ApplicationContext
             return "Local\\RDPPlus-Tray-" + BitConverter.ToString(hash.ComputeHash(Encoding.UTF8.GetBytes(
                 Path.GetFullPath(root).TrimEnd('\\', '/').ToUpperInvariant()))).Replace("-", "");
     }
-    internal static void Run(string root)
+    internal static void Run(string root, bool trayOnly = false)
     {
         string name = InstanceName(root);
         // Create the wake event before publishing the singleton so a second launch cannot miss it.
@@ -49,14 +50,15 @@ internal sealed class TrayApplication : ApplicationContext
         using (var singleton = new Mutex(false, name)) {
             bool owned;
             try { owned = singleton.WaitOne(0); } catch (AbandonedMutexException) { owned = true; }
-            if (!owned) { wake.Set(); return; }
-            try { using (var context = new TrayApplication(root, wake, true)) Application.Run(context); }
+            if (!owned) { if (!trayOnly) wake.Set(); return; }
+            try { using (var context = new TrayApplication(root, wake, true, trayOnly)) Application.Run(context); }
             finally { singleton.ReleaseMutex(); }
         }
     }
 
-    internal TrayApplication(string packageRoot, EventWaitHandle wake, bool visible)
+    internal TrayApplication(string packageRoot, EventWaitHandle wake, bool visible, bool trayOnly = false)
     {
+        this.trayOnly = trayOnly;
         root = Path.GetFullPath(packageRoot);
         client = ClientDirectory(root);
         // An invisible window supplies an STA dispatcher without putting an empty form on the taskbar.
@@ -71,7 +73,10 @@ internal sealed class TrayApplication : ApplicationContext
         StopItem.Click += delegate { StopSharing(); };
         ExitItem.Click += delegate { Shutdown(); };
         tray.MouseClick += delegate(object sender, MouseEventArgs e) { HandleTrayClick(e.Button); };
-        wakeRegistration = ThreadPool.RegisterWaitForSingleObject(wake, delegate { Post(delegate { OpenWindow(); }); }, null, Timeout.Infinite, false);
+        wakeRegistration = ThreadPool.RegisterWaitForSingleObject(wake, delegate {
+            // Older desktop bridges signal Open as soon as they publish window.json.
+            Post(delegate { if (!trayOnly || ready) OpenWindow(); });
+        }, null, Timeout.Infinite, false);
         string arguments = "--desktop --session-dir \"" + client + "\"";
         string config = Path.Combine(root, "public-server.json");
         if (File.Exists(config)) arguments += " --public-config \"" + config + "\"";
@@ -79,6 +84,7 @@ internal sealed class TrayApplication : ApplicationContext
             WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true
         };
         info.EnvironmentVariables["RDPPLUS_DESKTOP_TRAY"] = "1";
+        info.EnvironmentVariables["RDPPLUS_TRAY_ONLY"] = trayOnly ? "1" : "0";
         info.EnvironmentVariables["RDPPLUS_DESKTOP_PARENT"] = Process.GetCurrentProcess().Id.ToString();
         try {
             backend = Process.Start(info);
@@ -172,7 +178,7 @@ internal sealed class TrayApplication : ApplicationContext
             if (openPending) { openPending = false; OpenWindow(); }
             if (!shown) {
                 shown = true;
-                if (tray.Visible) tray.ShowBalloonTip(4000, "RDPPlus 已在托盘运行", "关闭窗口后继续运行；右键此图标可停止远程协助或退出。", ToolTipIcon.Info);
+                if (tray.Visible && !trayOnly) tray.ShowBalloonTip(4000, "RDPPlus 已在托盘运行", "关闭窗口后继续运行；右键此图标可停止远程协助或退出。", ToolTipIcon.Info);
             }
         } catch {
             if (!finished && !exiting && DateTime.UtcNow - started > TimeSpan.FromSeconds(15))
@@ -229,7 +235,8 @@ internal sealed class TrayApplication : ApplicationContext
         finished = true; timer.Stop(); tray.Visible = false;
         // Closing only our dedicated profile avoids touching the user's ordinary browser.
         CloseAppWindows(Path.Combine(client, "browser"));
-        if (backend.ExitCode != 0 && !exiting && tray.ContextMenuStrip != null)
+        if (backend.ExitCode != 0 && !exiting && trayOnly) Environment.ExitCode = backend.ExitCode;
+        if (backend.ExitCode != 0 && !exiting && !trayOnly && tray.ContextMenuStrip != null)
             MessageBox.Show("RDPPlus 后台已退出，请重新打开应用。", "RDPPlus", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         ExitThread();
     }

@@ -25,11 +25,16 @@ class DiagnosticUploadJobService : JobService() {
                 val pin = config?.optString("pin").orEmpty()
                 val token = profile.optString("token").takeIf { it.isNotBlank() }
                 if (server.isNotBlank() && pin.isNotBlank() && token != null) {
-                    val result = ManualDiagnosticUpload.uploadNow(applicationContext, server, pin, loginToken = token,
-                        deviceId = profile.optString("device").takeIf { it.isNotBlank() }, deviceName = android.os.Build.MODEL)
+                    val result = ManualDiagnosticUpload.uploadNow(applicationContext, server, pin,
+                        deviceName = android.os.Build.MODEL)
                     retry = !result.ok && result.message.contains("后台补传")
                 }
-            } catch (_: Exception) { retry = true }
+            } catch (error: AccountStorageException) {
+                android.util.Log.w("VeloDeskDiagnostics", "DIAGNOSTICS_ACCOUNT_LOCKED")
+            } catch (error: Exception) {
+                android.util.Log.w("VeloDeskDiagnostics", "DIAGNOSTICS_JOB_ERROR type=" + error.javaClass.simpleName)
+                retry = true
+            }
             finally { pending = false; jobFinished(params, retry) }
         }
         return true

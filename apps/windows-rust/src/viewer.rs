@@ -42,6 +42,9 @@ struct Callbacks {
     wire: Option<unsafe extern "C" fn(*mut c_void, Bytes)>,
     clipboard: Option<unsafe extern "C" fn(*mut c_void, Bytes)>,
     stats: Option<unsafe extern "C" fn(*mut c_void, *const CStats)>,
+    acquire_pixels: Option<unsafe extern "C" fn(*mut c_void, u32, u32, *mut *mut u8) -> *mut c_void>,
+    release_pixels: Option<unsafe extern "C" fn(*mut c_void)>,
+    stream: Option<unsafe extern "C" fn(*mut c_void, u64, Bytes, Bytes)>,
 }
 #[repr(C)]
 struct Config {
@@ -95,6 +98,10 @@ struct CStats {
     total_bytes: u64,
     loss_percent: f64,
     transport_dropped: u64,
+    idle: u8,
+    idle_epoch: u32,
+    generation: u64,
+    idle_revision: u64,
 }
 unsafe extern "C" {
     fn rpv_create(c: *const Config, out: *mut *mut c_void) -> u32;
@@ -109,12 +116,60 @@ unsafe extern "C" {
     fn rpv_release_held_input(s: *mut c_void) -> u32;
     fn rpv_presented_peer(s: *mut c_void, peer: u32) -> u32;
     fn rpv_frame_peer(f: *mut c_void) -> u32;
+    fn rpv_frame_generation(f: *mut c_void) -> u64;
+    fn rpv_frame_pixels(f: *mut c_void) -> *const c_void;
     fn rpv_close(s: *mut c_void) -> u32;
     fn rpv_destroy(s: *mut c_void);
     fn rpv_frame_retain(f: *mut c_void);
     fn rpv_frame_release(f: *mut c_void);
     fn rpv_frame_describe(f: *const c_void, info: *mut FrameInfo) -> u32;
 }
+type Pixels = slint::SharedPixelBuffer<slint::Rgba8Pixel>;
+
+#[derive(Default)]
+struct PixelPool {
+    slots: [Option<Pixels>; 2],
+    next: usize,
+}
+
+struct PixelLease {
+    pool: Arc<Mutex<PixelPool>>,
+    slot: usize,
+    buffer: Pixels,
+}
+
+impl PixelLease {
+    fn acquire(pool: &Arc<Mutex<PixelPool>>, width: u32, height: u32) -> Self {
+        let mut state = pool.lock().expect("pixel pool mutex");
+        let slot = state.next;
+        state.next ^= 1;
+        let buffer = state.slots[slot].take()
+            .filter(|p| p.width() == width && p.height() == height)
+            .unwrap_or_else(|| Pixels::new(width, height));
+        Self { pool: pool.clone(), slot, buffer }
+    }
+    fn recycle(self) {
+        self.pool.lock().expect("pixel pool mutex").slots[self.slot] = Some(self.buffer);
+    }
+}
+
+// The decoder alone writes the buffer before on_frame. A renderer that still
+// owns an older snapshot is protected by SharedPixelBuffer's copy-on-write.
+unsafe extern "C" fn acquire_pixels(
+    u: *mut c_void, width: u32, height: u32, out: *mut *mut u8,
+) -> *mut c_void {
+    if out.is_null() || !(1..=16384).contains(&width) || !(1..=16384).contains(&height) {
+        return std::ptr::null_mut();
+    }
+    let mut lease = Box::new(PixelLease::acquire(&unsafe { shared(u) }.pixels, width, height));
+    unsafe { *out = lease.buffer.make_mut_bytes().as_mut_ptr() };
+    Box::into_raw(lease).cast()
+}
+unsafe extern "C" fn release_pixels(owner: *mut c_void) {
+    let lease = unsafe { Box::from_raw(owner.cast::<PixelLease>()) };
+    lease.recycle();
+}
+
 pub struct Frame(*mut c_void);
 unsafe impl Send for Frame {}
 impl Drop for Frame {
@@ -125,6 +180,7 @@ impl Drop for Frame {
     }
 }
 impl Frame {
+    pub fn generation(&self) -> u64 { unsafe { rpv_frame_generation(self.0) } }
     pub fn peer(&self) -> u32 { unsafe { rpv_frame_peer(self.0) } }
     pub fn to_slint_image(&self) -> Result<(u32, u32, slint::Image), String> {
         let mut info = FrameInfo {
@@ -138,13 +194,15 @@ impl Frame {
         {
             return Err("视频帧 ABI 无效".into());
         }
-        let len = (info.width * info.height * 4) as usize;
-        let src = unsafe { std::slice::from_raw_parts(info.planes[0], len) };
-        let buffer = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
-            src,
-            info.width,
-            info.height,
-        );
+        // The native reference held by Frame keeps the lease alive until
+        // Slint has acquired a shared reference. No pixel copy on the UI thread.
+        let ptr = unsafe { rpv_frame_pixels(self.0) }.cast::<PixelLease>();
+        let lease = unsafe { ptr.as_ref() }.ok_or("视频帧缺少像素缓冲")?;
+        let buffer = lease.buffer.clone();
+        if buffer.width() != info.width || buffer.height() != info.height ||
+            buffer.as_bytes().as_ptr() != info.planes[0] {
+            return Err("视频帧像素缓冲无效".into());
+        }
         Ok((info.width, info.height, slint::Image::from_rgba8(buffer)))
     }
 }
@@ -162,14 +220,21 @@ pub struct Stats {
     pub diagnostics: String,
     pub hardware: bool,
     pub relayed: bool,
+    pub idle: bool,
+    pub idle_epoch: u32,
+    pub generation: u64,
+    pub idle_revision: u64,
 }
 type FrameWake = Arc<dyn Fn() + Send + Sync>;
 pub struct Shared {
     diagnostics_upload: crate::diagnostics::Upload,
     pub frame: Mutex<Option<Frame>>,
+    pixels: Arc<Mutex<PixelPool>>,
+    generation: std::sync::atomic::AtomicU64,
     frame_wake: Mutex<Option<FrameWake>>,
     frame_wake_pending: std::sync::atomic::AtomicBool,
     pub state: Mutex<Option<(u32, String)>>,
+    pub stream: Mutex<Option<(String, String)>>,
     pub stats: Mutex<Option<Stats>>,
     pub stats_dirty: std::sync::atomic::AtomicBool,
     pub wire: Mutex<Vec<Vec<u8>>>,
@@ -179,6 +244,22 @@ pub struct Shared {
     pub ui_dropped: std::sync::atomic::AtomicU64,
 }
 impl Shared {
+    pub fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+    // The native signaling thread owns generation changes. In particular a
+    // rejected quality request must leave the live frame, idle state and input intact.
+    fn begin_stream(&self, generation: u64) {
+        let mut slot = self.frame.lock().expect("frame mutex");
+        if generation == self.generation() { return; }
+        self.generation.store(generation, std::sync::atomic::Ordering::Release);
+        slot.take();
+        self.clear_frame_wake_pending();
+        self.stats.lock().expect("stats mutex").take();
+        self.wire.lock().expect("wire mutex").clear();
+        self.clipboard.lock().expect("clipboard mutex").take();
+    }
+
     pub fn set_frame_wake(&self, f: impl Fn() + Send + Sync + 'static) {
         *self.frame_wake.lock().expect("frame wake mutex") = Some(Arc::new(f));
     }
@@ -198,8 +279,23 @@ impl Shared {
 unsafe fn shared<'a>(u: *mut c_void) -> &'a Shared {
     unsafe { &*(u.cast::<Shared>()) }
 }
+unsafe extern "C" fn on_stream(u: *mut c_void, generation: u64, quality: Bytes, error: Bytes) {
+    let shared = unsafe { shared(u) };
+    shared.begin_stream(generation);
+    let quality = String::from_utf8_lossy(&unsafe { quality.owned() }).into_owned();
+    let error = String::from_utf8_lossy(&unsafe { error.owned() }).into_owned();
+    *shared.stream.lock().expect("stream mutex") = Some((quality, error));
+}
 unsafe extern "C" fn on_state(u: *mut c_void, s: u32, e: Bytes) {
-    unsafe { shared(u) }.diagnostics_upload.record(format!("VIEWER_STATE state={s}"), true);
+    let owner = unsafe { shared(u) };
+    if s == 3 || s == 4 {
+        owner.frame.lock().expect("frame mutex").take();
+        owner.clear_frame_wake_pending();
+        owner.stats.lock().expect("stats mutex").take();
+        owner.clipboard.lock().expect("clipboard mutex").take();
+        owner.wire.lock().expect("wire mutex").clear();
+    }
+    owner.diagnostics_upload.record(format!("VIEWER_STATE state={s}"), true);
     let data = unsafe { e.owned() };
     let value = String::from_utf8(data).unwrap_or_else(|_| "core 返回无效错误文本".into());
     *unsafe { shared(u) }.state.lock().expect("state mutex") = Some((s, value));
@@ -216,7 +312,11 @@ unsafe extern "C" fn on_frame(u: *mut c_void, f: *mut c_void) {
     let s = unsafe { shared(u) };
     {
         let mut slot = s.frame.lock().expect("frame mutex");
-        if slot.replace(Frame(f)).is_some() {
+        let frame = Frame(f);
+        if frame.generation() != s.generation() {
+            return;
+        }
+        if slot.replace(frame).is_some() {
             s.ui_dropped
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -264,6 +364,7 @@ unsafe extern "C" fn on_clipboard(u: *mut c_void, b: Bytes) {
 unsafe extern "C" fn on_stats(u: *mut c_void, b: *const CStats) {
     let b = unsafe { &*b };
     let s = unsafe { shared(u) };
+    if b.generation != s.generation() { return; }
     s.diagnostics_upload.record(format!(
         "VIEWER_MEDIA_SAMPLE rtt_ms={} fps={} mbps={} jitter_ms={} decode_ms={} input_ms={} lost={} packets={} dropped={} received={} presented={} width={} height={} path={}",
         crate::diagnostics::metric(b.rtt), crate::diagnostics::metric(b.fps), crate::diagnostics::metric(b.mbps),
@@ -289,6 +390,10 @@ unsafe extern "C" fn on_stats(u: *mut c_void, b: *const CStats) {
         diagnostics,
         hardware: b.hardware != 0,
         relayed: b.relayed != 0,
+        idle: b.idle != 0,
+        idle_epoch: b.idle_epoch,
+        generation: b.generation,
+        idle_revision: b.idle_revision,
     });
     s.stats_dirty.store(true, std::sync::atomic::Ordering::Release);
 }
@@ -306,6 +411,26 @@ pub enum Command {
     Close,
     Reply(u64, u32, Vec<u8>),
 }
+/// Own the bridge slot from the admission reply through panel setup and
+/// native teardown. Use the issuing bridge even if window.json is replaced.
+pub struct Admission {
+    pub bridge: Bridge,
+    handle: String,
+}
+impl Admission {
+    pub fn new(bridge: Bridge, info: &Value) -> Result<Self, String> {
+        let handle = info["handle"].as_str().filter(|h| !h.is_empty()).ok_or("会话缺少 handle")?;
+        Ok(Self { bridge, handle: handle.to_owned() })
+    }
+}
+impl Drop for Admission {
+    fn drop(&mut self) {
+        if let Err(e) = self.bridge.call(&serde_json::json!({"action":"disconnect","handle":self.handle})) {
+            eprintln!("Disconnect request failed: {e}");
+        }
+    }
+}
+
 pub struct Manager {
     pub shared: Arc<Shared>,
     pub tx: mpsc::Sender<Command>,
@@ -313,7 +438,7 @@ pub struct Manager {
 }
 impl Manager {
     pub fn start(
-        bridge: Bridge,
+        admission: Admission,
         mut info: Value,
         quality: String,
         view_only: bool,
@@ -326,9 +451,12 @@ impl Manager {
         let shared = Arc::new(Shared {
             diagnostics_upload: diagnostics_upload.clone(),
             frame: Mutex::new(None),
+            pixels: Default::default(),
+            generation: std::sync::atomic::AtomicU64::new(0),
             frame_wake: Mutex::new(None),
             frame_wake_pending: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(None),
+            stream: Mutex::new(None),
             stats: Mutex::new(None),
             stats_dirty: std::sync::atomic::AtomicBool::new(false),
             wire: Mutex::new(Vec::new()),
@@ -339,10 +467,11 @@ impl Manager {
         });
         let owner_shared = shared.clone();
         let reply_tx = tx.clone();
-        let disconnect_bridge = bridge.clone();
-        let disconnect_handle = info["handle"].as_str().expect("viewer handle").to_owned();
+        let bridge = admission.bridge.clone();
+        static NEXT_LOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let log_id = NEXT_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let log_path = bridge.source_directory.as_ref().expect("file-backed session bridge")
-            .join(format!("native-viewer-{}-{}.log",std::process::id(),chrono::Utc::now().timestamp_millis()));
+            .join(format!("native-viewer-{}-{}-{log_id}.log", std::process::id(), chrono::Utc::now().timestamp_millis()));
         let owner = thread::spawn(move || {
             use std::io::Write;
             // Slint creates the native window on the event loop, after show() returns.
@@ -353,9 +482,6 @@ impl Manager {
                 Ok(size) => size,
                 Err(reason) => {
                     *owner_shared.state.lock().expect("state mutex") = Some((3, reason));
-                    if let Err(e) = disconnect_bridge.call(&serde_json::json!({"action":"disconnect","handle":disconnect_handle})) {
-                        eprintln!("failed session cleanup: {e}");
-                    }
                     return;
                 }
             };
@@ -367,10 +493,42 @@ impl Manager {
                 Ok(file) => file,
                 Err(e) => {
                     *owner_shared.state.lock().expect("state mutex")=Some((3,format!("诊断日志创建失败：{e}")));
-                    if let Err(e)=disconnect_bridge.call(&serde_json::json!({"action":"disconnect","handle":disconnect_handle})){eprintln!("failed session cleanup: {e}");}
                     return;
                 }
             };
+            let c = Config {
+                size: std::mem::size_of::<Config>() as u32,
+                abi: 3,
+                info: Bytes::from_slice(&info_bytes),
+                quality: Bytes::from_slice(quality.as_bytes()),
+                clipboard: (!view_only) as u8,
+                audio: audio_enabled as u8,
+                view_only: view_only as u8,
+                callbacks: Callbacks {
+                    size: std::mem::size_of::<Callbacks>() as u32,
+                    user: Arc::as_ptr(&owner_shared) as *mut c_void,
+                    state: Some(on_state),
+                    signal: Some(on_signal),
+                    frame: Some(on_frame),
+                    wire: Some(on_wire),
+                    clipboard: Some(on_clipboard),
+                    stats: Some(on_stats),
+                    acquire_pixels: Some(acquire_pixels),
+                    release_pixels: Some(release_pixels),
+                    stream: Some(on_stream),
+                },
+            };
+            let mut session = std::ptr::null_mut();
+            let result = unsafe { rpv_create(&c, &mut session) };
+            if result != 0 {
+                let mut state = owner_shared.state.lock().expect("state mutex");
+                if !matches!(&*state, Some((3, reason)) if !reason.is_empty()) {
+                    *state = Some((3, format!("viewer 初始化失败（{result}）")));
+                }
+                drop(state);
+                diagnostics_upload.finish();
+                return;
+            }
             let (diag_tx, diag_rx) = mpsc::sync_channel::<String>(64);
             let diag_shared = owner_shared.clone();
             let diag_writer = thread::spawn(move || {
@@ -389,7 +547,7 @@ impl Manager {
                     }
                     let result = serde_json::from_slice::<Value>(&body)
                         .map_err(|e| e.to_string())
-                        .and_then(|v| bridge.call(&v));
+                        .and_then(|v| bridge.signal(&v));
                     let (status, body) = match result {
                         Ok(v) => (200, serde_json::to_vec(&v).expect("bridge JSON")),
                         Err(e) => (
@@ -403,32 +561,6 @@ impl Manager {
                     }
                 }
             });
-            let c = Config {
-                size: std::mem::size_of::<Config>() as u32,
-                abi: 1,
-                info: Bytes::from_slice(&info_bytes),
-                quality: Bytes::from_slice(quality.as_bytes()),
-                clipboard: (!view_only) as u8,
-                audio: audio_enabled as u8,
-                view_only: view_only as u8,
-                callbacks: Callbacks {
-                    size: std::mem::size_of::<Callbacks>() as u32,
-                    user: Arc::as_ptr(&owner_shared) as *mut c_void,
-                    state: Some(on_state),
-                    signal: Some(on_signal),
-                    frame: Some(on_frame),
-                    wire: Some(on_wire),
-                    clipboard: Some(on_clipboard),
-                    stats: Some(on_stats),
-                },
-            };
-            let mut session = std::ptr::null_mut();
-            let result = unsafe { rpv_create(&c, &mut session) };
-            if result != 0 {
-                *owner_shared.state.lock().expect("state mutex") =
-                    Some((3, format!("viewer 初始化失败（{result}）")));
-                return;
-            }
             unsafe {
                 rpv_start(session);
             }
@@ -482,17 +614,15 @@ impl Manager {
             drop(diag_tx);
             let _ = diag_writer.join();
             diagnostics_upload.finish();
-            if let Err(e) = disconnect_bridge
-                .call(&serde_json::json!({"action":"disconnect","handle":disconnect_handle}))
-            {
-                eprintln!("Disconnect request failed: {e}");
-            }
             // Dropping the sender ends the transport after its bounded in-flight request.
             if owner_shared.signals.send((0, Vec::new())).is_err() {
                 eprintln!("signal transport already stopped");
             }
             drop(owner_shared);
-            drop(transport); // Its completion holds no core pointer or UI object.
+            if transport.join().is_err() {
+                eprintln!("signal transport failed");
+            }
+            drop(admission);
         });
         Self {
             shared,
@@ -521,4 +651,85 @@ pub fn wire(kind: u8, payload: &[u8]) -> Vec<u8> {
     b.extend_from_slice(&0u64.to_le_bytes());
     b.extend_from_slice(payload);
     b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_native_creation_disconnects_every_admission() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "rpv-create-{}-{}", std::process::id(), chrono::Utc::now().timestamp_micros()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let mut bridge = Bridge::parse(&format!(
+            "http://127.0.0.1:{}/#{}", server.local_addr().unwrap().port(), "x".repeat(43)
+        )).unwrap();
+        bridge.source_directory = Some(dir.clone());
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            for _ in 0..9 {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut input = BufReader::new(&stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(input.read_line(&mut headers).unwrap(), 0);
+                }
+                let len = headers.lines().find_map(|h| h.strip_prefix("Content-Length: ")).unwrap();
+                let mut body = vec![0; len.parse().unwrap()];
+                input.read_exact(&mut body).unwrap();
+                let req: Value = serde_json::from_slice(&body).unwrap();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{{}}").unwrap();
+                tx.send(req).unwrap();
+            }
+        });
+        // Go permits eight live handles. Force nine failures before MFStartup
+        // and check the actual loopback disconnect, including its handle.
+        for n in 0..9 {
+            let handle = format!("admission-{n}");
+            let info = serde_json::json!({"handle":handle,"iceServers":[]});
+            let admission = Admission::new(bridge.clone(), &info).unwrap();
+            let upload = crate::diagnostics::Upload::start(
+                bridge.clone(), handle.clone(), String::new(), String::new()
+            ).unwrap();
+            let (display, dimensions) = mpsc::channel();
+            display.send(Ok((1280,720,96))).unwrap();
+            let mut manager = Manager::start(
+                admission, info, "smooth".into(), false, false, upload, dimensions
+            );
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+                serde_json::json!({"action":"disconnect","handle":handle}));
+            manager.owner.take().unwrap().join().unwrap();
+            assert_eq!(*manager.shared.state.lock().unwrap(), Some((3, "服务器中转配置无效".into())));
+        }
+        worker.join().unwrap();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            std::fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn pixel_leases_reuse_two_slots_and_preserve_displayed_snapshots() {
+        let pool = Default::default();
+        let mut first = PixelLease::acquire(&pool, 16, 16);
+        first.buffer.make_mut_bytes()[0] = 37;
+        let original = first.buffer.as_bytes().as_ptr();
+        first.recycle();
+        let second = PixelLease::acquire(&pool, 16, 16);
+        assert_ne!(original, second.buffer.as_bytes().as_ptr());
+        second.recycle();
+        let third = PixelLease::acquire(&pool, 16, 16);
+        assert_eq!(original, third.buffer.as_bytes().as_ptr());
+        let visible = third.buffer.clone();
+        third.recycle();
+        PixelLease::acquire(&pool, 1, 1).recycle();
+        let mut recycled = PixelLease::acquire(&pool, 16, 16);
+        recycled.buffer.make_mut_bytes()[0] = 99;
+        assert_eq!(visible.as_bytes()[0], 37);
+        assert_eq!(recycled.buffer.as_bytes()[0], 99);
+    }
 }

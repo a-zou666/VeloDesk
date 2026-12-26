@@ -21,6 +21,7 @@ class DashboardActivity : Activity() {
     private val io = Executors.newSingleThreadExecutor()
     private lateinit var store: DeviceAccount
     private var profile = JSONObject()
+    private var profileReady = false
     private lateinit var column: LinearLayout
     private lateinit var devices: LinearLayout
     private lateinit var saved: LinearLayout
@@ -600,12 +601,10 @@ class DashboardActivity : Activity() {
         val config = profile.optJSONObject("config")
         val server = config?.optString("server").orEmpty()
         val pin = config?.optString("pin").orEmpty()
-        val loginToken = profile.optString("token").takeIf { it.isNotEmpty() }
-        val deviceId = profile.optString("device").takeIf { it.isNotEmpty() }
         Thread {
             val result = try {
                 ManualDiagnosticUpload.uploadNow(applicationContext, server, pin,
-                    loginToken = loginToken, deviceId = deviceId, deviceName = android.os.Build.MODEL)
+                    deviceName = android.os.Build.MODEL)
             } catch (e: Exception) {
                 ManualUploadResult(false, 0, e.message ?: "日志上传失败")
             }
@@ -756,7 +755,15 @@ class DashboardActivity : Activity() {
         device.setText(savedInstanceState?.getString("device").orEmpty());code.setText(savedInstanceState?.getString("code").orEmpty())
         if(savedInstanceState!=null)quality.setSelection(savedInstanceState.getInt("quality"))
         showPage((savedInstanceState?.getInt("page") ?: intent.getIntExtra("page", 0)).coerceIn(0, pages.size - 1))
-        profile=store.read();refreshProfile()
+        try {
+            profile = store.read()
+            profileReady = true
+            refreshProfile()
+        } catch (error: AccountStorageException) {
+            ThemedDialogs.showMessage(this, ThemedDialogs.Style.INK_JADE, "无法读取本机账号",
+                ExperienceMessages.error(error), positiveText = "重试", onPositive = { recreate() },
+                neutralText = "退出", onNeutral = { finish() }).setCancelable(false)
+        }
     }
 
     private fun refreshProfile() {
@@ -782,10 +789,10 @@ class DashboardActivity : Activity() {
             row.addView(rowButton("连接", true) {
                 work {
                     try {
-                        val out = service().call("grant-connect", JSONObject().put("grant", s.getString("grant")).put("grantToken", s.getString("grantToken")))
-                        val link=DeviceCrypto.open(s.getString("grantKey"), out.getString("box"))
-                        recordRecent(s.getString("id"),out.getString("name"))
-                        launch(link)
+                        val grantId = s.getString("grant")
+                        val admission = SessionAdmission.remembered(profile, grantId)
+                        recordRecent(admission.device, admission.name)
+                        launch(admission.link, admission.ticket, admission.ice, grantId = grantId)
                     } catch(e:DeviceServiceException) {
                         if(!ExperienceMessages.expired(e))throw e
                         runOnUiThread { expiredGrant(s) }
@@ -1150,11 +1157,9 @@ class DashboardActivity : Activity() {
     }
     private fun connectOwned(d:JSONObject) {
         work {
-            val fresh=service().call("devices",token=profile.getString("token")).getJSONArray("devices")
-            val target=(0 until fresh.length()).map {fresh.getJSONObject(it)}.firstOrNull {it.getString("id")==d.getString("id")&&it.getBoolean("online")} ?: error("设备当前不在线")
-            val link=DeviceCrypto.open(profile.getString("vault"),target.getString("box"))
-            recordRecent(target.getString("id"),target.getString("name"))
-            launch(link)
+            val admission = SessionAdmission.owner(profile, d.getString("id"), d.optLong("revision", 0L))
+            recordRecent(admission.device, admission.name.ifEmpty { d.optString("name") })
+            launch(admission.link, admission.ticket, admission.ice, admission.device)
         }
     }
     private fun renderLocal() {
@@ -1164,7 +1169,7 @@ class DashboardActivity : Activity() {
         val value="${profile.optString("username").ifEmpty { "点击登录 / 注册" }}\n服务器：$server\n状态：${if (loggedIn) "已连接" else "未登录"}"
         if(localInfo.text.toString()!=value)localInfo.text=value
     }
-    override fun onStart() { super.onStart();foreground=true;refreshDevices();main.post(refreshTick) }
+    override fun onStart() { super.onStart();if (!profileReady) return;foreground=true;refreshDevices();main.post(refreshTick) }
     override fun onStop() { foreground=false;main.removeCallbacks(refreshTick);super.onStop() }
     private fun renderTrusted() {
         val now=System.currentTimeMillis()/1000
@@ -1217,13 +1222,30 @@ class DashboardActivity : Activity() {
                 items.put(JSONObject().put("id",id).put("name",out.getString("name")).put("grant",out.getString("grant")).put("grantToken",out.getString("grantToken")).put("grantKey",out.getString("grantKey")))
                 profile.put("saved",items);store.save(profile)
             }
-            recordRecent(id,out.getString("name"));launch(link)
+            recordRecent(id, out.getString("name"))
+            launch(link, out.optString("accessTicket"), Pairing.Ice.fromJson(out.opt("ice")),
+                grantId = if (save) out.getString("grant") else null, guestDevice = if (save) null else id)
         }
     }
-    private fun launch(link:String) {
+    private fun launch(link:String, accessTicket:String = "", ice:Pairing.Ice? = null, ownerDevice: String? = null,
+                       grantId: String? = null, guestDevice: String? = null) {
         Pairing(link) // Validate the existing pinned transport before opening a viewer.
         runOnUiThread {
-            if(!isDestroyed)startActivity(Intent(this,MainActivity::class.java).putExtra("pairing",link).putExtra("quality",qualityValues[quality.selectedItemPosition]))
+            if(!isDestroyed) {
+                val intent=Intent(this,MainActivity::class.java).putExtra("pairing",link)
+                    .putExtra("quality",qualityValues[quality.selectedItemPosition])
+                    .putExtra("accessTicket",accessTicket)
+                ownerDevice?.let { intent.putExtra("ownerDevice", it) }
+                grantId?.let { intent.putExtra("grantId", it) }
+                guestDevice?.let { intent.putExtra("guestDevice", it) }
+                ice?.let { value -> intent.putExtra("ice", JSONObject().apply {
+                    put("urls", org.json.JSONArray(value.urls)); put("username",value.username); put("password",value.password); put("rdptRelay",org.json.JSONArray(value.rdptRelay))
+                }.toString()) }
+                if (guestDevice != null) {
+                    code.setText("")
+                    startActivityForResult(intent, 42)
+                } else startActivity(intent)
+            }
         }
     }
     private fun paste() {
@@ -1294,6 +1316,14 @@ class DashboardActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 42 && resultCode == RESULT_FIRST_USER && data != null) {
+            showPage(0)
+            device.setText(data.getStringExtra("guestDevice"))
+            qualityValues.indexOf(data.getStringExtra("quality").orEmpty()).takeIf { it >= 0 }?.let { quality.setSelection(it) }
+            code.setText("")
+            code.requestFocus()
+            showFeedback("请在电脑端获取新的验证码后连接", true)
+        }
         if (requestCode == 41 && resultCode == RESULT_OK) data?.getStringExtra("link")?.let { acceptLink(it) }
         if(requestCode==41 && resultCode==RESULT_FIRST_USER) { showPage(0);device.requestFocus() }
     }

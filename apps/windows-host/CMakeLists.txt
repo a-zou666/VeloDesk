@@ -60,12 +60,22 @@ target_link_libraries(${host_target} PRIVATE rdpplus_core "${WEBRTC_LIB}"
   msdmo strmiids ole32 oleaut32 uuid d3d11 dxgi dxguid gdi32 user32 advapi32 shcore
   dwmapi avrt mfplat mfuuid mmdevapi setupapi propsys version wtsapi32)
 endforeach()
-# SYSTEM helper for UAC prompts and the lock screen; deliberately free of WebRTC.
-add_executable(rdpplus-service service.cpp)
-target_compile_definitions(rdpplus-service PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_compile_options(rdpplus-service PRIVATE /utf-8)
-target_link_libraries(rdpplus-service PRIVATE advapi32)
+# LocalSystem supervisor, independent of the media stack.
+function(add_helper_target target)
+  add_executable(${target} service.cpp service_lifecycle.hpp service_state.hpp system_relay.hpp)
+  target_compile_definitions(${target} PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+  target_compile_options(${target} PRIVATE /utf-8)
+  target_link_libraries(${target} PRIVATE advapi32 crypt32 shell32 ole32 wtsapi32 winhttp)
+endfunction()
+add_helper_target(rdpplus-service)
 if(BUILD_TESTING)
+  # Deliberately use the installed launcher's basename outside Program Files.
+  add_helper_target(helper_security_tests)
+  target_compile_definitions(helper_security_tests PRIVATE RDPPLUS_HELPER_TESTS)
+  set_target_properties(helper_security_tests PROPERTIES OUTPUT_NAME RDPPlus
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/helper-tests")
+  add_test(NAME helper_security COMMAND helper_security_tests)
+  set_tests_properties(helper_security PROPERTIES TIMEOUT 15)
   add_executable(managed_launch_tests ../../tests/windows_managed_launch.cpp)
   add_test(NAME managed_launch COMMAND managed_launch_tests)
   add_test(NAME webrtc_loopback COMMAND rdpplus-host --self-test)

@@ -5,6 +5,7 @@
 #include <cwchar>
 #include <iostream>
 #include <mutex>
+#include "managed_launch.hpp"
 
 // UAC prompts and the lock screen run on the Winlogon desktop. Only a SYSTEM
 // process can open it; such a process must move each capture or input thread
@@ -43,7 +44,8 @@ inline bool is_session_disconnected() {
 // no display surface. A SYSTEM host can move its own session back to the physical
 // console (equivalent to `tscon <id> /dest:console`).
 inline bool reattach_disconnected_session_to_console(bool is_system) {
-  if(!is_system||!is_session_disconnected())return false;
+  // Only the supervisor selects the console of a service-managed host.
+  if(!is_system || managed_console_policy() || !is_session_disconnected())return false;
   static std::mutex mutex;
   static std::chrono::steady_clock::time_point last_attempt{};
   std::lock_guard lock(mutex);

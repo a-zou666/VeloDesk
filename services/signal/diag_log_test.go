@@ -141,6 +141,7 @@ func TestDiagReadHasNoLegacyOrHostAlias(t *testing.T) {
 }
 
 func TestDiagEventsDedupAndFilters(t *testing.T) {
+	t.Setenv("RDPPLUS_DIAG_JOURNAL", "1") // explicitly exercise opt-in deduplication
 	token := secret()
 	dir := t.TempDir()
 	hub := &publicHub{stateDir: dir, config: publicConfig{EnrollmentToken: token}}
@@ -615,4 +616,29 @@ func TestDiagCursorDebounceFlushAndLogRecovery(t *testing.T) {
 	if recovered.diagCursors[stream].Through != 2 {
 		t.Fatalf("expected recovered cursor 2 from log replay, got %d", recovered.diagCursors[stream].Through)
 	}
+}
+
+func TestRoutineSamplesNeverReachJournalByDefault(t *testing.T) {
+	t.Setenv("RDPPLUS_DIAG_JOURNAL", "")
+	t.Setenv("RDPPLUS_DIAG_SAMPLES", "")
+	hub := &publicHub{stateDir: t.TempDir(), config: publicConfig{EnrollmentToken: secret()}}
+	var journal bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&journal)
+	defer log.SetOutput(prev)
+	for _, source := range []string{"windows", "android", "host"} {
+		for i := uint64(1); i <= 128; i++ {
+			body := diagBody("device", "session", source, i)
+			body["events"].([]diagEvent)[0].Line = "RDPT_SAMPLE path=relay4 fps=60"
+			for attempt := 0; attempt < 2; attempt++ {
+				if ack := diagAck(t, diagRequest(t, hub, "POST", "/v1/diag-log", hub.config.EnrollmentToken, body)); ack != i {
+					t.Fatalf("%s: ack=%d want=%d", source, ack, i)
+				}
+			}
+		}
+	}
+	if n := strings.Count(journal.String(), "DIAG_EVENT"); n != 0 {
+		t.Errorf("routine DIAG_EVENT writes=%d bytes=%d", n, journal.Len())
+	}
+	assertNoSampleRows(t, hub.stateDir)
 }

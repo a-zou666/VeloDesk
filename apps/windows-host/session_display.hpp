@@ -226,13 +226,12 @@ inline bool primary_source_id(LUID& adapter_id, uint32_t& source_id) {
       return true;
     }
   }
-  adapter_id = paths[0].sourceInfo.adapterId;
-  source_id = paths[0].sourceInfo.id;
-  return true;
+  return false;
 }
 
 inline bool query_dpi_scale(bool system_host, DisplayConfigSourceDpiScaleGet& out) {
   ScopedConsoleUserImpersonation imp(system_host);
+  if (system_host && !imp.active()) return false;
   LUID adapter{};
   uint32_t source_id = 0;
   if (!primary_source_id(adapter, source_id)) return false;
@@ -241,11 +240,15 @@ inline bool query_dpi_scale(bool system_host, DisplayConfigSourceDpiScaleGet& ou
   out.header.size = sizeof(out);
   out.header.adapterId = adapter;
   out.header.id = source_id;
-  return DisplayConfigGetDeviceInfo(&out.header) == ERROR_SUCCESS;
+  return DisplayConfigGetDeviceInfo(&out.header) == ERROR_SUCCESS &&
+         out.minScaleRel <= 0 && out.maxScaleRel >= 0 &&
+         out.minScaleRel <= out.curScaleRel && out.curScaleRel <= out.maxScaleRel &&
+         int64_t(out.curScaleRel) - out.minScaleRel < int64_t(kWindowsDpiSteps.size());
 }
 
 inline LONG set_dpi_scale_rel(bool system_host, int32_t rel) {
   ScopedConsoleUserImpersonation imp(system_host);
+  if (system_host && !imp.active()) return ERROR_ACCESS_DENIED;
   LUID adapter{};
   uint32_t source_id = 0;
   if (!primary_source_id(adapter, source_id)) return ERROR_FILE_NOT_FOUND;
@@ -260,15 +263,29 @@ inline LONG set_dpi_scale_rel(bool system_host, int32_t rel) {
 
 inline bool wait_for_display_settle(DisplaySize expected, int max_wait_ms = 600) {
   const DWORD start = GetTickCount();
+  int consecutive = 0;
   while (int(GetTickCount() - start) < max_wait_ms) {
     if (GetSystemMetrics(SM_CXSCREEN) == expected.first &&
         GetSystemMetrics(SM_CYSCREEN) == expected.second) {
-      Sleep(100);
-      return true;
-    }
-    Sleep(30);
+      if (++consecutive >= 3) return true;
+    } else consecutive = 0;
+    Sleep(12);
   }
-  Sleep(100);
+  std::cerr << "DISPLAY_SETTLE timeout=" << expected.first << 'x' << expected.second << '\n';
+  return false;
+}
+inline bool wait_for_dpi(bool system_host, int expected) {
+  const DWORD start = GetTickCount();
+  int matches = 0;
+  do {
+    Sleep(15);
+    DisplayConfigSourceDpiScaleGet info{};
+    if (query_dpi_scale(system_host, info) &&
+        dpi_percent_for_rel(info.minScaleRel, info.curScaleRel) == expected) {
+      if (++matches == 2) return true;
+    } else matches = 0;
+  } while (GetTickCount() - start < 150);
+  std::cerr << "DISPLAY_DPI_SETTLE timeout=" << expected << '\n';
   return false;
 }
 } // namespace detail
@@ -281,31 +298,132 @@ class SessionDisplay {
   std::optional<int> applied_dpi_percent_;
   std::filesystem::path restore_file_;
   bool system_host_ = false;
+  bool record_written_ = false;
+  std::string monitor_id_;
   static DisplaySize size(const DEVMODEW& m) { return {int(m.dmPelsWidth), int(m.dmPelsHeight)}; }
   bool current(DEVMODEW& m) const {
     m.dmSize = sizeof(m);
     return EnumDisplaySettingsW(primary_.DeviceName, ENUM_CURRENT_SETTINGS, &m) != FALSE;
   }
-  void write_restore_file() const {
-    if (restore_file_.empty()) return;
+  static std::string monitor_id(const wchar_t* device) {
+    DISPLAY_DEVICEW monitor{};
+    monitor.cb = sizeof(monitor);
+    for (DWORD i = 0; EnumDisplayDevicesW(device, i, &monitor, EDD_GET_DEVICE_INTERFACE_NAME); ++i) {
+      if (!(monitor.StateFlags & DISPLAY_DEVICE_ACTIVE)) continue;
+      char id[512]{};
+      if (WideCharToMultiByte(CP_UTF8, 0, monitor.DeviceID, -1, id, sizeof(id), nullptr, nullptr))
+        return id;
+    }
+    return {};
+  }
+
+  static bool validate_display(const wchar_t* device, const std::string& identity, DEVMODEW& mode) {
+    if (GetSystemMetrics(SM_REMOTESESSION) != 0 || GetSystemMetrics(SM_CMONITORS) != 1)
+      return false;
+    DISPLAY_DEVICEW primary{};
+    primary.cb = sizeof(primary);
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &primary, 0); ++i) {
+      if (!(primary.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE)) continue;
+      if (wcscmp(device, primary.DeviceName) != 0 ||
+          (!identity.empty() && identity != monitor_id(device))) return false;
+      mode = {};
+      mode.dmSize = sizeof(mode);
+      return EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mode) != FALSE;
+    }
+    return false;
+  }
+
+  // Startup recovery and normal teardown must prove the same postconditions.
+  // A failed query, transient topology change or unrelated new mode is not
+  // evidence that the user intentionally replaced this display.
+  static bool restore_verified(const wchar_t* device, const std::string& identity,
+                               const DEVMODEW& original, int dpi, bool system_host,
+                               std::optional<DisplaySize> expected, int expected_dpi) {
+    DEVMODEW mode{};
+    auto original_mode = [&] {
+      return size(mode) == size(original) && mode.dmDisplayOrientation == original.dmDisplayOrientation &&
+             (!original.dmBitsPerPel || mode.dmBitsPerPel == original.dmBitsPerPel) &&
+             (!original.dmDisplayFrequency || mode.dmDisplayFrequency == original.dmDisplayFrequency);
+    };
+    if (!validate_display(device, identity, mode) ||
+        mode.dmDisplayOrientation != original.dmDisplayOrientation ||
+        (expected && size(mode) != *expected && size(mode) != size(original))) {
+      std::cerr << "DISPLAY_RESTORE deferred=display_validation\n";
+      return false;
+    }
+    if (!original_mode()) {
+      DEVMODEW change = mode;
+      change.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+      change.dmPelsWidth = original.dmPelsWidth;
+      change.dmPelsHeight = original.dmPelsHeight;
+      if (original.dmBitsPerPel) {
+        change.dmFields |= DM_BITSPERPEL;
+        change.dmBitsPerPel = original.dmBitsPerPel;
+      }
+      if (original.dmDisplayFrequency) {
+        change.dmFields |= DM_DISPLAYFREQUENCY;
+        change.dmDisplayFrequency = original.dmDisplayFrequency;
+      }
+      const LONG rc = ChangeDisplaySettingsExW(device, &change, nullptr, 0, nullptr);
+      if (rc != DISP_CHANGE_SUCCESSFUL) {
+        std::cerr << "DISPLAY_RESTORE failed code=" << rc << '\n';
+        return false;
+      }
+    }
+    if (!detail::wait_for_display_settle(size(original)) ||
+        !validate_display(device, identity, mode) || !original_mode()) return false;
+    if (dpi) {
+      detail::DisplayConfigSourceDpiScaleGet info{};
+      if (!detail::query_dpi_scale(system_host, info)) return false;
+      const auto current = dpi_percent_for_rel(info.minScaleRel, info.curScaleRel);
+      if (current != dpi) {
+        if (expected_dpi && current != expected_dpi) return false;
+        const auto rel = rel_for_dpi_percent(info.minScaleRel, info.maxScaleRel, dpi);
+        if (!rel || dpi_percent_for_rel(info.minScaleRel, *rel) != dpi) return false;
+        const LONG rc = detail::set_dpi_scale_rel(system_host, *rel);
+        if (rc != ERROR_SUCCESS) {
+          std::cerr << "DISPLAY_DPI_RESTORE failed code=" << rc << '\n';
+          return false;
+        }
+      }
+      if (!detail::wait_for_dpi(system_host, dpi)) return false;
+    }
+    return validate_display(device, identity, mode) && original_mode();
+  }
+
+  bool write_restore_file(DisplaySize expected, int expected_dpi = 0) {
+    if (restore_file_.empty()) return true;
     std::error_code ec;
     std::filesystem::create_directories(restore_file_.parent_path(), ec);
     const auto tmp = restore_file_.wstring() + L".tmp";
     std::ofstream out(tmp, std::ios::trunc);
-    if (!out) return;
+    if (!out) {
+      std::cerr << "DISPLAY_MATCH skipped=restore_file_open_failed\n";
+      return false;
+    }
     char dev_utf8[128]{};
     WideCharToMultiByte(CP_UTF8, 0, primary_.DeviceName, -1, dev_utf8, sizeof(dev_utf8), nullptr, nullptr);
     out << dev_utf8 << '\n'
         << original_.dmPelsWidth << ' ' << original_.dmPelsHeight << ' '
         << original_.dmBitsPerPel << ' ' << original_.dmDisplayFrequency << ' '
-        << original_.dmDisplayOrientation << ' ' << original_dpi_percent_.value_or(0) << '\n';
+        << original_.dmDisplayOrientation << ' ' << original_dpi_percent_.value_or(0) << '\n'
+        << expected.first << ' ' << expected.second << ' ' << expected_dpi << '\n'
+        << monitor_id_ << '\n';
     out.close();
-    MoveFileExW(tmp.c_str(), restore_file_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    const DWORD flags = MOVEFILE_WRITE_THROUGH | (record_written_ ? MOVEFILE_REPLACE_EXISTING : 0);
+    if (!out || !MoveFileExW(tmp.c_str(), restore_file_.c_str(), flags)) {
+      std::cerr << "DISPLAY_MATCH skipped=restore_file_write_failed\n";
+      return false;
+    }
+    record_written_ = true;
+    return true;
   }
-  void clear_restore_file() const {
-    if (restore_file_.empty()) return;
+
+  static void clear_restore_file(const std::filesystem::path& file) {
+    if (file.empty()) return;
     std::error_code ec;
-    std::filesystem::remove(restore_file_, ec);
+    std::filesystem::remove(file, ec);
+    if (ec) std::cerr << "DISPLAY_RESTORE cleanup_failed code=" << ec.value() << '\n';
   }
  public:
   SessionDisplay(const SessionDisplay&) = delete;
@@ -316,44 +434,40 @@ class SessionDisplay {
     std::error_code ec;
     if (!std::filesystem::exists(file, ec)) return;
     std::ifstream in(file);
-    std::string dev_utf8;
-    DWORD w = 0, h = 0, bpp = 0, freq = 0, orient = 0;
-    int dpi_pct = 0;
-    if (!std::getline(in, dev_utf8) || !(in >> w >> h >> bpp >> freq >> orient >> dpi_pct)) {
-      std::filesystem::remove(file, ec);
+    std::string dev_utf8, identity;
+    DEVMODEW original{};
+    int dpi = 0, expected_dpi = 0;
+    std::optional<DisplaySize> expected;
+    wchar_t device[64]{};
+    if (!std::getline(in, dev_utf8) || dev_utf8.empty() || dev_utf8.find('\0') != std::string::npos ||
+        !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dev_utf8.c_str(), -1, device, 64) ||
+        !(in >> original.dmPelsWidth >> original.dmPelsHeight >> original.dmBitsPerPel >>
+          original.dmDisplayFrequency >> original.dmDisplayOrientation >> dpi) ||
+        !original.dmPelsWidth || !original.dmPelsHeight || original.dmDisplayOrientation > DMDO_270 ||
+        (dpi && (dpi < 100 || dpi > 500))) {
+      std::cerr << "DISPLAY_RECOVER deferred=invalid_record\n";
       return;
     }
-    in.close();
-    if (GetSystemMetrics(SM_REMOTESESSION) == 0 && GetSystemMetrics(SM_CMONITORS) == 1 && !dev_utf8.empty()) {
-      wchar_t dev_w[64]{};
-      MultiByteToWideChar(CP_UTF8, 0, dev_utf8.c_str(), -1, dev_w, 64);
-      DEVMODEW cur{};
-      cur.dmSize = sizeof(cur);
-      if (EnumDisplaySettingsW(dev_w, ENUM_CURRENT_SETTINGS, &cur) &&
-          (cur.dmPelsWidth != w || cur.dmPelsHeight != h)) {
-        DEVMODEW restore = cur;
-        restore.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
-        restore.dmPelsWidth = w;
-        restore.dmPelsHeight = h;
-        if (bpp) { restore.dmFields |= DM_BITSPERPEL; restore.dmBitsPerPel = bpp; }
-        if (freq) { restore.dmFields |= DM_DISPLAYFREQUENCY; restore.dmDisplayFrequency = freq; }
-        LONG rc = ChangeDisplaySettingsExW(dev_w, &restore, nullptr, 0, nullptr);
-        std::cout << "DISPLAY_RECOVER mode=" << w << 'x' << h << " code=" << rc << '\n';
-        detail::wait_for_display_settle({int(w), int(h)});
+    // Older records end after the original mode and DPI.
+    in >> std::ws;
+    if (!in.eof()) {
+      DisplaySize applied;
+      std::string rest;
+      if (!(in >> applied.first >> applied.second >> expected_dpi) || applied.first <= 0 ||
+          applied.second <= 0 || (expected_dpi && (expected_dpi < 100 || expected_dpi > 500)) ||
+          !std::getline(in, rest) || !rest.empty() || !std::getline(in, identity)) {
+        std::cerr << "DISPLAY_RECOVER deferred=invalid_target\n";
+        return;
       }
-      if (dpi_pct >= 100) {
-        detail::DisplayConfigSourceDpiScaleGet dpi_info{};
-        if (detail::query_dpi_scale(system_host, dpi_info)) {
-          if (auto rel = rel_for_dpi_percent(dpi_info.minScaleRel, dpi_info.maxScaleRel, dpi_pct)) {
-            if (*rel != dpi_info.curScaleRel) {
-              LONG rc = detail::set_dpi_scale_rel(system_host, *rel);
-              std::cout << "DISPLAY_RECOVER dpi=" << dpi_pct << "% code=" << rc << '\n';
-            }
-          }
-        }
-      }
+      expected = applied;
     }
-    std::filesystem::remove(file, ec);
+    in.close();
+    if (!restore_verified(device, identity, original, dpi, system_host, expected, expected_dpi)) {
+      std::cerr << "DISPLAY_RECOVER deferred=unverified\n";
+      return;
+    }
+    clear_restore_file(file);
+    std::cout << "DISPLAY_RECOVER ok\n";
   }
 
   explicit SessionDisplay(std::optional<DisplayRequest> request,
@@ -362,6 +476,14 @@ class SessionDisplay {
       : restore_file_(std::move(restore_file)),
         system_host_(system_host || detail::running_as_system()) {
     if (!request) return;
+    if (!restore_file_.empty()) {
+      recover_previous(restore_file_, system_host_);
+      std::error_code ec;
+      if (std::filesystem::exists(restore_file_, ec) || ec) {
+        std::cerr << "DISPLAY_MATCH skipped=pending_restore\n";
+        return;
+      }
+    }
     if (GetSystemMetrics(SM_REMOTESESSION) != 0) {
       std::cerr << "DISPLAY_MATCH skipped=remote_session\n";
       return;
@@ -378,6 +500,7 @@ class SessionDisplay {
       }
       if (primary_.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) break;
     }
+    monitor_id_ = monitor_id(primary_.DeviceName);
     if (!current(original_)) {
       std::cerr << "DISPLAY_MATCH failed=current_mode\n";
       return;
@@ -389,7 +512,6 @@ class SessionDisplay {
 
     const DisplaySize target{request->width, request->height};
     DisplaySize effective_size = size(original_);
-    bool mode_changed = false;
 
     if (size(original_) != target) {
       std::optional<DisplaySize> best;
@@ -415,7 +537,7 @@ class SessionDisplay {
       if (!best) {
         std::cerr << "DISPLAY_MATCH skipped=no_matching_mode\n";
       } else if (best != size(original_)) {
-        write_restore_file();
+        if (!write_restore_file(*best)) return;
         DEVMODEW change = original_;
         change.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
         change.dmPelsWidth = best->first;
@@ -426,12 +548,11 @@ class SessionDisplay {
           if (result == DISP_CHANGE_SUCCESSFUL)
             result = ChangeDisplaySettingsExW(primary_.DeviceName, &change, nullptr, CDS_FULLSCREEN, nullptr);
           if (result != DISP_CHANGE_FAILED || attempt == 4) break;
-          Sleep(250);
+          Sleep(25u << attempt);
         }
         if (result == DISP_CHANGE_SUCCESSFUL) {
           applied_ = best;
           effective_size = *best;
-          mode_changed = true;
           std::cout << "DISPLAY_MATCH applied=" << best->first << 'x' << best->second << '\n';
           detail::wait_for_display_settle(*best);
         } else {
@@ -450,9 +571,15 @@ class SessionDisplay {
                                                    dpi_info.minScaleRel, dpi_info.maxScaleRel)) {
           const int cur_pct = dpi_percent_for_rel(dpi_info.minScaleRel, dpi_info.curScaleRel);
           const int want_pct = dpi_percent_for_rel(dpi_info.minScaleRel, *target_rel);
-          if (!original_dpi_percent_) original_dpi_percent_ = cur_pct;
+          if (!original_dpi_percent_) {
+            if (applied_) {
+              std::cerr << "DISPLAY_DPI_MATCH skipped=original_scale_unknown\n";
+              return;
+            }
+            original_dpi_percent_ = cur_pct;
+          }
           if (*target_rel != dpi_info.curScaleRel) {
-            if (!mode_changed) write_restore_file();
+            if (!write_restore_file(effective_size, want_pct)) return;
             LONG rc = detail::set_dpi_scale_rel(system_host_, *target_rel);
             if (rc == ERROR_SUCCESS) {
               applied_dpi_percent_ = want_pct;
@@ -460,7 +587,7 @@ class SessionDisplay {
               const int lh = int(std::lround(double(effective_size.second) * 100.0 / want_pct));
               std::cout << "DISPLAY_DPI_MATCH applied=" << want_pct << "% from=" << cur_pct
                         << "% viewer_dpi=" << request->dpi_percent << "% logical=" << lw << 'x' << lh << '\n';
-              Sleep(150);
+              detail::wait_for_dpi(system_host_, want_pct);
             } else {
               std::cerr << "DISPLAY_DPI_MATCH failed code=" << rc << " want=" << want_pct << "%\n";
             }
@@ -473,45 +600,29 @@ class SessionDisplay {
         std::cerr << "DISPLAY_DPI_MATCH skipped=query_failed\n";
       }
     }
+  }
 
-    if (!applied_ && !applied_dpi_percent_) {
-      clear_restore_file();
-    }
+  bool can_reuse() const {
+    if ((!applied_ && !applied_dpi_percent_) || GetSystemMetrics(SM_REMOTESESSION) != 0 ||
+        GetSystemMetrics(SM_CMONITORS) != 1) return false;
+    DEVMODEW mode{};
+    if (!validate_display(primary_.DeviceName, monitor_id_, mode) || size(mode) != applied_.value_or(size(original_)) ||
+        mode.dmDisplayOrientation != original_.dmDisplayOrientation) return false;
+    if (!applied_dpi_percent_) return true;
+    detail::DisplayConfigSourceDpiScaleGet info{};
+    return detail::query_dpi_scale(system_host_, info) &&
+           dpi_percent_for_rel(info.minScaleRel, info.curScaleRel) == *applied_dpi_percent_;
   }
 
   ~SessionDisplay() {
-    if (!applied_ && !applied_dpi_percent_) return;
-    if (applied_) {
-      DEVMODEW now{};
-      if (!current(now) || size(now) != applied_ || now.dmDisplayOrientation != original_.dmDisplayOrientation) {
-        std::cerr << "DISPLAY_RESTORE skipped=display_changed\n";
-      } else {
-        auto result = ChangeDisplaySettingsExW(primary_.DeviceName, &original_, nullptr, 0, nullptr);
-        if (result != DISP_CHANGE_SUCCESSFUL)
-          std::cerr << "DISPLAY_RESTORE failed code=" << result << '\n';
-        else {
-          std::cout << "DISPLAY_RESTORE ok\n";
-          detail::wait_for_display_settle(size(original_));
-        }
-      }
+    if (!applied_ && !applied_dpi_percent_ && !record_written_) return;
+    if (!restore_verified(primary_.DeviceName, monitor_id_, original_, original_dpi_percent_.value_or(0),
+                          system_host_, applied_.value_or(size(original_)), applied_dpi_percent_.value_or(0))) {
+      std::cerr << "DISPLAY_RESTORE deferred=unverified\n";
+      return;
     }
-    if (applied_dpi_percent_ && original_dpi_percent_) {
-      detail::DisplayConfigSourceDpiScaleGet dpi_info{};
-      if (detail::query_dpi_scale(system_host_, dpi_info)) {
-        if (auto orig_rel = rel_for_dpi_percent(dpi_info.minScaleRel, dpi_info.maxScaleRel, *original_dpi_percent_)) {
-          if (*orig_rel != dpi_info.curScaleRel) {
-            LONG rc = detail::set_dpi_scale_rel(system_host_, *orig_rel);
-            if (rc != ERROR_SUCCESS)
-              std::cerr << "DISPLAY_DPI_RESTORE failed code=" << rc << '\n';
-            else
-              std::cout << "DISPLAY_DPI_RESTORE ok=" << *original_dpi_percent_ << "%\n";
-          }
-        }
-      } else {
-        std::cerr << "DISPLAY_DPI_RESTORE skipped=query_failed\n";
-      }
-    }
-    clear_restore_file();
+    if (record_written_) clear_restore_file(restore_file_);
+    std::cout << "DISPLAY_RESTORE ok\n";
   }
 };
 }

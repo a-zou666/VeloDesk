@@ -1,6 +1,9 @@
 package dev.rdpplus.client
 
-import java.util.concurrent.CountDownLatch
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 
@@ -17,20 +20,30 @@ internal object SessionTeardown {
     /** Bounded wait: a stuck WebRTC worker thread must not turn teardown into an ANR. */
     const val PEER_TIMEOUT_MS = 1500L
 
-    /** Runs [close] then [dispose] on [native] and waits for both; false means the wait expired. */
-    fun releasePeer(native: Executor, close: () -> Unit, dispose: () -> Unit, timeoutMs: Long = PEER_TIMEOUT_MS): Boolean {
-        val finished = CountDownLatch(1)
-        try {
-            native.execute {
-                try { close() } catch (_: Exception) {}
-                try { dispose() } catch (_: Exception) {}
-                finished.countDown()
-            }
-        } catch (_: Exception) {
-            return false
-        }
-        return try { finished.await(timeoutMs, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt(); false
-        }
+    /** The worker owns the entire chain. A timeout or interruption cannot race its tail. */
+    fun enqueue(native: Executor, close: () -> Unit, dispose: () -> Unit,
+                afterDispose: () -> Unit, closeFailure: (Exception) -> Unit): CompletableFuture<Void> =
+        CompletableFuture.runAsync({
+            try { close() } catch (error: Exception) { closeFailure(error) }
+            dispose()
+            afterDispose()
+        }, native)
+
+    /** Bounded synchronous observer for callers that need to wait. Never cancel the worker. */
+    fun releasePeer(native: Executor, close: () -> Unit, dispose: () -> Unit, timeoutMs: Long = PEER_TIMEOUT_MS,
+                    afterDispose: () -> Unit = {}): Boolean = try {
+        enqueue(native, close, dispose, afterDispose) { error ->
+            java.util.logging.Logger.getLogger("SessionTeardown").warning("Peer close failed: " + error.javaClass.simpleName)
+        }.get(timeoutMs, TimeUnit.MILLISECONDS)
+        true
+    } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+        false
+    } catch (_: TimeoutException) {
+        false
+    } catch (_: RejectedExecutionException) {
+        false
+    } catch (error: ExecutionException) {
+        throw IllegalStateException("Peer disposal failed", error.cause)
     }
 }

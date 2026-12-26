@@ -1,11 +1,14 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstdlib>
 #include <cstdio>
 #include <cstdint>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace rdpplus::rdpt {
@@ -16,6 +19,7 @@ namespace rdpplus::rdpt {
 // PING and PONG carry the sender's clock in microseconds (u32, wraps; only differences count).
 //   client -> host  "rdpt-start"   once a PONG proved the path, host starts the stream
 //   client -> host  "rdpt-active"  first RDPT frame submitted to the renderer
+//   host   -> client "rdpt-idle <epoch> <final_frame>" / "rdpt-live <epoch>" when idle + decack
 //   either way      "rdpt-stop <reason>" ends the RDPT stream
 // The relay is mandatory. Both ends bind the same relay and keep the selected relay endpoint for
 // the whole RDPT session. No direct candidates or second-network advertisements are exchanged.
@@ -30,10 +34,101 @@ struct Offer {
   bool rfi = false;
   bool prio = false, t1 = false, deliv = false, swfec = false, hevc = false;
   std::array<uint8_t, 16> relay_token{};
-  std::vector<Candidate> relays;  // at most 2 endpoints of the configured relay
+  std::vector<Candidate> relays;  // v1 may list two addresses. Only the first is used.
+  bool idle = false, decack = false, pack = false, swrs = false, fast = false;
 };
 constexpr size_t max_relay_candidates = 2;
-struct Answer { bool rfi = false; bool prio = false, t1 = false, deliv = false, swfec = false, hevc = false; };
+struct Answer {
+  bool rfi = false, prio = false, t1 = false, deliv = false, swfec = false, hevc = false;
+  bool idle = false, decack = false, pack = false, swrs = false, fast = false;
+};
+
+// Parsed messages always start with all optional bits off, including on a new
+// local build. Apply local defaults only when constructing our own capabilities.
+inline bool feature_enabled(const char* name) {
+  const char* value = std::getenv(name);
+  return !value || std::string_view(value) != "0";
+}
+template<class Caps> inline void apply_feature_defaults(Caps& local) {
+  local.decack = true;
+  local.idle = feature_enabled("RDPPLUS_RDPT_STATIC_IDLE");
+  local.pack = feature_enabled("RDPPLUS_RDPT_PACK");
+  local.swrs = local.swfec && feature_enabled("RDPPLUS_RDPT_SWRS");
+  local.fast = true;
+}
+inline Answer negotiate_features(const Offer& offer, const Answer& local) {
+  Answer a;
+  a.rfi = offer.rfi && local.rfi;
+  a.prio = offer.prio && local.prio;
+  a.t1 = offer.t1 && local.t1;
+  a.deliv = offer.deliv && local.deliv;
+  a.swfec = offer.swfec && local.swfec;
+  a.hevc = offer.hevc && local.hevc;
+  a.decack = offer.decack && local.decack;
+  a.idle = a.decack && offer.idle && local.idle;
+  a.pack = offer.pack && local.pack;
+  a.swrs = a.swfec && offer.swrs && local.swrs;
+  a.fast = offer.fast && local.fast;
+  return a;
+}
+template<class Caps> inline std::string capability_lines(const Caps& c) {
+  std::string s;
+  if (c.rfi) s += "rfi 1\n";
+  if (c.prio) s += "prio 1\n";
+  if (c.t1) s += "t1 1\n";
+  if (c.deliv) s += "deliv 1\n";
+  if (c.swfec) s += "swfec 1\n";
+  if (c.hevc) s += "hevc 1\n";
+  if (c.idle && c.decack) s += "idle 1\n";
+  if (c.decack) s += "decack 1\n";
+  if (c.pack) s += "pack 1\n";
+  if (c.swrs && c.swfec) s += "swrs 1\n";
+  if (c.fast) s += "fast 1\n";
+  return s;
+}
+template<class Caps> inline void parse_capability(Caps& c, const std::string& line) {
+  if (line == "rfi 1") c.rfi = true;
+  else if (line == "prio 1") c.prio = true;
+  else if (line == "t1 1") c.t1 = true;
+  else if (line == "deliv 1") c.deliv = true;
+  else if (line == "swfec 1") c.swfec = true;
+  else if (line == "hevc 1") c.hevc = true;
+  else if (line == "idle 1") c.idle = true;
+  else if (line == "decack 1") c.decack = true;
+  else if (line == "pack 1") c.pack = true;
+  else if (line == "swrs 1") c.swrs = true;
+  else if (line == "fast 1") c.fast = true;
+}
+template<class Caps> inline bool valid_capabilities(const Caps& c) {
+  return (!c.idle || c.decack) && (!c.swrs || c.swfec);
+}
+
+struct IdleMessage { uint32_t epoch, final_frame; };
+inline std::string encode_idle(uint32_t epoch, uint32_t final_frame) {
+  return "rdpt-idle " + std::to_string(epoch) + " " + std::to_string(final_frame);
+}
+inline std::string encode_live(uint32_t epoch) { return "rdpt-live " + std::to_string(epoch); }
+inline std::optional<uint32_t> control_u32(std::string_view value) {
+  if (value.empty() || value.size() > 10) return std::nullopt;
+  uint32_t v = 0;
+  const auto end = value.data() + value.size();
+  auto result = std::from_chars(value.data(), end, v);
+  if (result.ec != std::errc{} || result.ptr != end) return std::nullopt;
+  return v;
+}
+inline std::optional<IdleMessage> decode_idle(std::string_view text) {
+  if (!text.starts_with("rdpt-idle ")) return std::nullopt;
+  text.remove_prefix(10);
+  const auto space = text.find(' ');
+  if (space == text.npos) return std::nullopt;
+  auto epoch = control_u32(text.substr(0, space)), frame = control_u32(text.substr(space + 1));
+  if (!epoch || !frame) return std::nullopt;
+  return IdleMessage{*epoch, *frame};
+}
+inline std::optional<uint32_t> decode_live(std::string_view text) {
+  if (!text.starts_with("rdpt-live ")) return std::nullopt;
+  return control_u32(text.substr(10));
+}
 
 inline std::string to_hex(const uint8_t* p, size_t n) {
   static const char* digits = "0123456789abcdef";
@@ -87,18 +182,14 @@ inline std::string relay_candidate_lines(const std::vector<Candidate>& cs) {
 inline std::string encode_offer(const Offer& o) {
   std::string s = "rdpt-offer 1\nkey " + to_hex(o.key.data(), o.key.size()) + "\nsession " + std::to_string(o.session) + "\n";
   s += "relay " + to_hex(o.relay_token.data(), o.relay_token.size()) + "\n" + relay_candidate_lines(o.relays);
-  if (o.rfi) s += "rfi 1\n";
-  if (o.prio) s += "prio 1\n"; if (o.t1) s += "t1 1\n"; if (o.deliv) s += "deliv 1\n"; if (o.swfec) s += "swfec 1\n"; if (o.hevc) s += "hevc 1\n";
-  return s;
+  return s + capability_lines(o);
 }
 inline std::string encode_answer(bool rfi = true) {
   return "rdpt-answer 1\nrelay 1\n" + std::string(rfi ? "rfi 1\n" : "");
 }
 inline std::string encode_answer(const Answer& a) {
   std::string s = "rdpt-answer 1\nrelay 1\n";
-  if (a.rfi) s += "rfi 1\n";
-  if (a.prio) s += "prio 1\n"; if (a.t1) s += "t1 1\n"; if (a.deliv) s += "deliv 1\n"; if (a.swfec) s += "swfec 1\n"; if (a.hevc) s += "hevc 1\n";
-  return s;
+  return s + capability_lines(a);
 }
 
 // Control text is "kind ...\nbody"; kind is the first word of the first line.
@@ -122,21 +213,27 @@ inline std::optional<Offer> decode_offer(const std::string& text) {
   Offer o; bool key = false, session = false, relay = false;
   while (std::getline(in, line)) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
-    if (line.rfind("key ", 0) == 0) { auto k = from_hex(line.substr(4)); if (!k || k->size() != 32) return std::nullopt; std::copy(k->begin(), k->end(), o.key.begin()); key = true; }
+    if (line.rfind("key ", 0) == 0) { auto k = from_hex(line.substr(4)); if (key || !k || k->size() != 32) return std::nullopt; std::copy(k->begin(), k->end(), o.key.begin()); key = true; }
     else if (line.rfind("session ", 0) == 0) {
       const auto v = line.substr(8); uint32_t value = 0;
       const auto result = std::from_chars(v.data(), v.data() + v.size(), value);
-      if (result.ec != std::errc{} || result.ptr != v.data() + v.size() || value == 0) return std::nullopt;
+      if (session || result.ec != std::errc{} || result.ptr != v.data() + v.size() || value == 0) return std::nullopt;
       o.session = value; session = true;
     }
-    else if (line.rfind("relay ", 0) == 0) { auto t = from_hex(line.substr(6)); if (t && t->size() == 16) { std::copy(t->begin(), t->end(), o.relay_token.begin()); relay = true; } }
-    else if (line.rfind("rcand ", 0) == 0) { if (auto c = parse_candidate(line.substr(6)); c && o.relays.size() < max_relay_candidates) o.relays.push_back(*c); }
-    else if (line == "rfi 1") { o.rfi = true; }
-    else if (line == "prio 1") o.prio = true; else if (line == "t1 1") o.t1 = true;
-    else if (line == "deliv 1") o.deliv = true; else if (line == "swfec 1") o.swfec = true; else if (line == "hevc 1") o.hevc = true;
+    else if (line.rfind("relay ", 0) == 0) {
+      auto t = from_hex(line.substr(6));
+      if (relay || !t || t->size() != 16) return std::nullopt;
+      std::copy(t->begin(), t->end(), o.relay_token.begin());
+      relay = true;
+    } else if (line.rfind("rcand ", 0) == 0) {
+      auto c = parse_candidate(line.substr(6));
+      if (!c) return std::nullopt;
+      if (o.relays.size() < max_relay_candidates) o.relays.push_back(*c);
+    }
     else if (line.rfind("cand ", 0) == 0) return std::nullopt;
+    else parse_capability(o, line);
   }
-  if (!key || !session || !relay || o.relays.empty()) return std::nullopt;
+  if (!key || !session || !relay || o.relays.empty() || !valid_capabilities(o)) return std::nullopt;
   return o;
 }
 inline std::optional<Answer> decode_answer(const std::string& text) {
@@ -148,11 +245,9 @@ inline std::optional<Answer> decode_answer(const std::string& text) {
   while (std::getline(in, line)) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line == "relay 1") relay = true;
-    else if (line == "rfi 1") a.rfi = true;
-    else if (line == "prio 1") a.prio = true; else if (line == "t1 1") a.t1 = true;
-    else if (line == "deliv 1") a.deliv = true; else if (line == "swfec 1") a.swfec = true; else if (line == "hevc 1") a.hevc = true;
     else if (line.rfind("cand ", 0) == 0 || line.rfind("rcand ", 0) == 0) return std::nullopt;
+    else parse_capability(a, line);
   }
-  return relay ? std::optional<Answer>(a) : std::nullopt;
+  return relay && valid_capabilities(a) ? std::optional<Answer>(a) : std::nullopt;
 }
 }  // namespace rdpplus::rdpt

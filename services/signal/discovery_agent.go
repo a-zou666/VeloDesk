@@ -51,7 +51,13 @@ type discoveryAgent struct {
 	profilePath, directory string
 	current                func() (link, room string)
 	roomLost               func()
-	retry                  time.Duration // first retry delay after a transient failure (tests shorten it)
+	// Service enrollment never binds, logs in, or writes a desktop profile.
+	hostCredential                                   string
+	onPublished                                      func() error
+	retry                                            time.Duration // first retry delay after a transient failure (tests shorten it)
+	cachedLink, cachedCode, cachedGuest, cachedOwner string
+	cachedBoxes                                      map[string]string
+	cachedGrantKeys                                  map[string]string
 }
 
 // wait sleeps for a retry delay that doubles up to 30 s; false when ctx ended.
@@ -103,43 +109,80 @@ func (a *discoveryAgent) run(ctx context.Context) error {
 		a.profile.Revision = bound.Revision
 		return saveProfile(a.profilePath, a.profile)
 	}
-	if e := bind(); e != nil {
-		if ctx.Err() != nil {
-			return nil
+	if a.hostCredential == "" {
+		if e := bind(); e != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return e
 		}
-		return e
+	}
+	publishToken, authVersion := a.profile.DeviceToken, 0
+	if a.hostCredential != "" {
+		publishToken, authVersion = a.hostCredential, 2
 	}
 	var code, salt, gkey string
+	var e error
 	var expires int64
 	grantKeys := map[string]string{}
 	failures := 0
 	for {
+		if ctx.Err() != nil {
+			return nil
+		}
 		link, room := a.current()
 		if code == "" || time.Now().Unix() >= expires {
 			code = digits(6)
 			salt = tokenHash(secret())
-			gkey, _ = guestKey(code, salt)
+			gkey, e = guestKey(code, salt)
+			if e != nil {
+				return e
+			}
 			expires = time.Now().Add(10 * time.Minute).Unix()
 		}
-		guest, e := sealBox(gkey, link)
-		if e != nil {
-			return e
-		}
-		owner := ""
-		if a.profile.Vault != "" {
-			owner, e = sealBox(a.profile.Vault, link)
+		if link != a.cachedLink || code != a.cachedCode || a.cachedGuest == "" {
+			a.cachedGuest, e = sealBox(gkey, link)
 			if e != nil {
 				return e
 			}
-		}
-		boxes := map[string]string{}
-		for id, key := range grantKeys {
-			box, e := sealBox(key, link)
-			if e != nil {
-				return e
+			a.cachedOwner = ""
+			if a.profile.Vault != "" {
+				a.cachedOwner, e = sealBox(a.profile.Vault, link)
+				if e != nil {
+					return e
+				}
 			}
-			boxes[id] = box
+			a.cachedLink = link
+			a.cachedCode = code
+			a.cachedGrantKeys = nil
+			a.cachedBoxes = nil
 		}
+		boxes := a.cachedBoxes
+		grantSetChanged := boxes == nil || len(a.cachedGrantKeys) != len(grantKeys)
+		if !grantSetChanged {
+			for id, key := range grantKeys {
+				if a.cachedGrantKeys[id] != key {
+					grantSetChanged = true
+					break
+				}
+			}
+		}
+		if grantSetChanged {
+			boxes = map[string]string{}
+			for id, key := range grantKeys {
+				box, sealErr := sealBox(key, link)
+				if sealErr != nil {
+					return sealErr
+				}
+				boxes[id] = box
+			}
+			a.cachedBoxes = boxes
+			a.cachedGrantKeys = map[string]string{}
+			for id, key := range grantKeys {
+				a.cachedGrantKeys[id] = key
+			}
+		}
+		guest, owner := a.cachedGuest, a.cachedOwner
 		var state struct {
 			Revision int64 `json:"revision"`
 			Used     bool  `json:"used"`
@@ -148,7 +191,7 @@ func (a *discoveryAgent) run(ctx context.Context) error {
 				Key string `json:"key"`
 			} `json:"grants"`
 		}
-		if e = registryCall(a.remote, a.profile.DeviceToken, registryRequest{Action: "publish", Device: a.profile.Device, Revision: a.profile.Revision, Box: owner, GuestBox: guest, Salt: salt, Proof: tokenHash(salt + code), CodeUntil: expires, Room: room, GrantBoxes: boxes}, &state); e != nil {
+		if e = registryCall(a.remote, publishToken, registryRequest{Action: "publish", AuthVersion: authVersion, Device: a.profile.Device, Revision: a.profile.Revision, Box: owner, GuestBox: guest, Salt: salt, Proof: tokenHash(salt + code), CodeUntil: expires, Room: room, GrantBoxes: boxes}, &state); e != nil {
 			if credentialRejected(e) {
 				return e
 			}
@@ -162,6 +205,9 @@ func (a *discoveryAgent) run(ctx context.Context) error {
 				}
 				if !a.wait(ctx, failures) {
 					return nil
+				}
+				if a.hostCredential != "" {
+					continue
 				}
 				if e = bind(); e != nil {
 					if ctx.Err() != nil {
@@ -181,15 +227,23 @@ func (a *discoveryAgent) run(ctx context.Context) error {
 		for _, g := range state.Grants {
 			grantKeys[g.ID] = g.Key
 		}
-		endpoint, _ := url.Parse(a.remote.config.Server)
-		qr := "rdpplus://device?" + url.Values{"host": {endpoint.Hostname()}, "port": {endpoint.Port()}, "pin": {a.remote.config.Pin}, "device": {a.profile.Device}, "code": {code}}.Encode()
-		info, _ := json.Marshal(map[string]any{"device": a.profile.Device, "code": code, "expires": expires, "qr": qr, "name": a.profile.Name})
-		path := filepath.Join(a.directory, "sharing.json")
-		if e = os.WriteFile(path+".new", info, 0600); e != nil {
-			return e
+		if a.onPublished != nil {
+			if e = a.onPublished(); e != nil {
+				return e
+			}
+			a.onPublished = nil
 		}
-		if e = replacePrivateFile(path+".new", path); e != nil {
-			return e
+		if a.hostCredential == "" {
+			endpoint, _ := url.Parse(a.remote.config.Server)
+			qr := "rdpplus://device?" + url.Values{"host": {endpoint.Hostname()}, "port": {endpoint.Port()}, "pin": {a.remote.config.Pin}, "device": {a.profile.Device}, "code": {code}}.Encode()
+			info, _ := json.Marshal(map[string]any{"device": a.profile.Device, "code": code, "expires": expires, "qr": qr, "name": a.profile.Name})
+			path := filepath.Join(a.directory, "sharing.json")
+			if e = os.WriteFile(path+".new", info, 0600); e != nil {
+				return e
+			}
+			if e = replacePrivateFile(path+".new", path); e != nil {
+				return e
+			}
 		}
 		if state.Used {
 			code = ""

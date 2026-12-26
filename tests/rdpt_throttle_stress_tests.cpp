@@ -5,6 +5,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <mmsystem.h>
+#include <process.h>
 #include <mfapi.h>
 
 #include <algorithm>
@@ -43,6 +44,7 @@
   } while (0)
 
 using namespace rdpplus::rdpt;
+#include "rdpt_test_relay.hpp"
 
 namespace {
 
@@ -72,7 +74,7 @@ struct LinkProfile {
   int spike_ms = 0;
   int spike_every_ms = 0;
   int spike_dur_ms = 0;
-  unsigned loss_permille = 0;
+  unsigned loss_permille = 0, burst_packets = 0;
   bool blackout = false;
 };
 
@@ -106,6 +108,8 @@ class ShapedTestRelay {
     WSACleanup();
   }
 
+  WireAudit audit;
+  std::atomic<uint64_t> completed_bursts{}, backlog{};
   uint16_t port() const { return port_; }
 
   void profile(const LinkProfile& next) {
@@ -114,7 +118,7 @@ class ShapedTestRelay {
       reset_tokens_ = true;
     }
     if (next.max_queue_bytes == 0 && profile_.max_queue_bytes > 0) {
-      last_video_due_ = {};
+      reset_fifo_ = true;
     }
     profile_ = next;
   }
@@ -153,6 +157,7 @@ class ShapedTestRelay {
     uint64_t tx_win = 0;
     size_t queued_bytes = 0;
     uint32_t rng = 0x5a17c9e3u;
+    unsigned burst_left = 0, until_burst = 96;
     std::deque<Packet> queues[2];
 
     while (running_) {
@@ -160,6 +165,10 @@ class ShapedTestRelay {
       {
         std::lock_guard<std::mutex> lock(mutex_);
         p = profile_;
+        if (reset_fifo_) {
+          last_video_due_ = {};
+          reset_fifo_ = false;
+        }
         if (reset_tokens_) {
           tokens = double(p.burst_bytes);
           token_at = clock::now();
@@ -217,6 +226,7 @@ class ShapedTestRelay {
           if (role < 0 || !have_[1 - role]) continue;
         }
 
+        audit.observe(buf.data(), size_t(n));
         if (role == 0) {
           ingress_win += uint64_t(n);
           ingress_total_.fetch_add(uint64_t(n));
@@ -225,6 +235,17 @@ class ShapedTestRelay {
         if (p.blackout) {
           if (role == 0) dropped_video_.fetch_add(1);
           continue;
+        }
+        if (role == 0 && p.burst_packets) {
+          if (!burst_left && --until_burst == 0) {
+            burst_left = p.burst_packets;
+            until_burst = 140 + xorshift(rng) % 81;
+          }
+          if (burst_left) {
+            if (--burst_left == 0) ++completed_bursts;
+            ++dropped_video_;
+            continue;
+          }
         }
         if (role == 0 && p.loss_permille > 0 && (xorshift(rng) % 1000u) < p.loss_permille) {
           dropped_video_.fetch_add(1);
@@ -289,7 +310,8 @@ class ShapedTestRelay {
           const int sent = ::sendto(socket_, reinterpret_cast<const char*>(pkt.bytes.data()),
                                     int(pkt.bytes.size()), 0,
                                     reinterpret_cast<const sockaddr*>(&pkt.dest), sizeof(pkt.dest));
-          if (sent > 0 && q == 0) {
+          CHECK(sent == int(pkt.bytes.size()));
+          if (q == 0) {
             forwarded_video_.fetch_add(1);
             tx_win += uint64_t(sent);
             tx_total_.fetch_add(uint64_t(sent));
@@ -297,6 +319,7 @@ class ShapedTestRelay {
         }
       }
 
+      backlog = queued_bytes;
       const double win_s = std::chrono::duration<double>(now - report_at).count();
       if (win_s >= 1.0) {
         ingress_kbps_.store(double(ingress_win) * 8.0 / (win_s * 1000.0));
@@ -316,7 +339,7 @@ class ShapedTestRelay {
   std::thread thread_;
   std::mutex mutex_;
   LinkProfile profile_{};
-  bool reset_tokens_ = true;
+  bool reset_tokens_ = true, reset_fifo_ = false;
   std::chrono::steady_clock::time_point last_video_due_{};
   sockaddr_in ends_[2]{};
   RelayToken token_{};
@@ -327,7 +350,8 @@ class ShapedTestRelay {
 
 class StressSource : public webrtc::VideoSourceInterface<webrtc::VideoFrame> {
  public:
-  StressSource(int width, int height) {
+  StressSource(int width, int height, bool high_detail) {
+    uint32_t texture = 1;
     for (int k = 0; k < 10; ++k) {
       auto b = webrtc::I420Buffer::Create(width, height);
       uint8_t* y = b->MutableDataY();
@@ -340,6 +364,12 @@ class StressSource : public webrtc::VideoSourceInterface<webrtc::VideoFrame> {
           if (col >= 220 + k * 140 && col < 440 + k * 140 && row >= 260 && row < 1340) v = 20;
           if ((row >= 700 + (k * 35) % 240 && row < 760 + (k * 35) % 240) && col >= 120 && col < 2440) {
             v = ((col / 16 + k) & 1) ? 245 : 15;
+          }
+          // Give the 10 Mbps policer a changing patch of fine detail. The
+          // gradients alone compress below the cap even at NVENC's minimum QP.
+          if (high_detail && row < 256 && col < 384) {
+            texture = texture * 1664525u + 1013904223u;
+            v = 96 + int(texture >> 26);
           }
           dst[col] = uint8_t(v);
         }
@@ -372,7 +402,7 @@ class StressSource : public webrtc::VideoSourceInterface<webrtc::VideoFrame> {
 };
 
 struct Phase {
-  int seconds;
+  double seconds;
   LinkProfile link;
 };
 
@@ -386,6 +416,46 @@ LinkProfile make_profile(uint64_t rate_bps, size_t burst = 24 * 1024, size_t que
 }
 
 std::vector<Phase> build_phases(const std::string& scenario) {
+  const auto clean = make_profile(0);
+  if (scenario == "normal") return {{30, clean}};
+  if (scenario == "decoder") return {{15, clean}};
+  for (int pct : {1, 3, 5, 8, 15, 25, 30}) {
+    if (scenario == "loss_" + std::to_string(pct)) {
+      auto lossy = clean;
+      lossy.loss_permille = pct * 10;
+      lossy.jitter_ms = 3;
+      return {{3, clean}, {25, lossy}, {5, clean}};
+    }
+  }
+  for (unsigned n = 2; n <= 12; ++n) {
+    if (scenario == "burst_" + std::to_string(n)) {
+      auto burst = clean;
+      burst.burst_packets = n;
+      burst.jitter_ms = 4;
+      return {{3, clean}, {18, burst}, {6, clean}};
+    }
+  }
+  for (int kbps : {250, 1000, 3000, 10000}) {
+    if (scenario == "policer_" + std::to_string(kbps)) {
+      auto policer = make_profile(kbps * 1000, std::max(4096, kbps * 6));
+      return {{5, clean}, {30, policer}, {10, clean}};
+    }
+  }
+  for (int rtt : {100, 200, 300, 400, 500}) {
+    if (scenario == "bloat_" + std::to_string(rtt)) {
+      auto queued = make_profile(2'000'000, 16384, 250000);
+      queued.one_way_ms = rtt / 2;
+      queued.jitter_ms = 30;
+      return {{4, clean}, {15, queued}, {8, clean}};
+    }
+  }
+  for (int ms : {500, 2000, 5000}) {
+    if (scenario == "blackout_" + std::to_string(ms)) {
+      auto black = clean;
+      black.blackout = true;
+      return {{3, clean}, {ms / 1000., black}, {7, clean}};
+    }
+  }
   if (scenario == "rollercoaster") {
     return {
         {4, make_profile(12'000'000, 64 * 1024)},
@@ -453,11 +523,19 @@ std::string run_scenario(const std::string& scenario, bool locked_1080p) {
   using clock = std::chrono::steady_clock;
   const auto ps = build_phases(scenario);
   CHECK(!ps.empty());
-  const int total_dur_s = std::accumulate(ps.begin(), ps.end(), 0,
-                                          [](int sum, const Phase& p) { return sum + p.seconds; });
+  const auto duration = [](double seconds) { return std::chrono::milliseconds(std::llround(seconds * 1000)); };
+  const double total_dur_s = std::accumulate(ps.begin(), ps.end(), 0.0,
+                                          [](double sum, const Phase& p) { return sum + p.seconds; });
+  const bool blackout = scenario.starts_with("blackout");
+  const bool bloat = scenario.starts_with("bloat_");
+  const bool burst = scenario.starts_with("burst_");
+  const bool policer = scenario.starts_with("policer_");
+  const bool random = scenario.starts_with("loss_");
+  const bool normal = scenario == "normal";
+  locked_1080p = locked_1080p || normal || scenario == "decoder";
 
   ShapedTestRelay relay("pw");
-  relay.profile(make_profile(12'000'000, 256 * 1024));
+  relay.profile(make_profile(0));
 
   std::mutex msg_mutex;
   std::deque<std::string> inbox;
@@ -491,6 +569,9 @@ std::string run_scenario(const std::string& scenario, bool locked_1080p) {
     cur_h.store(fh);
     shown.fetch_add(1);
     if (!measuring.load()) return;
+    // Stall actual decoder callback processing for 90 ms every eight frames.
+    if (scenario == "decoder" && shown.load() % 8 == 0)
+      std::this_thread::sleep_for(std::chrono::milliseconds(90));
 
     std::lock_guard<std::mutex> lock(fm);
     if (have_prev_frame) {
@@ -516,11 +597,15 @@ std::string run_scenario(const std::string& scenario, bool locked_1080p) {
           std::chrono::duration_cast<std::chrono::milliseconds>(now - blackout_end_tp).count());
     }
   };
-  hooks.event = [](const std::string&) {};
+  hooks.event = [&](const std::string& event) {
+    if (event.starts_with("RDPT_STOP") || event.starts_with("RDPT_SUSPECT") ||
+        event.starts_with("RDPT_RECOVERED") || event.starts_with("RDPT_ANSWER"))
+      std::fprintf(stderr, "[%s] %s\n", scenario.c_str(), event.c_str());
+  };
 
   RdptViewer viewer({{{"127.0.0.1", relay.port()}}, "100:room:client", "pw"}, hooks);
   viewer.begin();
-  StressSource source(locked_1080p ? 1920 : 2560, locked_1080p ? 1080 : 1600);
+  StressSource source(locked_1080p ? 1920 : 2560, locked_1080p ? 1080 : 1600, scenario == "policer_10000");
   std::unique_ptr<RdptHost> host;
   bool start_wanted = false;
   int src_idx = 0;
@@ -535,9 +620,19 @@ std::string run_scenario(const std::string& scenario, bool locked_1080p) {
       const auto kind = control_kind(t);
       if (kind == "rdpt-offer") {
         auto offer = decode_offer(t);
-        CHECK(offer && offer->relays.size() == 1);
+        CHECK(!host && offer && offer->relays.size() == 1 && offer->relays.front().port == relay.port());
+        CHECK(offer->relays.front().ip == "127.0.0.1");
+        // NVENC LTR and disposable non-reference pictures are mutually
+        // exclusive. Negotiate a T1-only viewer for the decoder backlog case.
+        if (scenario == "decoder") {
+          CHECK(offer->t1);
+          offer->rfi = false;
+        }
+        relay.audit.attach(*offer);
         RdptRelaySetup setup{offer->relays, "100:room:host", "pw"};
-        host = std::make_unique<RdptHost>(*offer, &source, 60, 4'000'000, 12'000'000, setup);
+        // Start above even the 10 Mbps ceiling so the policer is exercised.
+        host = std::make_unique<RdptHost>(*offer, &source, 60, policer ? 12'000'000 : 4'000'000,
+                                          12'000'000, setup);
         host->set_lock_resolution(locked_1080p);
         CHECK(host->open());
       } else if (kind == "rdpt-start") {
@@ -575,7 +670,14 @@ std::string run_scenario(const std::string& scenario, bool locked_1080p) {
 
   auto start = clock::now();
   size_t phase_idx = 0;
-  auto phase_end = start + std::chrono::seconds(ps[0].seconds);
+  auto phase_end = start + duration(ps[0].seconds);
+  auto& audit = relay.audit;
+  auto key_base = audit.keys.load();
+  auto media_base = audit.media_bytes.load();
+  auto overhead_base = audit.rs_bytes + audit.sliding_bytes + audit.repair_bytes;
+  uint64_t peak_queue = 0, tail_bytes = 0;
+  int cap_samples = 0, cap_streak = 0;
+  bool tail_started = false;
   relay.profile(ps[0].link);
   {
     std::lock_guard<std::mutex> lock(fm);
@@ -603,7 +705,7 @@ std::string run_scenario(const std::string& scenario, bool locked_1080p) {
   double lifted_recovery_kbps = -1.0;
 
   auto flush_phase = [&](size_t idx, const clock::time_point& now) {
-    if (scenario != "rollercoaster") return;
+    CHECK(host && !host->failed() && !viewer.stopped() && host->peer() == "relay4");
     PhaseStats st;
     {
       std::lock_guard<std::mutex> lock(fm);
@@ -626,7 +728,7 @@ std::string run_scenario(const std::string& scenario, bool locked_1080p) {
     char pline[512];
     (void)now;
     std::snprintf(pline, sizeof pline,
-                  "PHASE idx=%zu link_kbps=%llu dur_s=%.0f avg_fps=%.2f stall_ms=%lld max_gap_ms=%lld "
+                  "PHASE idx=%zu link_kbps=%llu dur_s=%.1f avg_fps=%.2f stall_ms=%lld max_gap_ms=%lld "
                   "min_rate_kbps=%llu end_rate_kbps=%llu avg_in_kbps=%.1f avg_tx_kbps=%.1f "
                   "drop_pct=%.1f res=%dx%d res_changes=%d\n",
                   idx, (unsigned long long)(ps[idx].link.rate_bps / 1000), dur,
@@ -636,11 +738,49 @@ std::string run_scenario(const std::string& scenario, bool locked_1080p) {
                   double(p_in) * 8.0 / (dur * 1000.0), double(p_tx) * 8.0 / (dur * 1000.0),
                   drop_pct, cur_w.load(), cur_h.load(), st.res_changes);
     emit(pline);
+    const uint64_t data = audit.media_bytes - media_base;
+    const uint64_t overhead = audit.rs_bytes + audit.sliding_bytes + audit.repair_bytes - overhead_base;
+    const auto keys = audit.keys - key_base;
+    std::snprintf(pline, sizeof pline,
+        "BUDGET scenario=%s phase=%zu data=%llu overhead=%llu idrs=%u peak_queue=%llu "
+        "bursts=%llu longest_cap_s=%d tail_kbps=%.1f\n", scenario.c_str(), idx,
+        (unsigned long long)data, (unsigned long long)overhead, keys, (unsigned long long)peak_queue,
+        (unsigned long long)relay.completed_bursts.load(), cap_samples,
+        tail_started ? (relay.total_ingress_bytes() - tail_bytes) * 8.0 / 5000. : 0.);
+    emit(pline);
+    if (!ps[idx].link.blackout && (!p_shown || !data))
+      std::fprintf(stderr, "No progress in %s phase %zu, shown=%llu data=%llu viewer=%s\n",
+                   scenario.c_str(), idx, (unsigned long long)p_shown, (unsigned long long)data, viewer.sample().c_str());
+    if (!ps[idx].link.blackout) CHECK(p_shown > 0 && data > 0);
+    if (idx == 1 && (burst || random || policer || bloat)) {
+      CHECK(keys <= unsigned(1 + dur / 2)); // no continuous recovery IDRs
+      CHECK(overhead <= data); // all parity and retransmissions combined
+      if (burst) CHECK(relay.completed_bursts >= 3 && p_drop >= 3 * ps[idx].link.burst_packets && audit.sliding_bytes > 0);
+      if (random) CHECK(p_drop > 0 && cap_samples <= 2);
+      if (policer) {
+        const auto limit = ps[idx].link.rate_bps;
+        CHECK(p_drop > 0 && tail_started);
+        CHECK(end_rate >= limit * 0.65 && end_rate <= limit * 1.15);
+        CHECK((relay.total_ingress_bytes() - tail_bytes) * 8 <= limit * 5 * 1.15);
+        CHECK(overhead * 2 <= data);
+      }
+      if (bloat) CHECK(peak_queue > 0 && peak_queue <= ps[idx].link.max_queue_bytes);
+    }
+    if (ps[idx].link.blackout) CHECK(p_drop > 0);
+    if (idx == 2 && (blackout || bloat || policer || burst || random)) CHECK(p_shown >= 12);
+    if (normal) {
+      CHECK(p_drop == 0 && p_shown >= 45 * dur);
+      CHECK(audit.rs_bytes == 0 && audit.sliding_bytes == 0 && audit.keys == 1 && !audit.repair_bytes);
+    }
+    key_base = audit.keys.load();
+    media_base = audit.media_bytes.load();
+    overhead_base = audit.rs_bytes + audit.sliding_bytes + audit.repair_bytes;
+    tail_started = false;
   };
 
   auto next_frame = start;
   auto next_tick = start + std::chrono::seconds(1);
-  const auto end_tp = start + std::chrono::seconds(total_dur_s);
+  const auto end_tp = start + duration(total_dur_s);
   uint64_t sec_drop_start = prev_drop;
 
   while (clock::now() < end_tp) {
@@ -649,14 +789,28 @@ std::string run_scenario(const std::string& scenario, bool locked_1080p) {
       flush_phase(phase_idx, now);
       ++phase_idx;
       relay.profile(ps[phase_idx].link);
-      phase_end += std::chrono::seconds(ps[phase_idx].seconds);
-      if (scenario == "blackout" && phase_idx == 2) {
+      phase_end += duration(ps[phase_idx].seconds);
+      if (blackout && phase_idx == 2) {
         blackout_end_tp = now;
         wait_blackout_rec.store(true);
       }
     }
 
     service();
+    if (viewer.stopped() || !host || host->failed() || !host->locked())
+      std::fprintf(stderr, "INTERRUPTED scenario=%s phase=%zu host_failed=%d locked=%d reason=%s viewer=%s\n",
+                   scenario.c_str(), phase_idx, host && host->failed(), host && host->locked(),
+                   viewer.reason().c_str(), viewer.sample().c_str());
+    CHECK(!viewer.stopped() && host && !host->failed() && host->locked());
+    if (phase_idx == 1) {
+      peak_queue = std::max(peak_queue, relay.backlog.load());
+      if (!tail_started && phase_end - now <= std::chrono::seconds(5)) {
+        tail_bytes = relay.total_ingress_bytes();
+        tail_started = true;
+      }
+    }
+    if (bloat && phase_idx == 2 && phase_end - now < std::chrono::seconds(6))
+      CHECK(!relay.backlog && host->link().queued_bytes() < 256 * 1024);
     if (host) {
       const uint64_t r = host->rate_bps();
       min_rate_bps = std::min(min_rate_bps, r);
@@ -666,7 +820,8 @@ std::string run_scenario(const std::string& scenario, bool locked_1080p) {
 
     if (now >= next_frame) {
       source.push(src_idx++);
-      next_frame = now + std::chrono::milliseconds(33);
+      next_frame += std::chrono::microseconds(16667);
+      if (next_frame < now) next_frame = now + std::chrono::microseconds(16667);
     }
 
     const int64_t elapsed_ms =
@@ -689,6 +844,10 @@ std::string run_scenario(const std::string& scenario, bool locked_1080p) {
       }
       const uint64_t host_rate = host ? host->rate_bps() : 0;
       const std::string state = host ? host->rate_state() : "-";
+      if (phase_idx == 1) {
+        cap_streak = state == "policer_cap" ? cap_streak + 1 : 0;
+        cap_samples = std::max(cap_samples, cap_streak);
+      }
       char line[512];
       std::snprintf(line, sizeof line,
                     "[%s t=%llds] link_kbps=%llu host_rate_kbps=%llu state=%s in_kbps=%.1f "
@@ -717,11 +876,17 @@ std::string run_scenario(const std::string& scenario, bool locked_1080p) {
   CHECK(!viewer.stopped());
   CHECK(viewer.active());
   CHECK(shown.load() > 0);
-  if (scenario == "blackout") CHECK(blackout_rec_ms.load() >= 0);
+  if (blackout) CHECK(blackout_rec_ms.load() >= 0 && blackout_rec_ms.load() <= 2500);
   if (locked_1080p) {
     CHECK(cur_w.load() == 1920 && cur_h.load() == 1080);
   }
   const std::string sample = viewer.sample();
+  if (scenario == "decoder") {
+    const auto at = sample.find("t1_q_drops=");
+    std::printf("DECODER %s\n", sample.c_str());
+    CHECK(at != sample.npos && std::stoull(sample.substr(at + 11)) > 0);
+    CHECK(sample.find("decode_errors=0") != sample.npos && audit.keys == 1);
+  }
 
   int64_t stall_snap = 0, max_gap_snap = 0;
   int res_chg_snap = 0;
@@ -735,7 +900,7 @@ std::string run_scenario(const std::string& scenario, bool locked_1080p) {
 
   char summary[1024];
   std::snprintf(summary, sizeof summary,
-                "SUMMARY scenario=%s dur_s=%d shown=%llu avg_fps=%.2f stall_ms=%lld "
+                "SUMMARY scenario=%s dur_s=%.1f shown=%llu avg_fps=%.2f stall_ms=%lld "
                 "max_gap_ms=%lld res_changes=%d min_rate_kbps=%.0f final_rate_kbps=%.0f "
                 "lifted_recovery_kbps=%.0f blackout_rec_ms=%lld active=%d stopped=%d "
                 "relay_drop=%llu viewer=%s\n",
@@ -759,10 +924,12 @@ int main(int argc, char** argv) {
   std::string scenario = "all";
   bool locked_1080p = false;
   std::string report;
+  bool append_report = false;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--scenario" && i + 1 < argc) scenario = argv[++i];
     else if (arg == "--report" && i + 1 < argc) report = argv[++i];
+    else if (arg == "--append-report") append_report = true;
     else if (arg == "--locked-1080p") locked_1080p = true;
     else {
       std::fprintf(stderr, "Invalid or incomplete argument: %s\n", arg.c_str());
@@ -773,16 +940,51 @@ int main(int argc, char** argv) {
   if (!NvEncoder::available() && !MfH264Encoder::available()) {
     std::puts("RDPT_THROTTLE_STRESS skipped: no NVENC or MF H264");
     MFShutdown();
-    return 0;
+    return 2;
   }
-  const std::vector<std::string> names =
+  std::vector<std::string> names =
       scenario == "all"
           ? std::vector<std::string>{"rollercoaster", "bufferbloat", "random_loss", "sawtooth", "blackout"}
           : std::vector<std::string>{scenario};
+  if (scenario == "all") {
+    names.insert(names.end(), {"normal", "decoder"});
+    for (int pct : {1, 3, 5, 8, 15, 25, 30}) names.push_back("loss_" + std::to_string(pct));
+    for (int n = 2; n <= 12; ++n) names.push_back("burst_" + std::to_string(n));
+    for (int kbps : {250, 1000, 3000, 10000}) names.push_back("policer_" + std::to_string(kbps));
+    for (int ms : {100, 200, 300, 400, 500}) names.push_back("bloat_" + std::to_string(ms));
+    for (int ms : {500, 2000, 5000}) names.push_back("blackout_" + std::to_string(ms));
+  }
+  if (scenario == "all") {
+    // CHECK terminates a failed scenario immediately, even on a socket thread.
+    // Isolate scenarios so a single failure cannot hide later regressions.
+    CHECK(SUCCEEDED(MFShutdown()));
+    if (!report.empty()) {
+      std::ofstream reset(report, std::ios::binary);
+      CHECK(reset.good());
+    }
+    int failures = 0;
+    const auto quoted = std::string("\"") + argv[0] + "\"";
+    const auto output = std::string("\"") + report + "\"";
+    for (const auto& name : names) {
+      std::vector<const char*> args{quoted.c_str(), "--scenario", name.c_str()};
+      if (locked_1080p) args.push_back("--locked-1080p");
+      if (!report.empty()) args.insert(args.end(), {"--append-report", "--report", output.c_str()});
+      args.push_back(nullptr);
+      const auto status = _spawnv(_P_WAIT, argv[0], args.data());
+      if (status != 0) ++failures;
+      std::fprintf(stderr, "RESULT scenario=%s exit=%lld\n", name.c_str(), (long long)status);
+      if (!report.empty()) {
+        std::ofstream log(report, std::ios::app);
+        CHECK(log << "RESULT scenario=" << name << " exit=" << status << '\n');
+      }
+    }
+    std::printf("MATRIX scenarios=%zu failed=%d\n", names.size(), failures);
+    return failures == 0 ? 0 : 1;
+  }
   std::string full_output;
   for (const auto& name : names) full_output += run_scenario(name, locked_1080p);
   if (!report.empty()) {
-    std::ofstream f(report, std::ios::binary);
+    std::ofstream f(report, std::ios::binary | (append_report ? std::ios::app : std::ios::trunc));
     CHECK(bool(f));
     f << full_output;
   }

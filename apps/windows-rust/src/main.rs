@@ -3,6 +3,7 @@ mod backend;
 mod bridge;
 mod clipboard;
 mod diagnostics;
+mod host_status;
 mod keyboard;
 mod native;
 mod qa;
@@ -49,7 +50,7 @@ impl Drop for Instance {
     }
 }
 impl Instance {
-    fn acquire(name: &str) -> Result<Option<Self>> {
+    fn acquire(name: &str, wake_existing: bool) -> Result<Option<Self>> {
         unsafe {
             let wake_name: Vec<u16> = format!("{name}-Open\0").encode_utf16().collect();
             let mutex_name: Vec<u16> = format!("{name}\0").encode_utf16().collect();
@@ -59,7 +60,7 @@ impl Instance {
                 .map_err(|e| e.to_string())?;
             let wait = WaitForSingleObject(mutex, 0).0;
             if wait == 258 {
-                SetEvent(wake).map_err(|e| e.to_string())?;
+                if wake_existing { SetEvent(wake).map_err(|e| e.to_string())?; }
                 CloseHandle(wake).map_err(|e| e.to_string())?;
                 CloseHandle(mutex).map_err(|e| e.to_string())?;
                 return Ok(None);
@@ -84,12 +85,52 @@ enum Request {
     StartBackend,
     Shutdown,
     Action(Value,String),
+    Connect { payload: Value, key: String, target: String },
 }
 enum Reply {
     Refreshed(Option<String>,Result<state::Snapshot>),
     Shutdown(Result<()>),
     Action(String,String,Result<Value>),
+    Connected { key: String, target: String, result: Result<(viewer::Admission, Value)> },
 }
+fn connection_target(payload: &Value, snapshot: Option<&state::Snapshot>) -> Option<String> {
+    let device = payload["device"].as_str().unwrap_or_default();
+    let label = match payload["action"].as_str()? {
+        "owner-connect" => snapshot.and_then(|s| s.devices.as_ref())
+            .and_then(|devices| devices.iter().find(|d| d.id == device))
+            .map(|d| format!("{} ({})", d.name, state::group(&d.id)))
+            .unwrap_or_else(|| state::group(device)),
+        "saved" => snapshot.and_then(|s| s.status.saved.iter().find(|d| d.grant == payload["grant"]))
+            .map(|d| format!("{} ({})", d.name, state::group(&d.id)))
+            .unwrap_or_else(|| "已保存的设备".into()),
+        "resolve" => state::group(device),
+        "pair" => "配对设备".into(),
+        _ => return None,
+    };
+    Some(label)
+}
+
+fn connect(bridge: bridge::Bridge, payload: &Value) -> Result<(viewer::Admission, Value)> {
+    let info = if payload["action"] == "owner-connect" {
+        bridge.owner_connect(payload["device"].as_str().ok_or("缺少设备码")?)?
+    } else {
+        bridge.call(payload)?
+    };
+    Ok((viewer::Admission::new(bridge, &info)?, info))
+}
+
+#[test]
+fn connection_labels_use_the_request_device_even_without_a_directory_entry() {
+    let a = json!({"action":"owner-connect", "device":"123456"});
+    let b = json!({"action":"owner-connect", "device":"789012"});
+    let first = connection_target(&a, None);
+    let second = connection_target(&b, None);
+    assert_eq!(second.as_deref(), Some("789 012"));
+    assert_eq!(first.as_deref(), Some("123 456"));
+    assert_eq!(connection_target(&json!({"action":"saved","grant":"secret"}), None).as_deref(), Some("已保存的设备"));
+    assert_eq!(connection_target(&json!({"action":"prefs"}), None), None);
+}
+
 fn rows<T: 'static + Clone>(v: Vec<T>) -> ModelRc<T> {
     Rc::new(VecModel::from(v)).into()
 }
@@ -107,16 +148,22 @@ fn sync_rows<T:Clone+PartialEq+'static>(model:ModelRc<T>,desired:Vec<T>)->ModelR
 fn sync_busy(u:&Workbench,ops:&refresh::Operations) {
     use slint::Model;
     u.set_busy(ops.any());u.set_account_busy(ops.has("account"));u.set_server_busy(ops.has("configure"));u.set_share_busy(ops.has("share"));
-    u.set_refresh_busy(ops.has("refresh"));u.set_prefs_busy(ops.has("prefs"));u.set_connect_busy(ops.has("resolve")||ops.has("pair"));u.set_qr_busy(ops.has("qr"));u.set_diagnostics_busy(ops.has("diagnostics"));u.set_upload_diagnostics_busy(ops.has("upload-diagnostics"));
+    u.set_refresh_busy(ops.has("refresh"));u.set_prefs_busy(ops.has("prefs"));u.set_connect_busy(ops.has("resolve")||ops.has("pair")||ops.group("owner-connect"));u.set_qr_busy(ops.has("qr"));u.set_diagnostics_busy(ops.has("diagnostics"));u.set_upload_diagnostics_busy(ops.has("upload-diagnostics"));
     u.set_confirm_busy(ops.group("revoke")||ops.group("grant-revoke")||ops.group("forget")||ops.group("delete-device")||ops.has("revoke-all")||ops.has("account")||ops.has("share"));u.set_revoke_all_busy(ops.has("revoke-all"));
-    for(model,kind)in [(u.get_saved(),"saved"),(u.get_devices(),"owned"),(u.get_grants(),"revoke")] {
-        if let Some(v)=model.as_any().downcast_ref::<VecModel<DeviceRow>>() { for i in 0..v.row_count() {let mut row=v.row_data(i).expect("row");let target=if kind=="owned"{row.id.chars().filter(|c|c.is_ascii_digit()).collect::<String>()}else{row.grant.to_string()};let busy=ops.has(&refresh::key(kind,&target));if row.busy!=busy{row.busy=busy;v.set_row_data(i,row);}} }
+    for(model,kind)in [(u.get_saved(),"saved"),(u.get_devices(),"owner-connect"),(u.get_grants(),"revoke")] {
+        if let Some(v)=model.as_any().downcast_ref::<VecModel<DeviceRow>>() { for i in 0..v.row_count() {let mut row=v.row_data(i).expect("row");let target=if kind=="owner-connect"{row.id.chars().filter(|c|c.is_ascii_digit()).collect::<String>()}else{row.grant.to_string()};let busy=ops.has(&refresh::key(kind,&target));if row.busy!=busy{row.busy=busy;v.set_row_data(i,row);}} }
     }
 }
 fn apply(ui: &Workbench, s: &state::Snapshot, ctx: &mut Context) -> Result<()> {
-    if ctx.snapshot.as_ref()==Some(s)&&ui.get_ready()==s.status.configured&&!ui.get_backend_missing(){return Ok(());}
+    if ctx.snapshot.as_ref()==Some(s)&&ui.get_ready()==s.status.configured&&!ui.get_backend_missing()&&ui.get_unattended_enabled()==s.host.unattended_enabled{return Ok(());}
     let t = &s.status;
     ui.set_ready(t.configured);
+    ui.set_unattended_enabled(s.host.unattended_enabled);
+    ui.set_unattended_ready(s.host.unattended_ready);
+    ui.set_service_installed(s.host.service_installed);
+    ui.set_service_running(s.host.service_running);
+    ui.set_host_phase(s.host.host_phase.clone().into());
+    ui.set_host_error(s.host.host_error.clone().into());
     ui.set_server_url(t.server.clone().into());
     if ui.get_server_input().is_empty() && !t.server.is_empty() {
         ui.set_server_input(t.server.clone().into());
@@ -136,6 +183,8 @@ fn apply(ui: &Workbench, s: &state::Snapshot, ctx: &mut Context) -> Result<()> {
             "无法连接服务：尚未配置服务器".into()
         } else if !t.failure.is_empty() {
             t.failure.clone()
+        } else if !s.host.host_error.is_empty() {
+            format!("{} · {}", if t.username.is_empty() { "尚未登录" } else { &t.username }, s.host.host_error)
         } else if connected {
             let kind = match t.controller.as_ref().and_then(|v| v["kind"].as_str()) {
                 Some("android") => "Android",
@@ -353,6 +402,15 @@ fn error_log_path(default_name: &str) -> PathBuf {
     }
 }
 fn show_startup_error(message: &str, log: &Path) {
+    // Tray boot is unattended by definition. Keep the durable log and expose
+    // the error through the tray/status refresh instead of blocking a service
+    // process on a modal message box.
+    if std::env::var("RDPPLUS_TRAY_ONLY").ok().as_deref() == Some("1")
+        || std::env::args().any(|arg| arg == "--tray-only")
+    {
+        eprintln!("VeloDesk tray-only startup failure: {message} ({})", log.display());
+        return;
+    }
     // Automated runs set RDPPLUS_R1_ERROR and must never block on a dialog.
     if std::env::var_os("RDPPLUS_R1_ERROR").is_some() {
         return;
@@ -526,6 +584,8 @@ fn exercise(step: &mut usize, u: &Workbench, ctx: &Context) -> Result<bool> {
 }
 fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    let tray_only = args.iter().any(|arg| arg == "--tray-only")
+        || std::env::var("RDPPLUS_TRAY_ONLY").ok().as_deref() == Some("1");
     let arg = |k: &str| {
         args.iter()
             .position(|v| v == k)
@@ -543,7 +603,7 @@ fn run() -> Result<()> {
     let fixture_mode = fixture.is_some() || args.iter().any(|s| {
         ["--viewer-fixture", "--inspect-report", "--exercise-report", "--read-only-report", "--idle-capture", "--trust-check"].contains(&s.as_str())
     });
-    let Some(instance) = Instance::acquire(&native::instance_name(&root, fixture_mode)?)? else {
+    let Some(instance) = Instance::acquire(&native::instance_name(&root, fixture_mode)?, !tray_only)? else {
         return Ok(());
     };
     let fixture_file = PathBuf::from("tmp/r1b-fixture/window.json");
@@ -557,6 +617,7 @@ fn run() -> Result<()> {
         } else {
             None
         }),
+        tray_only,
     )?;
     let window_file = external.clone().unwrap_or_else(|| backend.window_file());
     let live = fixture.is_none();
@@ -648,19 +709,41 @@ fn run() -> Result<()> {
                 }
             }
             let mut cached:Option<state::Snapshot>=None;
+            let mut host_check_due = Instant::now();
             while let Ok(req) = rx.recv() {
                 let reply = match req {
-                    Request::Refresh(full,key) => {let result=bridge::Bridge::from_file(&window_file).and_then(|b|state::fetch_refresh(&b,cached.as_ref(),full));if let Ok(s)=&result{cached=Some(s.clone());}Reply::Refreshed(key,result)},
-                    Request::StartBackend => Reply::Refreshed(Some("refresh".into()),
-                        backend
-                            .start()
+                    Request::Refresh(full, key) => {
+                        // Background tray polls still revalidate the host every
+                        // 30 seconds without fetching device and grant lists.
+                        let verify = full || Instant::now() >= host_check_due;
+                        let result = bridge::Bridge::from_file(&window_file)
+                            .and_then(|b| state::fetch_refresh(&b, cached.as_ref(), full, verify));
+                        if let Ok(s) = &result {
+                            cached = Some(s.clone());
+                            if verify { host_check_due = Instant::now() + Duration::from_secs(30); }
+                        }
+                        Reply::Refreshed(key, result)
+                    }
+                    Request::StartBackend => {
+                        let result = backend.start()
                             .and_then(|_| bridge::Bridge::from_file(&window_file))
-                            .and_then(|b| state::fetch(&b)),
-                    ),
+                            .and_then(|b| state::fetch(&b));
+                        cached = result.as_ref().ok().cloned();
+                        Reply::Refreshed(Some("refresh".into()), result)
+                    }
                     Request::Shutdown => Reply::Shutdown(backend.shutdown()),
+                    Request::Connect { payload, key, target } => {
+                        let result = bridge::Bridge::from_file(&window_file)
+                            .and_then(|b| connect(b, &payload));
+                        Reply::Connected { key, target, result }
+                    }
                     Request::Action(v,key) => {
                         let a = v["action"].as_str().expect("action");
-                        let result=bridge::Bridge::from_file(&window_file).and_then(|b|if a=="rotate-code"{b.call(&json!({"action":"stop"})).and_then(|_|b.call(&json!({"action":"share","admin":v["admin"]})))}else{b.call(&v)});
+                        let result = bridge::Bridge::from_file(&window_file).and_then(|b| match a {
+                            "rotate-code" => b.call(&json!({"action":"stop"}))
+                                .and_then(|_|b.call(&json!({"action":"share","admin":v["admin"]}))),
+                            _ => b.call(&v),
+                        });
                         Reply::Action(a.into(),key,result)
                     }
                 };
@@ -697,7 +780,7 @@ fn run() -> Result<()> {
                 .as_ref()
                 .is_some_and(|items| items.iter().any(|d| d.id == id.as_str() && d.online))
             {
-                u.invoke_command("owned".into(), id);
+                u.invoke_command("owner-connect".into(), id);
             } else {
                 u.set_feedback("请输入这台设备的验证码，再连接。".into());
             }
@@ -788,6 +871,7 @@ fn run() -> Result<()> {
                 json!({"action":"configure","config":{"server":server,"pin":normalized_pin,"enrollmentToken":token}})
             },
             "share"=>json!({"action":"share","admin":u.get_admin()}),
+            "unattended-set"=>json!({"action":"unattended-set","enabled":param == "1"}),
             "prefs"=>json!({"action":"prefs","quality":quality_catalog()["tiers"][u.get_quality_index() as usize]["value"],"network":(["auto","fixed","cellular"][u.get_network_index() as usize])}),
             "clear-recent"=>json!({"action":"clear-recent"}),
             "grants"=>{if param.is_empty(){c.borrow_mut().selected_device=String::new();}u.set_grants(rows(vec![]));u.set_modal_text("正在读取授权…".into());u.set_modal("grants".into());json!({"action":a,"device":c.borrow().selected_device})},
@@ -796,23 +880,19 @@ fn run() -> Result<()> {
             "qr"=>{u.set_qr_image(slint::Image::default());u.set_modal("qr".into());u.set_modal_error("正在生成…".into());json!({"action":"qr"})},
             "resolve"=>json!({"action":"resolve","device":u.get_device_input().chars().filter(|c|c.is_ascii_digit()).collect::<String>(),"code":u.get_code_input().chars().filter(|c|c.is_ascii_digit()).collect::<String>(),"remember":u.get_remember()}),
             "saved"=>json!({"action":"saved","grant":param.as_str()}),
-            "owned"=>json!({"action":"owned","device":param.chars().filter(|c|c.is_ascii_digit()).collect::<String>()}),
+            "owned"|"owner-connect"=>json!({"action":"owner-connect","device":param.chars().filter(|c|c.is_ascii_digit()).collect::<String>()}),
             "stop"|"diagnostics"|"open-log"|"upload-diagnostics"=>json!({"action":a}),
             _=>{u.set_feedback("未识别的工作台操作".into());return;}
         };
-        if ["resolve","owned","saved","pair"].contains(&a) {
-            let context = c.borrow();
-            let target = context.snapshot.as_ref().and_then(|s| {
-                if a == "saved" {s.status.saved.iter().find(|v| v.grant == param.as_str()).map(|v| format!("{} ({})",v.name,state::group(&v.id)))}
-                else if a == "owned" {let id=param.chars().filter(|ch|ch.is_ascii_digit()).collect::<String>();s.devices.as_ref().and_then(|d|d.iter().find(|v|v.id==id)).map(|v|format!("{} ({})",v.name,state::group(&v.id)))}
-                else {None}
-            }).unwrap_or_else(||if a=="pair"{"配对设备".to_owned()}else{u.get_device_input().to_string()});
-            u.set_session_target(target.into());
-        }
         if !live {u.set_feedback("布局夹具：未发送到真实服务".into());return;}
         let actual=payload["action"].as_str().expect("action");let target=payload["device"].as_str().or_else(||payload["grant"].as_str()).unwrap_or("");
         let operation=refresh::key(actual,target);if !command_ops.borrow_mut().start(&operation){return;}
-        u.set_action_label(match payload["action"].as_str(){Some("login")=>"登录中…",Some("register")=>"注册中…",Some("logout")=>"正在退出登录…",Some("configure")=>"正在保存服务器配置…",_=>"正在处理…"}.into());sync_busy(&u,&command_ops.borrow());send.send(Request::Action(payload,operation)).expect("action worker");
+        u.set_action_label(match payload["action"].as_str(){Some("login")=>"登录中…",Some("register")=>"注册中…",Some("logout")=>"正在退出登录…",Some("configure")=>"正在保存服务器配置…",_=>"正在处理…"}.into());sync_busy(&u,&command_ops.borrow());
+        let request = match connection_target(&payload, c.borrow().snapshot.as_ref()) {
+            Some(target) => Request::Connect { payload, key: operation, target },
+            None => Request::Action(payload, operation),
+        };
+        send.send(request).expect("action worker");
     });
     let weak = ui.as_weak();
     tray.on_show_main(move || {
@@ -827,9 +907,12 @@ fn run() -> Result<()> {
     tray.on_stop_sharing(move || weak.unwrap().invoke_command("stop".into(), "".into()));
     let weak = ui.as_weak();
     let quit_tx = tx.clone();
+    let owns_backend = live && external.is_none();
     tray.on_quit_app(move || {
         let u = weak.unwrap();
-        if u.get_connected() {
+        // Owned children are checked by the worker. The last UI snapshot can
+        // still say "connected" after a crash or a failed backend restart.
+        if !owns_backend && u.get_connected() {
             u.set_modal_text("本机正在被控制，请先停止远程协助再退出。".into());
             u.set_modal_error("本机正在被控制，请先停止远程协助再退出。".into());
             u.set_modal("account".into());
@@ -847,9 +930,10 @@ fn run() -> Result<()> {
         weak.unwrap().hide().expect("hide workbench");
         slint::CloseRequestResponse::KeepWindowShown
     });
-    ui.show().map_err(|e| e.to_string())?;
+    if !tray_only {
+        ui.show().map_err(|e| e.to_string())?;
+    }
     let tick_sessions = sessions.clone();
-    let session_bridge_file = window_file.clone();
     let viewer_fixture = args.iter().any(|s| s == "--viewer-fixture");
     let mut viewer_launched = false;
     let timer = Timer::default();
@@ -875,6 +959,7 @@ fn run() -> Result<()> {
     let native_errors = Rc::new(RefCell::new(None));
     let tick_native_errors = native_errors.clone();
     let mut native_initialized = false;
+    let mut next_tray_status = Instant::now() + Duration::from_secs(5);
     let requested_size = (arg("--width"), arg("--height"));
     let whole_window = args.iter().any(|s| s == "--whole-window");
     let window_preferences = preferences.clone();
@@ -894,7 +979,7 @@ fn run() -> Result<()> {
     };
     timer.start(TimerMode::Repeated,Duration::from_millis(100),move||{
         let u=weak.unwrap();let tray=tray_weak.unwrap();
-            if !native_initialized{let result=(||->Result<()>{    native::decorate(&u)?;
+            if !native_initialized && u.window().is_visible() && u.window().with_winit_window(|_| ()).is_some(){let result=(||->Result<()>{    native::decorate(&u)?;
     if let (Some(w), Some(h)) = (&requested_size.0,&requested_size.1) {
         let w = w.parse::<u32>().map_err(|e| e.to_string())?;
         let h = h.parse::<u32>().map_err(|e| e.to_string())?;
@@ -907,18 +992,47 @@ fn run() -> Result<()> {
     }
 Ok(())})();if let Err(e)=result{*tick_native_errors.borrow_mut()=Some(e);slint::quit_event_loop().expect("native setup error");return;}native_initialized=true;}
         if start.elapsed()<Duration::from_millis(700){if let (Some(w),Some(h))=(&requested_size.0,&requested_size.1){let w=w.parse::<u32>().expect("fixture width");let h=h.parse::<u32>().expect("fixture height");u.window().with_winit_window(|window|{let _=window.request_inner_size(slint::winit_030::winit::dpi::PhysicalSize::new(w,h));});}}
-            if let Some(p)=native::placement(&u){window_preferences.borrow_mut().placement=Some(p);}
+            if native_initialized && u.window().is_visible() {if let Some(p)=native::placement(&u){window_preferences.borrow_mut().placement=Some(p);}}
             if last_saved.elapsed()>Duration::from_secs(1){window_preferences.borrow_mut().admin=u.get_admin();if let Err(e)=native::save(&tick_path,&window_preferences.borrow()){eprintln!("窗口偏好保存失败：{e}");}last_saved=Instant::now();}
 let size=u.window().size();let scale=u.window().scale_factor();u.set_compact(size.height as f32/scale<480.);u.set_wide(size.width as f32/scale>=880.);
         if unsafe{WaitForSingleObject(instance.wake,0)}.0==0 {u.show().expect("wake workbench");u.window().with_winit_window(|w|{w.set_minimized(false);w.focus_window();});}
         while let Ok(reply)=reply_rx.try_recv(){match reply {
-            Reply::Shutdown(Ok(()))=>{slint::quit_event_loop().expect("shutdown complete");},Reply::Shutdown(Err(e))=>{u.set_modal_error(e.into());},
+            Reply::Shutdown(Ok(()))=>{slint::quit_event_loop().expect("shutdown complete");},Reply::Shutdown(Err(e))=>{
+                sync_busy(&u, &tick_ops.borrow());
+                u.set_modal_text("无法退出 VeloDesk".into());
+                u.set_modal_error(e.into());
+                u.set_modal("account".into());
+                u.show().expect("show shutdown error");
+            },
             Reply::Refreshed(key,Ok(s))=>{tick_inflight.set(false);if let Some(k)=key{tick_ops.borrow_mut().finish(&k);}if let Err(e)=apply(&u,&s,&mut c.borrow_mut()){u.set_ready(false);u.set_status_text(e.into());}sync_busy(&u,&tick_ops.borrow());},
             Reply::Refreshed(key,Err(e))=>{tick_inflight.set(false);if let Some(k)=key{tick_ops.borrow_mut().finish(&k);}sync_busy(&u,&tick_ops.borrow());u.set_has_device(false);u.set_backend_missing(e.contains("未运行")||e.contains("读取本地接口"));u.set_my_device(e.clone().into());u.set_ready(false);u.set_status_text(format!("无法连接服务：{e}").into());u.set_devices_error(format!("刷新失败：{e}。列表保留上次同步结果，请重试。",).into());},
+            Reply::Connected { key, target, result } => {
+                tick_ops.borrow_mut().finish(&key);
+                sync_busy(&u,&tick_ops.borrow());
+                let session = result.and_then(|(admission, mut info)| {
+                    info["network"] = json!(["auto","fixed","cellular"][u.get_network_index().clamp(0,2) as usize]);
+                    let monitor = u.window().with_winit_window(|w| w.current_monitor()).flatten();
+                    let quality = quality_catalog()["tiers"][u.get_quality_index() as usize]["value"]
+                        .as_str().expect("tier").to_owned();
+                    session::Panel::new(admission, info, target, quality, false, monitor)
+                });
+                u.set_feedback_error(session.is_err());
+                match session {
+                    Ok(panel) => {
+                        tick_sessions.borrow_mut().push(panel);
+                        u.set_feedback("正在连接…".into());
+                    }
+                    Err(e) => {
+                        u.set_feedback(e.clone().into());
+                        u.set_modal_error(e.into());
+                    }
+                }
+            }
             Reply::Action(a,key,result)=>match result {
-                Err(e)=>{tick_ops.borrow_mut().finish(&key);sync_busy(&u,&tick_ops.borrow());u.set_feedback_error(true);let message=if a=="upload-diagnostics"{format!("已上传部分/失败: {e}")}else{e.clone()};u.set_feedback(message.into());u.set_modal_error(e.into());if a=="prefs"{let old=c.borrow().snapshot.clone();if let Some(s)=old{c.borrow_mut().snapshot=None;apply(&u,&s,&mut c.borrow_mut()).expect("restore known prefs");}}},
+                Err(e)=>{if a=="unattended-set" {
+                    if let Some(s)=&c.borrow().snapshot {u.set_unattended_enabled(s.host.unattended_enabled);}
+                }tick_ops.borrow_mut().finish(&key);sync_busy(&u,&tick_ops.borrow());u.set_feedback_error(true);let message=if a=="upload-diagnostics"{format!("已上传部分/失败: {e}")}else{e.clone()};u.set_feedback(message.into());u.set_modal_error(e.into());if a=="prefs"{let old=c.borrow().snapshot.clone();if let Some(s)=old{c.borrow_mut().snapshot=None;apply(&u,&s,&mut c.borrow_mut()).expect("restore known prefs");}}},
                 Ok(v)=>{
-                    if ["resolve","owned","saved","pair"].contains(&a.as_str()){tick_ops.borrow_mut().finish(&key);sync_busy(&u,&tick_ops.borrow());let mut info=v.clone();if info.is_object(){info["network"]=json!(["auto","fixed","cellular"][u.get_network_index().clamp(0,2) as usize]);}let target_monitor=u.window().with_winit_window(|w|w.current_monitor()).flatten();let result=bridge::Bridge::from_file(&session_bridge_file).and_then(|b|session::Panel::new(b,info,u.get_session_target().to_string(),quality_catalog()["tiers"][u.get_quality_index()as usize]["value"].as_str().expect("tier").to_owned(),false,target_monitor));match result{Ok(panel)=>{tick_sessions.borrow_mut().push(panel);u.set_feedback("正在连接…".into());},Err(e)=>{u.set_feedback_error(true);u.set_feedback(e.into());}}continue;}
                     let feedback=match a.as_str(){"upload-diagnostics"=>if v["ok"].as_bool()==Some(true){v["uploaded"].as_u64().map(|n|format!("已上传 {n} 条日志")).ok_or_else(||"上传响应缺少 uploaded 数量".to_owned())}else{Err(format!("已上传部分/失败: {}",v["error"].as_str().unwrap_or("服务未确认上传成功")))},"diagnostics"=>v["text"].as_str().ok_or_else(||"诊断缺少 text".to_owned()).and_then(|s|clipboard_win::set_clipboard_string(s).map_err(|_|"复制诊断失败".to_owned())).map(|_|"已复制诊断".to_owned()),"qr"=>qr(&v).map(|image|{u.set_qr_image(image);"二维码已生成".to_owned()}).map_err(|_|"二维码解析失败".to_owned()),"grants"=>{match serde_json::from_value::<Vec<state::Grant>>(v["grants"].clone()){Ok(items)=>{u.set_modal_text(if items.is_empty(){"尚无授权"}else{"已授权的设备"}.into());u.set_grants(rows(items.iter().map(|g|DeviceRow{id:"".into(),name:g.name.clone().into(),state:"".into(),online:false,local:false,grant:g.id.clone().into(),detail:format!("上次连接：{} · 到期：{}",state::date(g.last_connected),state::date(g.expires)).into(),busy:false,hidden:false}).collect()));Ok("授权已更新".to_owned())},Err(_)=>Err("grants 字段无效".to_owned())}},_=>{u.set_modal("".into());Ok("已完成".to_owned())}};
                     match feedback{Ok(m)=>{u.set_feedback_error(false);u.set_feedback(m.into());u.set_modal_error("".into());},Err(e)=>{if a=="upload-diagnostics"{u.set_feedback_error(true);u.set_feedback(e.clone().into());}u.set_modal_error(e.into())}}
                     if !["grants","qr","diagnostics","open-log","upload-diagnostics"].contains(&a.as_str()){tick_inflight.set(true);send.send(Request::Refresh(true,Some(key))).expect("refresh after action");}else{tick_ops.borrow_mut().finish(&key);sync_busy(&u,&tick_ops.borrow());}
@@ -933,13 +1047,22 @@ let size=u.window().size();let scale=u.window().scale_factor();u.set_compact(siz
             let terminal=match result {Ok(true)=>Some(json!({"passed":true,"steps":exercise_step})),Err(e)=>Some(json!({"passed":false,"step":exercise_step,"error":e})),Ok(false) if start.elapsed()>Duration::from_secs(40)=>Some(json!({"passed":false,"step":exercise_step,"error":"fixture exercise did not complete"})),Ok(false)=>None};
             if let Some(report)=terminal{std::fs::write(path,serde_json::to_vec_pretty(&report).expect("exercise JSON")).expect("exercise report");exercise_done=true;slint::quit_event_loop().expect("end exercise");}
         }}
-        if viewer_fixture&&!viewer_launched&&!u.get_busy(){if c.borrow().snapshot.as_ref().is_some_and(|s|s.status.version=="R1-fixture"){u.set_session_target("本机合成设备".into());u.set_busy(true);tick_ops.borrow_mut().start("pair");sync_busy(&u,&tick_ops.borrow());send.send(Request::Action(json!({"action":"pair","link":"synthetic-fixture"}),"pair".into())).expect("fixture pair");viewer_launched=true;}else{*tick_native_errors.borrow_mut()=Some("viewer fixture requires isolated R1-fixture bridge".into());slint::quit_event_loop().expect("fixture guard");}}
+        if viewer_fixture&&!viewer_launched&&!u.get_busy(){if c.borrow().snapshot.as_ref().is_some_and(|s|s.status.version=="R1-fixture"){u.set_busy(true);tick_ops.borrow_mut().start("pair");sync_busy(&u,&tick_ops.borrow());send.send(Request::Connect { payload: json!({"action":"pair","link":"synthetic-fixture"}), key: "pair".into(), target: "本机合成设备".into() }).expect("fixture pair");viewer_launched=true;}else{*tick_native_errors.borrow_mut()=Some("viewer fixture requires isolated R1-fixture bridge".into());slint::quit_event_loop().expect("fixture guard");}}
         tick_sessions.borrow_mut().retain_mut(|p|p.tick());
         let checks28_isolated=c.borrow().snapshot.as_ref().is_some_and(|s|s.status.version=="R1-fixture");match checks28.tick(&u,checks28_isolated){Ok(true)=>{slint::quit_event_loop().expect("#28 QA complete");},Err(e)=>{*tick_native_errors.borrow_mut()=Some(e);slint::quit_event_loop().expect("#28 QA failed");},Ok(false)=>{}}
         match qa.tick(&u){Ok(true)=>{slint::quit_event_loop().expect("QA complete");},Err(e)=>{*tick_native_errors.borrow_mut()=Some(e);slint::quit_event_loop().expect("QA failed");},Ok(false)=>{}}
-        tick(&u,&c.borrow());tray.set_status(u.get_status_text());tray.set_sharing(u.get_sharing());tray.set_busy(u.get_share_busy());
+        tick(&u,&c.borrow());let status = u.get_status_text();
+        let tooltip = if !u.get_backend_missing() {
+            c.borrow().snapshot.as_ref().map(|s| format!("{} · {status}", s.host.summary())).unwrap_or_else(|| status.to_string())
+        } else { status.to_string() };
+        tray.set_status(tooltip.into());tray.set_sharing(u.get_sharing());tray.set_busy(u.get_share_busy());
         let foreground=u.window().with_winit_window(|w|w.has_focus()&&w.is_visible()!=Some(false)&&w.is_minimized()!=Some(true)).unwrap_or(false)||(idle_fixture&&checks28_isolated);
         if live {if let Some(full)=refresh_schedule.poll(start.elapsed().as_millis()as u64,foreground,u.get_sharing()||u.get_connected(),tick_inflight.get()||tick_ops.borrow().any()){tick_inflight.set(true);send.send(Request::Refresh(full,None)).expect("poll worker");}}
+        if live && !foreground && Instant::now() >= next_tray_status && !tick_inflight.get() && !tick_ops.borrow().any() {
+            next_tray_status = Instant::now() + Duration::from_secs(5);
+            tick_inflight.set(true);
+            send.send(Request::Refresh(false,None)).expect("tray status worker");
+        }
         if let Some(dir)=&capture {if Instant::now()>=next_capture {
             let name=format!("page-{page}.png");let whole=whole_window;let result=u.window().take_snapshot().map_err(|e|e.to_string()).and_then(|pixels|{let(width,height)=(pixels.width(),pixels.height());save_png(&dir.join(&name),pixels)?;if whole{native::whole_window(&u,&dir.join(format!("whole-page-{page}.png")))?;}Ok((width,height))});
             match result {Ok((w,h))=>captured.push(json!({"file":name,"width":w,"height":h,"scale":u.window().scale_factor()})),Err(e)=>capture_error=Some(e)};
@@ -947,7 +1070,7 @@ let size=u.window().size();let scale=u.window().scale_factor();u.set_compact(siz
         }}
         if seconds.is_some_and(|s|start.elapsed().as_secs()>=s){slint::quit_event_loop().expect("timed exit");}
     });
-    slint::run_event_loop().map_err(|e| e.to_string())?;
+    slint::run_event_loop_until_quit().map_err(|e| e.to_string())?;
     if let Some(e) = native_errors.borrow_mut().take() {
         return Err(e);
     }

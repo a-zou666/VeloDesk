@@ -32,7 +32,12 @@ struct Inbox {
 pub struct Upload {
     inbox: Arc<Inbox>,
     owner: Arc<Mutex<Option<JoinHandle<()>>>>,
+    samples_enabled: bool,
 }
+fn samples_opted_in(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+}
+
 impl Upload {
     pub fn flush(&self) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(8);
@@ -73,9 +78,13 @@ impl Upload {
                 run(worker, |events| call(&session,events), |events,next| save_spool(&file,&Spool{scope:scope.clone(),session:session.clone(),next,events:events.to_vec()}));
             } else { run(worker, |events| Ok(events.last().expect("diagnostic batch").seq), |_,_| Ok(())); }
         }).map_err(|e| format!("诊断上传线程创建失败：{e}"))?;
-        Ok(Self { inbox, owner: Arc::new(Mutex::new(Some(owner))) })
+        let samples_enabled = samples_opted_in(std::env::var("RDPPLUS_DIAG_SAMPLES").ok().as_deref());
+        Ok(Self { inbox, owner: Arc::new(Mutex::new(Some(owner))), samples_enabled })
     }
     pub fn record(&self, line: String, urgent: bool) {
+        if !urgent && !self.samples_enabled {
+            return;
+        }
         let mut pending = self.inbox.queue.lock().expect("diagnostic queue mutex");
         if pending.stopping { return; }
         pending.next += 1;
@@ -222,6 +231,14 @@ pub fn metric(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn routine_samples_require_explicit_opt_in() {
+        for value in [None, Some(""), Some("0"), Some("off"), Some("invalid")] {
+            assert!(!samples_opted_in(value));
+        }
+        assert!(samples_opted_in(Some("1")));
+        assert!(samples_opted_in(Some("ON")));
+    }
     #[test]
     fn final_flush_keeps_sequence_until_durable_acknowledgement() {
         let inbox = Arc::new(Inbox { queue: Mutex::new(Pending::default()), wake: Condvar::new() });

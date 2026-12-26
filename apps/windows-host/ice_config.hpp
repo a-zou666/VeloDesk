@@ -33,6 +33,13 @@ struct IceConfig {
     });
   }
 
+  // A legacy offer can list two addresses. The first rcand is the line
+  // chosen by the viewer. Never search the rest for an alternate match.
+  std::optional<rdpplus::rdpt::Candidate> selected_relay(const rdpplus::rdpt::Offer& offer) const {
+    if (offer.relays.empty() || !allows_rdpt_relay(offer.relays.front())) return std::nullopt;
+    return offer.relays.front();
+  }
+
   static IceConfig parse(const std::string& text) {
     if(text.size()>4096)throw std::runtime_error("Relay configuration too large");
     std::istringstream in(text);std::string version,first,second,mode;IceConfig result;
@@ -80,7 +87,7 @@ struct IceConfig {
     // Empty configuration is used only by the in-process WebRTC self-test.
     if(urls.empty())return;
     webrtc::PeerConnectionInterface::IceServer server;
-    server.urls=urls;server.username=username;server.password=password;config.servers.push_back(server);
+    server.urls={urls.front()};server.username=username;server.password=password;config.servers.push_back(server);
     config.type=webrtc::PeerConnectionInterface::kRelay;
   }
 };

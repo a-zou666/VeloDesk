@@ -3,6 +3,7 @@
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <fstream>
@@ -118,6 +119,8 @@ class Http {
     HINTERNET req=WinHttpOpenRequest(connection_,method,wide.c_str(),nullptr,nullptr,WINHTTP_DEFAULT_ACCEPT_TYPES,0);
     if(!req)return {0,{}};
     std::string h="Authorization: Bearer "+token_+"\r\nContent-Type: application/sdp\r\n";
+    // The authenticated local agent forwards this to /h/v1/pending?room=...
+    if (path == "/v1/pending") h += "Prefer: wait=5\r\n";
     std::wstring headers(h.begin(),h.end());std::pair<int,std::string> result{0,{}};
     if(WinHttpSendRequest(req,headers.c_str(),DWORD(-1),body.empty()?nullptr:const_cast<char*>(body.data()),DWORD(body.size()),DWORD(body.size()),0)&&WinHttpReceiveResponse(req,nullptr)) {
       DWORD status=0,size=sizeof(status);WinHttpQueryHeaders(req,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,nullptr,&status,&size,nullptr);result.first=int(status);
@@ -131,13 +134,58 @@ class Http {
  private:HINTERNET session_=nullptr,connection_=nullptr;std::string token_;
 };
 
+// Latched notifications let a signal arriving between tick() and wait()
+// survive. A bounded wait remains for cursor polling and session watchdogs.
+class SessionEvents {
+ public:
+  void notify(bool activity = false) {
+    {
+      std::lock_guard lock(mutex_);
+      ready_ = true;
+      activity_ |= activity;
+    }
+    cv_.notify_one();
+  }
+  bool take_activity() {
+    std::lock_guard lock(mutex_);
+    return std::exchange(activity_, false);
+  }
+  void wait(std::chrono::milliseconds limit) {
+    std::unique_lock lock(mutex_);
+    cv_.wait_for(lock, limit, [&]{ return ready_; });
+    ready_ = false;
+  }
+ private:
+  std::condition_variable cv_;
+  std::mutex mutex_;
+  bool ready_ = false, activity_ = false;
+};
+
 class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCapturer::Callback {
  public:
-  explicit DesktopSource(bool synthetic=false,rp::Quality quality={}):VideoTrackSource(false),synthetic_(synthetic),quality_(quality){
+  explicit DesktopSource(bool synthetic=false,rp::Quality quality={},bool nvenc_available=NvEncoder::available())
+      :VideoTrackSource(false),nvenc_available_(nvenc_available),synthetic_(synthetic),quality_(quality){
     network_bps=0;
     const char* configured_floor=std::getenv("RDPPLUS_RDPT_MIN_RESOLUTION");
     if(configured_floor&&*configured_floor)
       if(auto parsed=rdpt_host_detail::parse_resolution_floor(configured_floor)){rdpt_min_resolution_=*parsed;has_env_min_resolution_=true;}
+  }
+  std::shared_ptr<SessionEvents> events = std::make_shared<SessionEvents>();
+  void input_activity() {
+    events->notify(true);
+    {
+      std::lock_guard lock(capture_mutex_);
+      capture_requested_ = true;
+    }
+    capture_cv_.notify_one();
+  }
+  void RequestRefreshFrame() override { refresh_ = true; }
+  void AddOrUpdateSink(webrtc::VideoSinkInterface<webrtc::VideoFrame>* sink,
+                       const webrtc::VideoSinkWants& wants) override {
+    webrtc::VideoTrackSource::AddOrUpdateSink(sink, wants);
+    // WebRTC can attach after the last DXGI present. RDPT consumes the
+    // immutable cache directly, without asking capture to repeat the frame.
+    if (!rdpt_active_) refresh_ = true;
   }
   rp::Quality quality()const{return quality_;}
   ~DesktopSource() override { stop(); }
@@ -169,8 +217,8 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
         }
         memset(buffer->MutableDataU(),90,buffer->StrideU()*h/2);memset(buffer->MutableDataV(),170,buffer->StrideV()*h/2);
         }
-        broadcaster_.OnFrame(webrtc::VideoFrame::Builder().set_video_frame_buffer(buffer).set_timestamp_us(webrtc::TimeMicros()).set_rotation(webrtc::kVideoRotation_0).build());
-        frames++;deadline+=std::chrono::microseconds(1000000/quality_.fps);auto current=std::chrono::steady_clock::now();if(deadline<current)deadline=current;std::this_thread::sleep_until(deadline);
+        publish(webrtc::VideoFrame::Builder().set_video_frame_buffer(buffer).set_timestamp_us(webrtc::TimeMicros()).set_rotation(webrtc::kVideoRotation_0).build());
+        frames++;deadline+=std::chrono::microseconds(1000000/quality_.fps);auto current=std::chrono::steady_clock::now();if(deadline<current)deadline=current;wait_capture(deadline);
       }return;
     }
     while(!stopping_){
@@ -189,26 +237,47 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
     if(!capturer||!capturer->SelectSource(webrtc::kFullDesktopScreenId)){failed=true;return;}
     capturer->Start(this);
     auto deadline=std::chrono::steady_clock::now();
-    while(!stopping_){if(system_host)follow_input_desktop();capture_started_us_=webrtc::TimeMicros();capturer->CaptureFrame();deadline+=frame_interval();auto current=std::chrono::steady_clock::now();if(deadline<current)deadline=current;std::this_thread::sleep_until(deadline);}
+    while(!stopping_){if(system_host)follow_input_desktop();capture_started_us_=webrtc::TimeMicros();capturer->CaptureFrame();deadline+=frame_interval();auto current=std::chrono::steady_clock::now();if(deadline<current)deadline=current;wait_capture(deadline);}
   });}
   // Event-driven GPU capture. Returns false when the CPU path must take over
   // (unsupported display setup, or duplication that cannot be recovered).
   bool run_gpu(bool& allow_directx){
     if(const char* mode=std::getenv("RDPPLUS_CAPTURE");mode&&std::string(mode)=="cpu"){std::cout<<"CAPTURE cpu reason=forced\n";return false;}
     if(!allow_directx){std::cout<<"CAPTURE cpu reason=remote_session\n";return false;}
-    if(!NvEncoder::available()){std::cout<<"CAPTURE cpu reason=no_nvenc\n";return false;}
-    GpuDesktop gpu;
+    if(!nvenc_available_){std::cout<<"CAPTURE cpu reason=no_nvenc\n";return false;}
+    // A removed device invalidates every view, query, comparison hash and
+    // pending conversion. Re-enter with an entirely new capture generation.
+    int resets = 0;
+    while (!stopping_) {
+      GpuDesktop gpu;
+      const auto started = std::chrono::steady_clock::now();
+      if (run_gpu_device(gpu, allow_directx, resets != 0)) return true;
+      if (!gpu.device_removed()) return false;
+      if (std::chrono::steady_clock::now() - started > std::chrono::seconds(5)) resets = 0;
+      if (++resets > 3) {
+        std::cerr << "CAPTURE cpu reason=device_recovery_exhausted\n";
+        allow_directx = false;
+        return false;
+      }
+      std::cerr << "CAPTURE device_removed rebuilding attempt=" << resets << '\n';
+      std::this_thread::sleep_for(std::chrono::milliseconds(50 * resets));
+    }
+    return true;
+  }
+  bool run_gpu_device(GpuDesktop& gpu, bool& allow_directx, bool rebuilding) {
     std::string reason;
     int open_attempt = 0;
     for (; open_attempt < 30; ++open_attempt) {
       reason = gpu.open(quality_.width, quality_.height);
       if (reason.empty()) break;
-      if (reason != "duplicate_failed" && reason != "empty_display") break;
+      if (gpu.device_removed()) return false;
+      if (reason != "duplicate_failed" && reason != "empty_display" &&
+          !(rebuilding && reason == "no_nvidia_device")) break;
       if (stopping_) return false;
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     if (!reason.empty()) {
-      if (reason == "duplicate_failed") allow_directx = false;
+      if (reason == "duplicate_failed" || (rebuilding && reason == "no_nvidia_device")) allow_directx = false;
       std::cout << "CAPTURE cpu reason=" << reason << " retries=" << open_attempt << '\n';
       return false;
     }
@@ -219,20 +288,15 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
     // Benchmark only: convert the last desktop image every interval even when idle.
     const bool bench=std::getenv("RDPPLUS_BENCH_CONVERT")!=nullptr;
     using clock=std::chrono::steady_clock;
-    // After a change, keep re-encoding at full rate briefly so NVENC refines
-    // the image; then a 10 FPS keepalive bounds keyframe recovery while idle.
-    const auto refine=std::chrono::milliseconds(300),keepalive=std::chrono::milliseconds(100);
-    webrtc::scoped_refptr<D3DFrame> last;clock::time_point last_change{},last_sent{},next{};
+    webrtc::scoped_refptr<D3DFrame> last;
     auto lost_since=clock::time_point{};auto convert_since=clock::time_point{};bool convert_pending=false;int64_t pending_capture_us=0;int applied_level=0;
     int applied_out_w=gpu.width,applied_out_h=gpu.height;uint64_t failed_plan_gen=0;
     auto emit=[&](const webrtc::scoped_refptr<D3DFrame>& frame,int64_t captured_us){
-      broadcaster_.OnFrame(webrtc::VideoFrame::Builder().set_video_frame_buffer(frame).set_timestamp_us(captured_us).set_rotation(webrtc::kVideoRotation_0).build());
-      // Keep a fixed cadence while frames flow; restart it after an idle gap.
-      const auto interval=frame_interval();
-      frames++;last_sent=clock::now();next+=interval;if(next<last_sent)next=last_sent+interval;
+      publish(webrtc::VideoFrame::Builder().set_video_frame_buffer(frame).set_timestamp_us(captured_us).set_rotation(webrtc::kVideoRotation_0).build());
+      ++frames;
     };
     while(!stopping_){
-      if(last&&!convert_pending)std::this_thread::sleep_until(next);
+      if (gpu.device_removed()) return false;
       // Retain the copied desktop and output slot across retries, including the
       // last update before the desktop goes idle. Resize only between frames.
       if(!convert_pending){
@@ -274,44 +338,50 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
       auto now=clock::now();
       if(convert_pending){
         if(auto frame=gpu.convert(std::chrono::milliseconds(2))){
-          last=frame;last_change=clock::now();emit(frame,pending_capture_us);
+          last=frame;emit(frame,pending_capture_us);
           convert_pending=false;convert_since={};lost_since={};
         }else if(gpu.failed()||now-convert_since>std::chrono::seconds(2)){
+          if (gpu.device_removed()) return false;
           std::cout<<"CAPTURE cpu reason=conversion_failed\n";return false;
         }else{
           std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         continue;
       }
-      auto due=!last?now+std::chrono::milliseconds(50):now-last_change<refine?now:last_sent+keepalive;
-      auto wait=std::clamp<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(due-now).count(),0,50);
-      auto result=gpu.acquire(UINT(wait));
+      // AcquireNextFrame wakes immediately on presents and pointer events.
+      // Its timeout bounds shutdown and resize discovery, never video cadence.
+      auto result=gpu.acquire(bench ? 1 : 12);
+      // Pointer position and shape use the independent cursor channel. They
+      // wake the session tick so the cursor can be sent, but never wake RDPT
+      // video out of its static idle state.
+      if(gpu.cursor_changed())events->notify();
       if(result==GpuDesktop::Result::changed||(bench&&last&&result!=GpuDesktop::Result::lost&&result!=GpuDesktop::Result::error)){
         convert_since=clock::now();convert_pending=true;pending_capture_us=webrtc::TimeMicros();
         continue;
       }
+      if(result!=GpuDesktop::Result::lost&&result!=GpuDesktop::Result::error)lost_since={};
       if(result==GpuDesktop::Result::lost||result==GpuDesktop::Result::error){
         // Desktop switches and mode changes invalidate duplication; retry for 2 s.
         if(lost_since==clock::time_point{})lost_since=clock::now();
         if(clock::now()-lost_since>std::chrono::seconds(2)){allow_directx=false;std::cout<<"CAPTURE cpu reason=duplication_lost\n";return false;}
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        gpu.reopen();continue;
+        if (!gpu.reopen() && gpu.device_removed()) return false;
+        continue;
       }
-      if(last&&clock::now()>=due)emit(last,webrtc::TimeMicros());
+      if(last && refresh_.exchange(false) && !rdpt_active_) emit(last,webrtc::TimeMicros());
     }
     return true;
   }
-  void stop(){stopping_=true;if(thread_.joinable())thread_.join();}
+  void stop(){
+    {std::lock_guard lock(capture_mutex_);stopping_=true;}
+    capture_cv_.notify_all();
+    if(thread_.joinable())thread_.join();
+  }
   void set_rdpt_active(bool active){if(!active&&capture_plan_)capture_plan_->clear();rdpt_active_.store(active,std::memory_order_release);scale_reset_requested_.store(true,std::memory_order_release);}
   std::shared_ptr<CapturePlanState> capture_plan()const{return capture_plan_;}
   void cap_for_software(int max_w,int max_h,int max_fps){sw_cap_w_.store(max_w);sw_cap_h_.store(max_h);sw_cap_fps_.store(max_fps);}
   std::chrono::microseconds frame_interval()const{
-    if(capture_plan_){
-      const auto plan=capture_plan_->read();
-      if(plan.active&&plan.capture_fps>0){
-        return std::chrono::microseconds(1000000/std::max(1,plan.capture_fps));
-      }
-    }
+    if(rdpt_active_)return std::chrono::microseconds(1000000/std::max(60,quality_.fps));
     const int sw_fps=sw_cap_fps_.load();
     const int base_fps=sw_fps>0?std::min(quality_.fps,sw_fps):quality_.fps;
     return std::chrono::microseconds(1000000/std::max(1,std::min({base_fps,network_fps.load(),path_fps.load()})));
@@ -345,7 +415,7 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
       deadline+=frame_interval();
       auto current=std::chrono::steady_clock::now();
       if(deadline<current)deadline=current;
-      std::this_thread::sleep_until(deadline);
+      wait_capture(deadline);
     };
     while(!stopping_){
       if(system_host)follow_input_desktop();
@@ -401,7 +471,7 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
     // When a software encoder is active (outside CapturePlan), discard captures before allocating or
     // converting a full desktop frame. Capture cadence can exceed its capacity.
     const CapturePlan plan=capture_plan_?capture_plan_->read():CapturePlan{};
-    const int sw_fps=plan.active?0:sw_cap_fps_.load(std::memory_order_acquire);
+    const int sw_fps=(rdpt_active_||plan.active)?0:sw_cap_fps_.load(std::memory_order_acquire);
     const int64_t now=webrtc::TimeMicros();
     // Allow 2ms scheduler jitter so a slightly early callback doesn't skip a full frame interval.
     if(sw_fps>0&&last_software_emit_us_&&now-last_software_emit_us_<std::max(0,1000000/sw_fps-2000))return;
@@ -431,7 +501,7 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
     if(w!=sourceW||h!=sourceH){scaled_.resize(size_t(w)*h*4);libyuv::ARGBScale(data,stride,sourceW,sourceH,scaled_.data(),w*4,w,h,libyuv::kFilterBilinear);data=scaled_.data();stride=w*4;}
     libyuv::ARGBToI420(data,stride,i420->MutableDataY(),i420->StrideY(),i420->MutableDataU(),i420->StrideU(),i420->MutableDataV(),i420->StrideV(),w,h);
     auto video=webrtc::VideoFrame::Builder().set_video_frame_buffer(i420).set_timestamp_us(capture_started_us_?capture_started_us_:webrtc::TimeMicros()).set_rotation(webrtc::kVideoRotation_0).build();
-    broadcaster_.OnFrame(video);frames++;
+    publish(video);frames++;
   }
   rp::DisplayGeometry geometry(){std::lock_guard lock(geometry_mutex_);return geometry_;}
   std::atomic<bool> cursor_embedded{false};
@@ -439,6 +509,23 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
   std::atomic<bool> failed{false};std::atomic<uint64_t> frames{0};
  protected:webrtc::VideoSourceInterface<webrtc::VideoFrame>* source()override{return &broadcaster_;}
  private:
+  void publish(const webrtc::VideoFrame& frame) {
+    capture_plan_->retain(frame);
+    broadcaster_.OnFrame(frame);
+    if (!frames.load()) events->notify();
+  }
+  void wait_capture(std::chrono::steady_clock::time_point& deadline) {
+    std::unique_lock lock(capture_mutex_);
+    if (capture_cv_.wait_until(lock, deadline, [&]{return stopping_ || capture_requested_;})) {
+      capture_requested_ = false;
+      deadline = std::chrono::steady_clock::now();
+    }
+  }
+  std::condition_variable capture_cv_;
+  std::mutex capture_mutex_;
+  bool capture_requested_ = false;
+  std::atomic<bool> refresh_{false};
+  const bool nvenc_available_;
   // The encoded size follows the send rate (see scale_ladder.hpp); capture thread only.
   int scale_step(int base_width,int base_height){
     if(quality_.lock_resolution&&!has_env_min_resolution_&&sw_cap_w_.load()==0&&sw_cap_h_.load()==0)return 0;
@@ -559,9 +646,9 @@ inline std::string rdpt_reason(const std::string& text){
 }
 class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataChannelObserver {
  public:
-  HostSession(webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> factory,webrtc::scoped_refptr<DesktopSource> desktop,const std::string& offer,const IceConfig& ice={},bool require_rdpt=false):desktop_(std::move(desktop)),factory_(factory),ice_(ice),require_rdpt_(require_rdpt),rdpt_strict_(require_rdpt){
+  HostSession(webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> factory,webrtc::scoped_refptr<DesktopSource> desktop,const std::string& offer,const IceConfig& ice={},bool require_rdpt=false,std::unique_ptr<NvEncoder> warm_nvenc={}):desktop_(std::move(desktop)),factory_(factory),ice_(ice),warm_nvenc_(std::move(warm_nvenc)),require_rdpt_(require_rdpt),rdpt_strict_(require_rdpt){
     // 64: RDPT desktop video through the configured server relay.
-    if(rdpt_supported())capabilities_|=64;
+    if(require_rdpt || rdpt_supported())capabilities_|=64;
     webrtc::SdpParseError parse;auto description=webrtc::CreateSessionDescription(webrtc::SdpType::kOffer,offer,&parse);
     if(!description)throw std::runtime_error("Invalid SDP: "+parse.description);
     if(media_test_host){
@@ -575,6 +662,12 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     ice.apply(config);
     auto result=factory->CreatePeerConnectionOrError(config,webrtc::PeerConnectionDependencies(this));
     if(!result.ok())throw std::runtime_error(result.error().message());pc_=result.MoveValue();
+    // Construction failures do not run ~HostSession. Detach the observer
+    // before unwinding any members, on the signaling thread that owns the PC.
+    struct CloseOnFailure {
+      webrtc::PeerConnectionInterface* pc;
+      ~CloseOnFailure() { if (pc) pc->Close(); }
+    } constructing{pc_.get()};
     if(media_test_host)std::cout<<"TEST_PHASE peer created\n";
     auto track=video_track_=factory->CreateVideoTrack(desktop_,"desktop");
     if(media_test_host)std::cout<<"TEST_PHASE track created\n";
@@ -597,12 +690,13 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
         if(!sdp){fail("session_processing_failed");return;}
         auto local=webrtc::make_ref_counted<SetDescription>([this](bool done){
           if(!done){fail("session_processing_failed");return;}
-          parameters_ready_=true;
+          parameters_ready_=true;desktop_->events->notify();
           if(media_test_host)std::cout<<"TEST_PHASE local description ready\n";
         });pc_->SetLocalDescription(local.get(),sdp);
       });pc_->CreateAnswer(create.get(),webrtc::PeerConnectionInterface::RTCOfferAnswerOptions());
     });pc_->SetRemoteDescription(set.get(),description.release());
     if(media_test_host)std::cout<<"TEST_PHASE constructor finished\n";
+    constructing.pc = nullptr;
   }
   ~HostSession(){
     if(remote_cam_track_&&virtual_cam_)remote_cam_track_->RemoveSink(virtual_cam_.get());
@@ -635,6 +729,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     clipboard_.tick();
     if(virtual_cam_)virtual_cam_->tick();
     process_rdpt();
+    if (desktop_->events->take_activity() && rdpt_) rdpt_->notify_activity();
     if(require_rdpt_&&welcomed_&&!rdpt_channel_&&now_ms()-welcomed_at_>10000){
       std::cout<<"RDPT_REQUIRED_MISSING\n";
       fail("rdpt_required");
@@ -687,7 +782,8 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
           cursor_locked_=cursor_lock_detector_.update(showing,clip_valid,clip,virtual_rect,ci.ptScreenPos,now_ms());
           if(cursor_locked_!=was_locked)std::cerr<<"CURSOR_LOCK "<<(cursor_locked_?"on":"off")<<" host="<<kHostVersion<<'\n';
           bool visible=showing&&!desktop_->cursor_embedded;
-          if(cursor_subscribed_&&visible&&ci.hCursor)send_cursor_image(ci.hCursor,geometry);
+          if(cursor_subscribed_ && ci.hCursor)send_cursor_image(ci.hCursor,geometry);
+          if(!ci.hCursor)cursor_handle_=nullptr;
           auto caps=cursor_capabilities_with_focus(capabilities_,ime_focus_detector_.editable(shape));
           if(cursor_locked_)caps=uint16_t(caps|rp::kCapabilityCursorLocked);
           log_session_caps(caps);
@@ -708,7 +804,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   void OnMessage(const webrtc::DataBuffer& buffer)override{
     std::lock_guard lock(input_mutex_);
     if(!buffer.binary && failed && std::string(reinterpret_cast<const char*>(buffer.data.data()),buffer.data.size())=="session-takeover-ack") {
-      takeover_ack=true;return;
+      takeover_ack=true;desktop_->events->notify();return;
     }
     auto msg=rp::decode(std::span<const uint8_t>(buffer.data.data(),buffer.data.size()));
     if(failed)return;
@@ -720,9 +816,14 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     // Either channel proves the client is alive; the copy that arrives second is dropped.
     last_received_=now_ms();silence_released_=false;if(arrival==rp::InputSequence::Arrival::duplicate)return;
     auto p=msg->payload;
-    if(msg->type==rp::Type::key)ime_focus_detector_.recheck();
-    if(msg->type==rp::Type::button&&p.size()>9&&p[8]==0&&p[9]==0&&!relative_mode_)ime_focus_detector_.notify_click(geometry_.native_x(int32_t(rp::get(p,0,4))),geometry_.native_y(int32_t(rp::get(p,4,4))));
-    if(msg->type==rp::Type::touch&&p.size()>=13){for(size_t i=0;i<p[0]&&1+i*12+2<p.size();++i)if(p[1+i*12+2]==kTouchUp||p[1+i*12+2]==kTouchDown){ime_focus_detector_.notify_click(geometry_.native_x(int32_t(rp::get(p,1+i*12+4,4))),geometry_.native_y(int32_t(rp::get(p,1+i*12+8,4))));break;}}
+    switch(msg->type) {
+      case rp::Type::button: case rp::Type::wheel: case rp::Type::key: case rp::Type::text:
+      case rp::Type::touch: case rp::Type::release_all:
+        ime_focus_detector_.reset();
+        desktop_->input_activity();
+        break;
+      default: break;
+    }
     // Record into a virtual desktop only. Return before every OS input path.
     if(media_test_host){
       switch(msg->type){
@@ -789,7 +890,13 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
         // delta and kick the camera off target.
         if(p[8]>4||p[9]>1||(!relative_mode_&&!position())){fail("session_processing_failed");break;}
         unsigned index=p[8];bool down=p[9]!=0;if(buttons_[index]==down)break;
-        if(mouse_button(index,down))buttons_[index]=down;else fail("session_processing_failed");break;
+        if(!mouse_button(index,down)){fail("session_processing_failed");break;}
+        buttons_[index]=down;
+        if(index==0 && !down && !relative_mode_){
+          ime_focus_detector_.notify_click(geometry_.native_x(int32_t(rp::get(p,0,4))),
+                                           geometry_.native_y(int32_t(rp::get(p,4,4))));
+        }
+        break;
       }
       case rp::Type::wheel:{
         if(!relative_mode_&&!position()){fail("session_processing_failed");break;}
@@ -816,6 +923,16 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
         std::vector<TouchContact> contacts;
         if(!TouchInjector::parse_payload(p,geometry_,contacts)){fail("session_processing_failed");break;}
         if(system_host)follow_input_desktop();
+        const auto& contact=contacts.front();
+        if(contacts.size()!=1 || contact.state==kTouchCancel){
+          touch_tap_.reset();
+        }else if(contact.state==kTouchDown && !touch_fallback_ && !touch_injector_.active_count()){
+          touch_tap_=contact;
+        }else if(touch_tap_ && (contact.id!=touch_tap_->id || contact.state==kTouchDown ||
+                 (!touch_fallback_ && touch_injector_.primary_id()!=contact.id) ||
+                 std::hypot(double(contact.x-touch_tap_->x),double(contact.y-touch_tap_->y))>12.0)){
+          touch_tap_.reset();
+        }
         // Native touch is always preferred; when InjectTouchInput fails, degrade this
         // contact sequence to tap=left-click and swipe=natural wheel scroll (never
         // left-button text-selection drag). Once active, keep routing this contact
@@ -838,7 +955,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
               if(in&&!inject(1,&*in))fail("touch_mouse_fallback_failed");
             }else if(c.state==kTouchUpdate){
               const double dist=std::hypot(double(c.x-fb.down_x),double(c.y-fb.down_y));
-              if(!fb.scrolled&&dist>=10.0)fb.scrolled=true;
+              if(!fb.scrolled&&dist>=10.0){fb.scrolled=true;touch_tap_.reset();}
               if(fb.scrolled){
                 const int32_t dx=std::clamp((fb.last_x-c.x)*3,-12000,12000);
                 const int32_t dy=std::clamp((c.y-fb.last_y)*3,-12000,12000);
@@ -853,7 +970,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
             }else if(c.state==kTouchUp){
               if(!fb.scrolled){
                 auto pos=absolute_mouse_input(geometry_.native_x(c.x),geometry_.native_y(c.y),GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN),GetSystemMetrics(SM_CXVIRTUALSCREEN),GetSystemMetrics(SM_CYVIRTUALSCREEN));
-                if(pos&&!inject(1,&*pos))fail("touch_mouse_fallback_failed");
+                if(!pos||!inject(1,&*pos))fail("touch_mouse_fallback_failed");
                 else if(!mouse_button(0,true)||!mouse_button(0,false))fail("touch_mouse_fallback_failed");
               }
               touch_fallback_.reset();
@@ -863,6 +980,10 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
             break;
           }
           if(!seen)touch_fallback_.reset();
+        }
+        if(touch_tap_ && contact.state==kTouchUp){
+          if(!failed)ime_focus_detector_.notify_click(geometry_.native_x(contact.x),geometry_.native_y(contact.y));
+          touch_tap_.reset();
         }
         break;
       }
@@ -889,7 +1010,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     const auto ack=rp::encode(rp::Type::pong,epoch_,msg->sequence,p.subspan(8,8));
     dc->Send(webrtc::DataBuffer(webrtc::CopyOnWriteBuffer(ack.data(),ack.size()),true));
   }
-  void OnStateChange()override{if(channel_&&channel_->state()==webrtc::DataChannelInterface::kClosed)fail("input_channel_closed");}
+  void OnStateChange()override{desktop_->events->notify();if(channel_&&channel_->state()==webrtc::DataChannelInterface::kClosed)fail("input_channel_closed");}
   void OnBufferedAmountChange(uint64_t)override{}
   void OnSignalingChange(webrtc::PeerConnectionInterface::SignalingState)override{}
   void OnDataChannel(webrtc::scoped_refptr<webrtc::DataChannelInterface> channel)override{
@@ -900,8 +1021,9 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
       auto events=std::make_unique<ChannelEvents>([this](const webrtc::DataBuffer& b){
         if(b.binary||b.size()>8192)return;
         std::lock_guard lock(signal_mutex_);if(rdpt_inbox_.size()<16)rdpt_inbox_.emplace_back(b.data.cdata<char>(),b.size());
+        desktop_->events->notify();
       },[this,channel]{
-        if(channel->state()==webrtc::DataChannelInterface::kClosed){std::lock_guard lock(signal_mutex_);rdpt_inbox_.push_back("rdpt-stop channel_closed");}
+        if(channel->state()==webrtc::DataChannelInterface::kClosed){std::lock_guard lock(signal_mutex_);rdpt_inbox_.push_back("rdpt-stop channel_closed");desktop_->events->notify();}
       });
       channel->RegisterObserver(events.get());observers_.push_back(std::move(events));rdpt_channel_=channel;
       std::cout<<"RDPT_CHANNEL open\n";return;
@@ -920,7 +1042,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
       std::string s;pc_->local_description()->ToString(&s);
       auto count=[&](const std::string& kind){size_t pos=0;unsigned n=0;const auto token=" typ "+kind;while((pos=s.find(token,pos))!=std::string::npos){++n;pos+=token.size();}return n;};
       std::cout<<"ICE local host="<<count("host")<<" srflx="<<count("srflx")<<" relay="<<count("relay")<<'\n';
-      std::lock_guard lock(answer_mutex_);answer_=std::move(s);
+      std::lock_guard lock(answer_mutex_);answer_=std::move(s);desktop_->events->notify();
     }
   }
   void OnIceCandidate(const webrtc::IceCandidateInterface*)override{}
@@ -995,7 +1117,15 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     static const DWORD ups[]={MOUSEEVENTF_LEFTUP,MOUSEEVENTF_RIGHTUP,MOUSEEVENTF_MIDDLEUP,MOUSEEVENTF_XUP,MOUSEEVENTF_XUP};
     INPUT in{};in.type=INPUT_MOUSE;in.mi.dwFlags=down?downs[index]:ups[index];if(index>=3)in.mi.mouseData=index==3?XBUTTON1:XBUTTON2;return inject(1,&in);
   }
-  void release_all(){for(auto code:keys_)key(code,false);keys_.clear();for(unsigned i=0;i<5;++i)if(buttons_[i]){mouse_button(i,false);buttons_[i]=false;}touch_fallback_.reset();touch_injector_.cancel_all(system_host,[]{return follow_input_desktop();});}
+  void release_all(){
+    ime_focus_detector_.reset();
+    touch_tap_.reset();
+    for(auto code:keys_)key(code,false);
+    keys_.clear();
+    for(unsigned i=0;i<5;++i)if(buttons_[i]){mouse_button(i,false);buttons_[i]=false;}
+    touch_fallback_.reset();
+    touch_injector_.cancel_all(system_host,[]{return follow_input_desktop();});
+  }
   // One line a user can quote when a client still falls back to absolute input.
   void log_session_caps(uint16_t caps){
     if(caps_logged_)return;
@@ -1017,6 +1147,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     if(!handle)return uint8_t(rp::CursorShape::arrow);
     static const std::pair<LPCTSTR,rp::CursorShape> table[]={
       {IDC_ARROW,rp::CursorShape::arrow},
+      {IDC_UPARROW,rp::CursorShape::arrow},
       {IDC_IBEAM,rp::CursorShape::ibeam},
       {IDC_HAND,rp::CursorShape::hand},
       {IDC_CROSS,rp::CursorShape::cross},
@@ -1033,17 +1164,21 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     for(const auto& [id,shape]:table){
       if(handle==LoadCursor(nullptr,id))return uint8_t(shape);
     }
-    return uint8_t(rp::CursorShape::arrow);
+    return uint8_t(rp::CursorShape::custom);
   }
   static bool cursor_image(HCURSOR handle,const rp::DisplayGeometry& geometry,rp::CursorImage& out){
-    HDC dc=GetDC(nullptr);std::unique_ptr<webrtc::MouseCursor> cursor(webrtc::CreateMouseCursorFromHCursor(dc,handle));ReleaseDC(nullptr,dc);
+    if(!handle)return false;
+    HDC dc=GetDC(nullptr);
+    if(!dc)return false;
+    std::unique_ptr<webrtc::MouseCursor> cursor(webrtc::CreateMouseCursorFromHCursor(dc,handle));
+    ReleaseDC(nullptr,dc);
     if(!cursor||!cursor->image())return false;
     const auto* frame=cursor->image();const int w=frame->size().width(),h=frame->size().height();if(w<1||h<1)return false;
     const double shrink=std::max({1.0,double(w)/rp::cursor_max_side,double(h)/rp::cursor_max_side});
     const int tw=std::clamp(int(std::lround(w/shrink)),1,rp::cursor_max_side),th=std::clamp(int(std::lround(h/shrink)),1,rp::cursor_max_side);
     out.width=tw;out.height=th;out.bgra.assign(size_t(tw)*th*4,0);
     if(tw==w&&th==h)for(int y=0;y<h;++y)memcpy(&out.bgra[size_t(y)*w*4],frame->data()+size_t(y)*frame->stride(),size_t(w)*4);
-    else libyuv::ARGBScale(frame->data(),frame->stride(),w,h,out.bgra.data(),tw*4,tw,th,libyuv::kFilterBox);
+    else if(libyuv::ARGBScale(frame->data(),frame->stride(),w,h,out.bgra.data(),tw*4,tw,th,libyuv::kFilterBox)!=0)return false;
     // The wire format is premultiplied; never let a color channel exceed alpha.
     for(size_t i=0;i<out.bgra.size();i+=4)for(int c=0;c<3;++c)out.bgra[i+c]=std::min(out.bgra[i+c],out.bgra[i+3]);
     out.hot_x=std::clamp(int(cursor->hotspot().x()/shrink),0,tw-1);out.hot_y=std::clamp(int(cursor->hotspot().y()/shrink),0,th-1);
@@ -1052,12 +1187,17 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   }
  private:
   void send_cursor_image(HCURSOR handle,const rp::DisplayGeometry& geometry){
-    if(handle==cursor_handle_)return;
+    const auto now=now_ms();
+    if(handle==cursor_handle_ && now<cursor_refresh_at_)return;
+    if(backlog()+rp::header_size+rp::cursor_header_size>24576)return;
     rp::CursorImage image;
     if(!cursor_image(handle,geometry,image)){
       // Unconvertible cursor: id 0 returns the client to its built-in shapes.
       if(cursor_selected_)send(rp::Type::cursor_image,rp::cursor_select_payload(0));
-      cursor_selected_=0;cursor_handle_=handle;return;
+      cursor_selected_=0;
+      cursor_handle_=handle;
+      cursor_refresh_at_=now+100;
+      return;
     }
     if(image.id!=cursor_selected_){
       if(cursor_cache_.contains(image.id))send(rp::Type::cursor_image,rp::cursor_select_payload(image.id));
@@ -1070,6 +1210,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
       cursor_selected_=image.id;
     }
     cursor_handle_=handle;
+    cursor_refresh_at_=now+1000;
   }
   // All control messages use the original relay connection.
   void send(rp::Type type,const std::vector<uint8_t>& payload){
@@ -1085,6 +1226,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   // hundred bytes a second; 50 stale positions a second queued ahead of pongs delayed
   // them past the client's 20 s heartbeat. Unsent state is retried on a later tick.
   void send_cursor(const std::vector<uint8_t>& payload){
+    // Exclude the acknowledged input sequence. Heartbeats advance it too.
     if(payload==cursor_sent_&&now_ms()-cursor_sent_at_<1000)return;
     auto bytes=rp::encode(rp::Type::cursor,epoch_,out_sequence_+1,payload);
     webrtc::DataBuffer buffer(webrtc::CopyOnWriteBuffer(bytes.data(),bytes.size()),true);
@@ -1137,15 +1279,14 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
         const auto start=rp::rdpt::rdpt_start_rate_bps(max_bps,recovered_start);
         RdptRelaySetup relay;
         if(!ice_.username.empty()){
-            // Only the exact configured server endpoints are allowed. Matching any IPv6
-            // address by port alone would let a client redirect the host's authenticated bind.
-            for(const auto& r:offer->relays)if(ice_.allows_rdpt_relay(r))relay.relays.push_back(r);
+          if(auto selected=ice_.selected_relay(*offer)) relay.relays.push_back(*selected);
           relay.username=ice_.username;relay.password=ice_.password;
         }
         if(relay.relays.empty()){rdpt_send("rdpt-reject relay_required");std::cout<<"RDPT_REJECT relay_required\n";continue;}
         desktop_->set_rdpt_active(true);
         const auto geo=desktop_->geometry();
-        rdpt_=std::make_unique<RdptHost>(*offer,desktop_.get(),quality.fps,start,max_bps,relay,desktop_->capture_plan(),geo.width,geo.height);
+        rdpt_=std::make_unique<RdptHost>(*offer,desktop_.get(),quality.fps,start,max_bps,relay,desktop_->capture_plan(),geo.width,geo.height,
+            std::move(warm_nvenc_),[events=desktop_->events]{events->notify();});
         rdpt_->set_lock_resolution(quality.lock_resolution);
         if(!rdpt_->open()){rdpt_.reset();desktop_->set_rdpt_active(false);rdpt_send("rdpt-reject socket");std::cout<<"RDPT_REJECT socket\n";continue;}
         std::cout<<"RDPT_OFFER start_kbps="<<start/1000<<" max_kbps="<<max_bps/1000<<" relays="<<relay.relays.size()<<'\n';
@@ -1172,7 +1313,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     }
     if(!rdpt_)return;
     if(auto answer=rdpt_->take_answer())rdpt_send(*answer);
-    if(auto ctrl=rdpt_->take_control())rdpt_send(*ctrl);
+    while(auto ctrl=rdpt_->take_control())rdpt_send(*ctrl);
     if(rdpt_start_wanted_&&rdpt_->locked()){rdpt_start_wanted_=false;rdpt_->start();}
     if(rdpt_->software_fallback())desktop_->cap_for_software(1280,720,30);
     else desktop_->cap_for_software(0,0,0);
@@ -1193,6 +1334,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   std::vector<std::unique_ptr<ChannelEvents>> observers_;
   webrtc::scoped_refptr<webrtc::DataChannelInterface> rdpt_channel_;
   std::vector<std::string> rdpt_inbox_;
+  std::unique_ptr<NvEncoder> warm_nvenc_;
   std::unique_ptr<RdptHost> rdpt_;
   bool require_rdpt_=false,rdpt_video_=false,rdpt_start_wanted_=false,rdpt_strict_=false,rdpt_ever_active_=false,webrtc_selected_=false;
   std::mutex signal_mutex_;
@@ -1208,10 +1350,12 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
 #endif
   TouchInjector touch_injector_;
   AsyncTextFocusDetector ime_focus_detector_;
+  std::optional<TouchContact> touch_tap_;
   rp::PointerSequence pointer_sequence_;
   webrtc::scoped_refptr<webrtc::DataChannelInterface> pointer_;
   std::vector<uint8_t> cursor_sent_;int64_t cursor_sent_at_=0;
   bool cursor_subscribed_=false;HCURSOR cursor_handle_=nullptr;uint32_t cursor_selected_=0;rp::CursorCacheMirror cursor_cache_;
+  int64_t cursor_refresh_at_=0;
   int64_t relative_exited_at_=0,inject_denied_since_=0;
   struct TouchFallback { uint16_t id=0; int32_t down_x=0,down_y=0,last_x=0,last_y=0; bool scrolled=false; };
   bool welcomed_=false,silence_released_=false,relative_mode_=false,cursor_locked_=false,buttons_[5]={};std::optional<TouchFallback> touch_fallback_;rp::DisplayGeometry geometry_;std::set<uint16_t> keys_;int64_t last_received_=0;
@@ -1221,11 +1365,44 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
 
 #include "self_test.hpp"
 
-static void clamp_quality_for_mf(rp::Quality& q){
+static bool run_custom_cursor_check(){
+  std::array<uint8_t,32*4> and_mask{},xor_mask{};
+  and_mask.fill(0xff);
+  for(int row=6;row<26;++row)xor_mask[row*4+2]=0x80;
+  xor_mask[16*4+1]=xor_mask[16*4+2]=0xff;
+  HCURSOR handle=CreateCursor(GetModuleHandleW(nullptr),16,16,32,32,and_mask.data(),xor_mask.data());
+  if(!handle)return false;
+  const auto shape=HostSession::cursor_shape_from_hcursor(handle);
+  rp::CursorImage image;
+  const bool converted=HostSession::cursor_image(handle,{800,600,0,0,800,600},image);
+  DestroyCursor(handle);
+  size_t black=0,white=0,transparent=0;
+  for(size_t offset=0;offset<image.bgra.size();offset+=4){
+    if(!image.bgra[offset+3])++transparent;
+    else if(image.bgra[offset]==0)++black;
+    else if(image.bgra[offset]==255)++white;
+  }
+  const bool valid=shape==uint8_t(rp::CursorShape::custom) && converted && rp::valid_cursor_image(image) &&
+      image.hot_x==16 && image.hot_y==16 && black && white && transparent && !rp::cursor_image_payloads(image).empty();
+  std::cout<<"CURSOR_CHECK custom_xor shape="<<int(shape)<<" black="<<black<<" white="<<white
+           <<" transparent="<<transparent<<" result="<<(valid?"PASS":"FAIL")<<'\n';
+  HCURSOR resize=CopyCursor(LoadCursor(nullptr,IDC_SIZENESW));
+  if(!resize)return false;
+  const auto resize_shape=HostSession::cursor_shape_from_hcursor(resize);
+  rp::CursorImage resize_image;
+  const bool resize_valid=resize_shape==uint8_t(rp::CursorShape::custom) &&
+      HostSession::cursor_image(resize,{800,600,0,0,800,600},resize_image) &&
+      rp::valid_cursor_image(resize_image) && !rp::cursor_image_payloads(resize_image).empty();
+  DestroyCursor(resize);
+  std::cout<<"CURSOR_CHECK custom_resize shape="<<int(resize_shape)<<" result="<<(resize_valid?"PASS":"FAIL")<<'\n';
+  return valid && resize_valid;
+}
+
+static void clamp_quality_for_mf(rp::Quality& q, bool has_nvenc){
   const char* pref=std::getenv("RDPPLUS_RDPT_ENCODER");
   const bool force_mf=pref&&(std::string(pref)=="mf"||std::string(pref)=="software");
   const bool force_sw=pref&&std::string(pref)=="software";
-  if(!force_mf&&NvEncoder::available())return;
+  if(!force_mf&&has_nvenc)return;
   if(!force_sw&&MfH264Encoder::hardware_available()){
     q.fps=std::min(q.fps,60);
     if(q.width>1920||q.height>1080){
@@ -1260,7 +1437,7 @@ int main(int argc,char** argv){
        !SetEnvironmentVariableW(L"RDPPLUS_STATUS_FILE",(dir/L"host-status.txt").c_str()))return 2;
     // Open once with sharing so both streams and live diagnostics can use it.
     // freopen_s exclusively locks the file and a second open aborts startup.
-    FILE* log=_wfsopen((dir/L"rdpplus-host.exe.log").c_str(),L"a",_SH_DENYNO);
+    FILE* log=managed_io::open_log(dir);
     if(!log)return 2;
     bool redirected=_dup2(_fileno(log),_fileno(stdout))==0 && _dup2(_fileno(log),_fileno(stderr))==0;
     fclose(log);
@@ -1284,7 +1461,7 @@ int main(int argc,char** argv){
   }
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);SetConsoleCtrlHandler(stop_handler,TRUE);
   if(argc==2&&std::string(argv[1])=="--gpu-capture-check")return run_gpu_capture_check()?0:1;
-  if(argc==2&&std::string(argv[1])=="--cursor-check")return run_cursor_check()?0:1;
+  if(argc==2&&std::string(argv[1])=="--cursor-check")return run_cursor_check() && run_custom_cursor_check()?0:1;
   webrtc::InitializeSSL();
   try{
     LauncherController controller;
@@ -1305,7 +1482,9 @@ int main(int argc,char** argv){
     dependencies.adm=audio;
     dependencies.audio_encoder_factory=webrtc::CreateBuiltinAudioEncoderFactory();dependencies.audio_decoder_factory=webrtc::CreateBuiltinAudioDecoderFactory();
     dependencies.audio_processing_builder=std::make_unique<webrtc::BuiltinAudioProcessingBuilder>();
-    dependencies.video_encoder_factory=std::make_unique<HostEncoderFactory>();
+    auto video_factory=std::make_unique<HostEncoderFactory>();
+    const bool has_nvenc=video_factory->has_nvenc();
+    dependencies.video_encoder_factory=std::move(video_factory);
     dependencies.video_decoder_factory=std::string(argv[1]).find("self-test")!=std::string::npos&&std::getenv("RDPPLUS_SELFTEST_H264")?std::unique_ptr<webrtc::VideoDecoderFactory>(std::make_unique<SelfTestDecoderFactory>()):webrtc::CreateBuiltinVideoDecoderFactory();
     // RDPPLUS_FEC=webrtc keeps the stock controller for comparison runs.
     if(const char* fec_mode=std::getenv("RDPPLUS_FEC");!fec_mode||std::string(fec_mode)!="webrtc")dependencies.fec_controller_factory=std::make_unique<HostFecControllerFactory>();
@@ -1328,48 +1507,108 @@ int main(int argc,char** argv){
     std::cout<<"Media path: DesktopCapturer + I420 conversion; NVENC H264 when available, software codec fallback.\n";
     if(media_test_host)std::cout<<"TEST FIXTURE: synthetic 640x360 video, keyboard/mouse injection disabled.\n";
     int poll_error_code=0;int64_t poll_error_logged=0;
+    // One outstanding long poll survives session teardown. A replacement
+    // already authenticated by the agent is handed directly to the next loop.
+    using PollResult = std::pair<int,std::string>;
+    std::future<PollResult> next_offer;
+    std::optional<PollResult> replacement;
+    std::optional<rp::SessionDisplay> display;
+    std::optional<rp::DisplayRequest> display_request;
+    int64_t restore_at=0;
+    auto poll=[conf=std::string(argv[1])](std::shared_ptr<SessionEvents> events={}){
+      return std::async(std::launch::async,[conf,events]{
+        auto result=Http(conf).request(L"GET","/v1/pending");
+        if(events)events->notify();
+        return result;
+      });
+    };
     while(controller.active()){
-      auto [code,pending]=http.request(L"GET","/v1/pending");
+      if(!replacement){
+        if(!next_offer.valid())next_offer=poll();
+        if(next_offer.wait_for(50ms)!=std::future_status::ready){
+          if(display&&now_ms()>=restore_at)display.reset();
+          continue;
+        }
+      }
+      auto [code,pending]=replacement?std::move(*replacement):next_offer.get();
+      replacement.reset();
+      if(display && (code!=200 || now_ms()>=restore_at))display.reset();
       if(code==200){
         controller.status("connecting");
         auto split=pending.find('\n');if(split==std::string::npos){controller.status("waiting");continue;}
         std::string id=pending.substr(0,split);
-        // Relay credentials come from the server; if it is briefly unreachable, refuse this
-        // one attempt (the client retries) instead of ending sharing.
-        IceConfig ice;
-        try{ice=http.ice();}catch(const std::exception& e){
-          std::cerr<<"SESSION_SKIPPED reason=ice "<<e.what()<<'\n';
-          http.request(L"DELETE","/v1/session?id="+id);controller.status("waiting");
-          std::this_thread::sleep_for(1000ms);continue;
-        }
-        auto quality=rp::quality_from_offer(pending.substr(split+1));
-        clamp_quality_for_mf(quality);
-        // Long high-rate UDP flows invite carrier throttling; desktop content rarely needs more.
-        quality.bitrate=std::min(quality.bitrate,12000000);
-        if(!media_test_host&&system_host&&reattach_disconnected_session_to_console(true))
-          std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        std::optional<rp::SessionDisplay> display;
-        if(!media_test_host)display.emplace(rp::requested_display(std::string_view(pending).substr(split+1),quality.width,quality.height),display_restore_file,system_host);
-        auto desktop=webrtc::make_ref_counted<DesktopSource>(media_test_host,quality);desktop->start();
-        std::cout<<"CLIENT kind="<<quality.client<<'\n';
-        std::cout<<"Video target "<<quality.width<<"x"<<quality.height<<" "<<quality.fps<<" fps, "<<quality.bitrate<<" bps"<<(quality.cellular?", cellular client":"")<<"\n";
-        {
-          std::unique_ptr<HostSession> session;
+        webrtc::scoped_refptr<DesktopSource> desktop;
+        std::unique_ptr<HostSession> session;
+        rp::Quality quality{};
+        const char* phase = "prepare";
+        auto reject = [&](const char* error) {
+          std::cerr << "SESSION_SKIPPED reason=" << phase << " error=" << error << '\n';
+          if (desktop) desktop->stop();
+          desktop = nullptr;
+          display.reset();
+          display_request.reset();
+          restore_at = 0;
+          const auto status = http.request(L"DELETE", "/v1/session?id=" + id).first;
+          if (status != 204 && status != 404)
+            std::cerr << "SESSION_REJECT failed status=" << status << '\n';
+          controller.status("waiting");
+        };
+        try {
+          // The local public agent has already authenticated this offer.
+          // Start credentials and the D3D/NVENC session before display matching.
+          auto credentials=std::async(std::launch::async,[&http]{return http.ice();});
+          auto warming=std::async(std::launch::async,[has_nvenc]{
+            const auto* pref=std::getenv("RDPPLUS_RDPT_ENCODER");
+            if(has_nvenc && (!pref || (std::string_view(pref)!="mf" && std::string_view(pref)!="software")))
+              return NvEncoder::prewarm();
+            return std::unique_ptr<NvEncoder>{};
+          });
+          quality=rp::quality_from_offer(pending.substr(split+1));
+          clamp_quality_for_mf(quality,has_nvenc);
+          quality.bitrate=std::min(quality.bitrate,12000000);
+          if(!media_test_host&&system_host&&reattach_disconnected_session_to_console(true))
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+          if(!media_test_host){
+            auto requested=rp::requested_display(std::string_view(pending).substr(split+1),quality.width,quality.height);
+            if(!display || requested!=display_request || !display->can_reuse()){
+              display.reset();
+              display.emplace(requested,display_restore_file,system_host);
+              display_request=requested;
+            }
+          }
+          desktop=webrtc::make_ref_counted<DesktopSource>(media_test_host,quality,has_nvenc);
+          desktop->start();
+          phase = "ice";
+          auto ice = credentials.get();
+          phase = "prewarm";
+          auto warm_nvenc=warming.get();
+          std::cout<<"CLIENT kind="<<quality.client<<'\n';
+          std::cout<<"Video target "<<quality.width<<"x"<<quality.height<<" "<<quality.fps<<" fps, "<<quality.bitrate<<" bps"<<(quality.cellular?", cellular client":"")<<"\n";
+          phase = "construct";
           std::exception_ptr failure;
-          const bool strict_host=!media_test_host&&rdpt_supported();
-          signal->BlockingCall([&]{try{session=std::make_unique<HostSession>(factory,desktop,pending.substr(split+1),ice,strict_host);}catch(...){failure=std::current_exception();}});
-          if(failure){desktop->stop();std::rethrow_exception(failure);}
+          const bool strict_host = !media_test_host && (warm_nvenc || rdpt_supported());
+          signal->BlockingCall([&] {
+            try {
+              session = std::make_unique<HostSession>(factory, desktop, pending.substr(split+1),
+                                                      ice, strict_host, std::move(warm_nvenc));
+            } catch (...) {
+              failure = std::current_exception();
+            }
+          });
+          if (failure) std::rethrow_exception(failure);
+        } catch (const std::exception& e) {
+          reject(e.what());
+          continue;
+        } catch (...) {
+          reject("unknown session construction exception");
+          continue;
+        }
+        {
           int64_t start=now_ms(),ice_at=start;bool answered=false;
           std::future<IceConfig> fresh;
-          std::future<std::pair<int,std::string>> next_offer;
-          int64_t offer_polled=start-1000;
           while(controller.active()&&!session->failed&&!desktop->failed){
-            // Keep remote signaling off the input/media tick. The public agent
-            // verifies signed offers and replay protection before this returns 200.
-            if(!next_offer.valid()&&now_ms()-offer_polled>=1000){
-              offer_polled=now_ms();
-              next_offer=std::async(std::launch::async,[conf=std::string(argv[1])]{return Http(conf).request(L"GET","/v1/pending");});
-            }
+            // Before the answer is accepted, pending returns our own offer.
+            if(answered&&!next_offer.valid())next_offer=poll(desktop->events);
             if(next_offer.valid()&&next_offer.wait_for(0s)==std::future_status::ready){
               auto [next_code,next]=next_offer.get();
               if(next_code==200){
@@ -1377,9 +1616,10 @@ int main(int argc,char** argv){
                 if(split!=std::string::npos&&next.substr(0,split)!=id){
                   auto next_quality=rp::quality_from_offer(next.substr(split+1));
                   std::cout<<"SESSION_TAKEOVER old_client="<<quality.client<<" new_client="<<next_quality.client<<" old_elapsed_ms="<<now_ms()-start<<'\n';
+                  replacement.emplace(next_code,std::move(next));
                   signal->BlockingCall([&]{session->takeover();});
                   const auto deadline=now_ms()+HostSession::takeover_ack_ms;
-                  while(!session->takeover_ack&&now_ms()<deadline)std::this_thread::sleep_for(20ms);
+                  while(!session->takeover_ack&&now_ms()<deadline)desktop->events->wait(10ms);
                   std::cout<<"TAKEOVER_NOTICE ack="<<session->takeover_ack<<'\n';
                   break;
                 }
@@ -1392,14 +1632,18 @@ int main(int argc,char** argv){
             }
             if(!answered){auto answer=session->answer();if(!answer.empty()){answered=http.request(L"PUT","/v1/answer?id="+id,answer).first==204;if(!answered)break;}else if(now_ms()-start>30000)break;}
             if(!session->ready&&now_ms()-start>45000)break;
-            signal->BlockingCall([&]{session->tick();});std::this_thread::sleep_for(20ms);
+            signal->BlockingCall([&]{session->tick();});
+            desktop->events->wait(10ms);
             if(session->ready)controller.status("connected");
           }
           if(fresh.valid())fresh.wait();
           signal->BlockingCall([&]{session.reset();});
         }
         desktop->stop();desktop=nullptr;
-        display.reset();
+        // Preserve the original restore point through a brief reconnect.
+        // A different request always restores before applying the new mode.
+        restore_at=now_ms()+750;
+        if(!controller.active())display.reset();
         http.request(L"DELETE","/v1/session?id="+id);
         std::cout<<"Session ended; held input released.\n";
         controller.status("waiting");
@@ -1408,10 +1652,9 @@ int main(int argc,char** argv){
         // 502 (server unreachable), 404 (room being renewed), 403 (one bad offer) and
         // timeouts are transient: keep waiting so a network blip never ends sharing.
         if(code!=poll_error_code||now_ms()-poll_error_logged>60000){std::cerr<<"PENDING_POLL status="<<code<<'\n';poll_error_code=code;poll_error_logged=now_ms();}
-        std::this_thread::sleep_for(code==0||code==502?2000ms:1000ms);
       }
-      std::this_thread::sleep_for(200ms);
     }
+    display.reset();
     factory=nullptr;
     signal->Stop();worker->Stop();network->Stop();
     controller.status("stopped");

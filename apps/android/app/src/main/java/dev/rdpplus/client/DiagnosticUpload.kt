@@ -6,7 +6,6 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -75,9 +74,6 @@ internal class DiagnosticUploadQueue(
     private var lastBatchIncludedDropped = false
     private var generation = 0L
     private var persistenceScheduled = false
-    @Volatile var retired: Boolean = false
-        private set
-    fun retire() { retired = true }
     internal fun storagePath(): String? = storage?.absolutePath
     init { require(capacity >= 2) }
     @Synchronized fun offer(raw: String, atMs: Long): Boolean {
@@ -196,7 +192,6 @@ internal class DiagnosticUploadQueue(
                 require(UUID.fromString(device).toString() == device && UUID.fromString(session).toString() == session)
                 require(file.name == session + ".queue")
                 val queue = DiagnosticUploadQueue(device, name, session, storage = file, storageFailure = failure)
-                queue.retire()
                 queue.sequence = input.readLong(); queue.dropped = input.readLong(); queue.droppedAtMs = input.readLong()
                 queue.droppedSeq = if (formatVersion == 2) input.readLong() else if (queue.dropped > 0) ++queue.sequence else 0L
                 val count = input.readInt()
@@ -216,32 +211,71 @@ internal class DiagnosticUploadQueue(
     }
 }
 
-/** Shared queue objects prevent reconnecting sessions from overwriting each other's acknowledgements. */
-internal object DiagnosticSpool {
-    private val live = LinkedHashMap<String, DiagnosticUploadQueue>()
-    @Synchronized fun current(directory: File, device: String, name: String, failure: (String) -> Unit): DiagnosticUploadQueue {
-        val session = UUID.randomUUID().toString()
-        val file = File(directory, session + ".queue")
-        return DiagnosticUploadQueue(device, name, session, storage = file, storageFailure = failure).also { live[file.absolutePath] = it }
+/** A destination binds both certificate trust and the local spool to one HTTPS authority. */
+internal class DiagnosticDestination(server: String, pin: String) {
+    private val url = java.net.URI(server.trimEnd('/'))
+    private val fingerprint = pin.lowercase(java.util.Locale.ROOT)
+    init {
+        require(url.scheme == "https" && url.host != null && url.userInfo == null &&
+            url.query == null && url.fragment == null && url.path.isNullOrEmpty() &&
+            (url.port == -1 || url.port in 1..65535)) { "服务器地址不正确" }
+        require(fingerprint.matches(Regex("[a-f0-9]{64}"))) { "缺少或无效的服务器证书指纹" }
     }
-    @Synchronized fun restore(directory: File, current: DiagnosticUploadQueue, failure: (String) -> Unit): List<DiagnosticUploadQueue> {
-        directory.listFiles()?.filter { it.isFile && it.name.endsWith(".queue") }?.sortedBy { it.lastModified() }?.forEach { file ->
-            if (file.absolutePath !in live) {
-                try { live[file.absolutePath] = DiagnosticUploadQueue.restore(file, failure) }
-                catch (error: Exception) {
-                    failure("DIAGNOSTICS_RESTORE_ERROR type=" + error.javaClass.simpleName)
-                    if (!file.delete()) throw IllegalStateException("Could not remove invalid diagnostic queue", error)
-                }
+    private val authority = url.host.lowercase(java.util.Locale.ROOT) + ":" + (if (url.port == -1) 443 else url.port)
+    val scope = java.security.MessageDigest.getInstance("SHA-256")
+        .digest("$authority|$fingerprint".toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+
+    fun directory(filesDir: File) = File(File(filesDir, "diagnostic-outbox"), scope)
+
+    fun matches(server: String, pin: String): Boolean =
+        fingerprint.equals(pin, ignoreCase = true) && url.toString().equals(server.trimEnd('/'), ignoreCase = true)
+}
+
+/** A path belongs to exactly one uploader until its last acknowledgement is persisted.
+ * Never run queue callbacks, read queue contents or perform HTTP under this monitor. */
+internal object DiagnosticSpool {
+    private val owners = mutableMapOf<String, DiagnosticUploadQueue>()
+
+    fun current(directory: File, device: String, name: String, failure: (String) -> Unit): DiagnosticUploadQueue {
+        val session = UUID.randomUUID().toString()
+        val file = File(directory, "$session.queue")
+        return DiagnosticUploadQueue(device, name, session, storage = file, storageFailure = failure).also { reserve(it) }
+    }
+
+    @Synchronized private fun reserve(owner: DiagnosticUploadQueue) {
+        val path = owner.storagePath() ?: return
+        check(path !in owners || owners[path] === owner)
+        owners[path] = owner
+    }
+
+    fun claim(directory: File, owner: DiagnosticUploadQueue): List<File> {
+        if (!directory.exists()) return emptyList()
+        val files = directory.listFiles { file -> file.extension == "queue" } ?: throw IOException("无法读取日志目录")
+        val claimed = synchronized(this) {
+            files.filter { it.absolutePath !in owners }.onEach { owners[it.absolutePath] = owner }
+        }
+        // A previous owner may have drained a file between listing it and claiming it.
+        return claimed.filter { Files.isRegularFile(it.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) }
+    }
+
+    @Synchronized fun release(owner: DiagnosticUploadQueue) {
+        owners.entries.removeAll { it.value === owner }
+    }
+
+    fun restore(directory: File, current: DiagnosticUploadQueue, failure: (String) -> Unit): List<DiagnosticUploadQueue> {
+        val queues = mutableListOf<DiagnosticUploadQueue>()
+        for (file in claim(directory, current).sortedBy { it.lastModified() }) {
+            try { queues.add(DiagnosticUploadQueue.restore(file, failure)) }
+            catch (error: Exception) {
+                failure("DIAGNOSTICS_RESTORE_ERROR type=" + error.javaClass.simpleName)
+                if (!file.delete()) throw IllegalStateException("Could not remove invalid diagnostic queue", error)
             }
         }
-        val queues = live.filterKeys { File(it).absoluteFile.parentFile == directory.absoluteFile }.values.filter { it.size() > 0 }.sortedBy { it === current }.toMutableList()
-        if (current !in queues) queues.add(current)
+        queues.add(current)
         while (queues.size > 8) {
-            val expired = queues.first { it !== current }
-            val count = expired.discard(); queues.remove(expired)
+            val count = queues.removeAt(0).discard()
             current.offer("DIAGNOSTICS_DROPPED count=$count reason=spool_limit", System.currentTimeMillis())
         }
-        live.entries.removeAll { it.value.retired && it.value.size() == 0 }
         return queues
     }
 }
@@ -254,7 +288,9 @@ internal class DiagnosticUploader(
     private val intervalMs: Long = 5000L,
     private val retryBaseMs: Long = 1000L,
     private val historyDirectory: File? = null,
-    private val onPendingRemaining: () -> Unit = {}
+    private val onPendingRemaining: () -> Unit = {},
+    /** Routine samples stay local unless explicitly enabled. Urgent failures still upload. */
+    private val routineUploads: Boolean = true
 ) {
     private val executor = Executors.newSingleThreadScheduledExecutor { task -> Thread(task, "diagnostics-upload").apply { isDaemon = true } }
     private val lock = Any()
@@ -262,29 +298,26 @@ internal class DiagnosticUploader(
     private var due = Long.MAX_VALUE
     private var retryAt = 0L
     private var failures = 0
-    private var closingAt = Long.MAX_VALUE
+    @Volatile private var closingAt = Long.MAX_VALUE
     private var finishing = false
     private val completion = CompletableFuture<Boolean>()
     private var queues: List<DiagnosticUploadQueue>? = null
     private var retryBatch: Pair<DiagnosticUploadQueue, DiagnosticBatch>? = null
-    private fun pendingQueues(): List<DiagnosticUploadQueue> = synchronized(OUTBOX_LOCK) {
-        queues ?: (historyDirectory?.let { DiagnosticSpool.restore(it, queue, failure) } ?: listOf(queue)).also { pending ->
-            queues = pending
-            ACTIVE_OUTBOX_FILES.addAll(pending.mapNotNull { q -> q.storagePath() })
-        }
-    }
-    private fun pendingCount(): Int = pendingQueues().sumOf { it.size() }
+    // Only the upload worker loads history. The UI never has to enter the spool monitor.
+    private fun pendingQueues(): List<DiagnosticUploadQueue> = queues ?:
+        (historyDirectory?.let { DiagnosticSpool.restore(it, queue, failure) } ?: listOf(queue)).also { queues = it }
+    private fun pendingCount(): Int = (queues ?: listOf(queue)).sumOf { it.size() }
     private fun now() = System.nanoTime() / 1_000_000L
     fun offer(line: String, atMs: Long = System.currentTimeMillis()) {
         synchronized(lock) {
             if (completion.isDone || finishing || closingAt != Long.MAX_VALUE) return
+            if (!routineUploads && !DiagnosticPrivacy.urgent(line)) return
             queue.offer(line, atMs)
             scheduleLocked(if (DiagnosticPrivacy.urgent(line)) 0 else intervalMs)
         }
     }
     fun flush() { synchronized(lock) { scheduleLocked(0) } }
     fun close(flushMs: Long = 15_000L): CompletableFuture<Boolean> = synchronized(lock) {
-        queue.retire()
         if (closingAt == Long.MAX_VALUE) closingAt = now() + flushMs
         scheduleLocked(0); completion
     }
@@ -303,9 +336,10 @@ internal class DiagnosticUploader(
         try { DiagnosticUploadQueue.awaitPersistence() }
         catch (error: Exception) { failure("DIAGNOSTICS_STORAGE_WAIT_ERROR type=" + error.javaClass.simpleName) }
         val remaining = pendingCount()
-        synchronized(lock) { completion.complete(success); scheduled?.cancel(false); scheduled = null; executor.shutdown() }
+        DiagnosticSpool.release(queue)
+        executor.shutdown()
+        completion.complete(success)
         if (!success && remaining > 0) onPendingRemaining()
-        synchronized(OUTBOX_LOCK) { ACTIVE_OUTBOX_FILES.removeAll(queues.orEmpty().mapNotNull { it.storagePath() }.toSet()) }
     }
     private fun upload() {
         try { uploadNext() }
@@ -322,7 +356,7 @@ internal class DiagnosticUploader(
         if (now() >= closingAt) { failure("DIAGNOSTICS_UPLOAD_INCOMPLETE pending=" + pendingCount()); finish(false); return }
         val selected = retryBatch ?: pendingQueues().firstOrNull { it.size() > 0 }?.let { selectedQueue -> selectedQueue.batch()?.let { selectedQueue to it } }
         if (selected == null) {
-            if (synchronized(lock) { closingAt != Long.MAX_VALUE }) finish(true)
+            if (synchronized(lock) { closingAt != Long.MAX_VALUE && pendingCount() == 0 }) finish(true)
             return
         }
         val (selectedQueue, batch) = selected
@@ -351,8 +385,6 @@ internal class DiagnosticUploader(
         if (drained) finish(true)
     }
     companion object {
-        internal val OUTBOX_LOCK = Any()
-        internal val ACTIVE_OUTBOX_FILES = ConcurrentHashMap.newKeySet<String>()
         internal fun acknowledgedThrough(json: String): Long? =
             Regex("""^\s*\{\s*"acceptedThrough"\s*:\s*(\d+)\s*\}\s*$""").matchEntire(json)?.groupValues?.get(1)?.toLongOrNull()
     }
@@ -363,83 +395,88 @@ data class ManualUploadResult(val ok: Boolean, val uploadedCount: Int, val messa
 /** Synchronous by design; callers should invoke this from a worker thread. */
 object ManualDiagnosticUpload {
     private val uploading = AtomicBoolean(false)
-    fun uploadNow(context: Context, serverUrl: String, pin: String, roomToken: String? = null,
-                  room: String? = null, loginToken: String? = null, deviceId: String? = null,
-                  deviceName: String? = null, currentSnapshot: String? = null): ManualUploadResult {
-        val result = upload(context, serverUrl, pin, roomToken, room, loginToken, deviceId, deviceName, currentSnapshot) { json, auth, targetRoom, base -> sendHttps(json, auth, targetRoom, base, pin) }
+    fun uploadNow(context: Context, serverUrl: String, pin: String, roomCapability: String? = null,
+                  room: String? = null, deviceName: String? = null, currentSnapshot: String? = null): ManualUploadResult {
+        val destination = DiagnosticDestination(serverUrl, pin)
+        val profile = DeviceAccount(context).read()
+        val config = profile.optJSONObject("config")
+        val matches = config != null && destination.matches(config.optString("server"), config.optString("pin"))
+        val account = if (matches) profile.optString("token").takeIf { it.isNotBlank() } else null
+        val directory = destination.directory(context.filesDir)
+        val result = uploadDirectory(directory, serverUrl, pin, roomCapability, room, account,
+            DiagnosticDevice.id(context), deviceName, currentSnapshot) { json, auth, targetRoom, base ->
+            sendHttps(json, auth, targetRoom, base, pin)
+        }
         if (!result.ok && result.message.contains("后台补传")) DiagnosticUploadJobService.schedule(context)
         return result
     }
 
-    internal fun upload(context: Context, serverUrl: String, pin: String, roomToken: String?, room: String?,
+    /** File-backed, single-destination store with a caller-supplied transport. Android's
+     * shared filesDir must go through uploadNow for profile verification and scope selection. */
+    internal fun upload(filesDir: File, serverUrl: String, pin: String, roomCapability: String?, room: String?,
                         loginToken: String?, deviceId: String?, deviceName: String?, currentSnapshot: String?,
                         send: (String, String?, String?, String) -> Pair<Int, String>): ManualUploadResult =
-        upload(context.filesDir, serverUrl, pin, roomToken, room, loginToken?.takeIf { it.isNotBlank() } ?: runCatching { DeviceAccount(context).read().optString("token").takeIf { it.isNotBlank() } }.getOrNull(), deviceId, deviceName, currentSnapshot, send)
+        uploadDirectory(File(filesDir, "diagnostic-outbox"), serverUrl, pin, roomCapability, room,
+            loginToken, deviceId, deviceName, currentSnapshot, send)
 
-    internal fun upload(filesDir: File, serverUrl: String, pin: String, roomToken: String?, room: String?,
+    internal fun uploadDirectory(directory: File, serverUrl: String, pin: String, roomCapability: String?, room: String?,
                         loginToken: String?, deviceId: String?, deviceName: String?, currentSnapshot: String?,
                         send: (String, String?, String?, String) -> Pair<Int, String>): ManualUploadResult {
+        if (!pin.matches(Regex("[a-fA-F0-9]{64}"))) return ManualUploadResult(false, 0, "缺少或无效的服务器证书指纹")
+        val account = loginToken?.takeIf { it.isNotBlank() }
+        val capability = roomCapability?.takeIf { it.isNotBlank() && !room.isNullOrBlank() }
+        if (capability == null && account == null) return ManualUploadResult(false, 0, "请先登录账号或连接服务器")
         if (!uploading.compareAndSet(false, true)) return ManualUploadResult(false, 0, "正在上传日志，请稍候")
-        return try { uploadUnlocked(filesDir, serverUrl, pin, roomToken, room, loginToken, deviceId, deviceName, currentSnapshot, send) }
-        finally { uploading.set(false) }
-    }
-
-    private fun uploadUnlocked(filesDir: File, serverUrl: String, pin: String, roomToken: String?, room: String?,
-                        loginToken: String?, deviceId: String?, deviceName: String?, currentSnapshot: String?,
-                        send: (String, String?, String?, String) -> Pair<Int, String>): ManualUploadResult {
         var count = 0
-        return try {
-            if (!pin.matches(Regex("[a-fA-F0-9]{64}"))) return ManualUploadResult(false, count, "缺少或无效的服务器证书指纹")
-            val token = loginToken?.takeIf { it.isNotBlank() }
-            if (roomToken.isNullOrBlank() && token.isNullOrBlank()) return ManualUploadResult(false, count, "请先登录账号或连接服务器")
-            synchronized(DiagnosticUploader.OUTBOX_LOCK) {
-                val root = File(filesDir, "diagnostic-outbox")
-                val queues = mutableListOf<DiagnosticUploadQueue>()
-                if (root.exists()) root.walkTopDown().filter { it.isFile && it.extension == "queue" && it.absolutePath !in DiagnosticUploader.ACTIVE_OUTBOX_FILES }.forEach { file ->
-                    try { queues.add(DiagnosticUploadQueue.restore(file) {}) }
-                    catch (error: Exception) {
-                        if (!file.delete()) android.util.Log.e("VeloDeskDiagnostics", "无法删除损坏队列: ${file.absolutePath}", error)
-                        val marker = DiagnosticUploadQueue(deviceId ?: UUID.randomUUID().toString(), deviceName ?: "Android")
-                        marker.offer("DIAGNOSTICS_CORRUPT_SKIPPED reason=${error.javaClass.simpleName}", System.currentTimeMillis())
-                        queues.add(marker)
+        val device = deviceId ?: UUID.randomUUID().toString()
+        val name = deviceName ?: "Android"
+        val failure: (String) -> Unit = { android.util.Log.w("VeloDeskDiagnostics", it) }
+        val snapshot = DiagnosticSpool.current(directory, device, name, failure)
+        try {
+            val files = DiagnosticSpool.claim(directory, snapshot).sortedBy { it.lastModified() }
+            currentSnapshot.orEmpty().lineSequence().take(10000).forEach { snapshot.offer(it, System.currentTimeMillis()) }
+            // Restore one queue at a time. Only file ownership spans retries and network I/O.
+            val queues = files.asSequence().map { file ->
+                try { DiagnosticUploadQueue.restore(file, failure) }
+                catch (error: Exception) {
+                    if (!file.delete()) throw IOException("无法删除损坏的日志队列", error)
+                    DiagnosticUploadQueue(device, name).apply {
+                        offer("DIAGNOSTICS_CORRUPT_SKIPPED reason=${error.javaClass.simpleName}", System.currentTimeMillis())
                     }
                 }
-                val scopeKey = serverUrl.trimEnd('/').removePrefix("https://").removePrefix("http://") + "|" + pin.lowercase(java.util.Locale.ROOT)
-                val scope = sha256(scopeKey)
-                val scopeDirectory = File(root, scope).also { it.mkdirs() }
-                val snapshotSession = UUID.randomUUID().toString()
-                val snapshotQueue = DiagnosticUploadQueue(deviceId ?: UUID.randomUUID().toString(), deviceName ?: "Android", snapshotSession, storage = File(scopeDirectory, "$snapshotSession.queue"))
-                currentSnapshot.orEmpty().lineSequence().take(10000).forEach { snapshotQueue.offer(it, System.currentTimeMillis()) }
-                if (snapshotQueue.size() > 0) queues.add(snapshotQueue)
-                for (queue in queues) while (queue.size() > 0) {
-                    val batch = queue.batch(DiagnosticUploadQueue.MAX_BATCH_EVENTS) ?: break
-                    var (status, body) = if (!roomToken.isNullOrBlank() && !room.isNullOrBlank()) sendWithRetry(batch.json, roomToken, room, serverUrl, send) else 401 to ""
-                    if (status == 401 || status == 403) {
-                        if (token.isNullOrBlank()) return@synchronized ManualUploadResult(false, count, "请先登录账号或连接服务器")
-                        val fallback = sendWithRetry(batch.json, token, null, serverUrl, send)
-                        status = fallback.first; body = fallback.second
-                    }
-                    if (status !in 200..299) {
-                        val message = when {
-                            status == 429 -> "服务器请求过于频繁（HTTP 429），已加入后台补传队列"
-                            status in 500..599 -> "服务器暂不可用（HTTP $status），已加入后台补传队列"
-                            status == 401 || status == 403 -> "登录已过期，请重新登录"
-                            else -> "上传失败（HTTP $status）"
-                        }
-                        DiagnosticUploadQueue.awaitPersistence()
-                        return@synchronized ManualUploadResult(false, count, message)
-                    }
-                    val ack = DiagnosticUploader.acknowledgedThrough(body)
-                    if (ack == null || ack < batch.events.last().seq) return@synchronized ManualUploadResult(false, count, "上传失败（服务器确认无效）")
-                    count += batch.events.size
-                    queue.acknowledge(batch.events.last().seq)
+            } + sequenceOf(snapshot)
+            for (queue in queues) while (queue.size() > 0) {
+                val batch = queue.batch() ?: break
+                var response = capability?.let { sendWithRetry(batch.json, it, room, serverUrl, send) }
+                if (response == null || response.first == 401 || response.first == 403) {
+                    if (account == null) return ManualUploadResult(false, count, "请先登录账号或连接服务器")
+                    response = sendWithRetry(batch.json, account, null, serverUrl, send)
                 }
-                ManualUploadResult(true, count, "已上传 $count 条日志")
+                val (status, body) = response
+                if (status !in 200..299) {
+                    val message = when (status) {
+                        429 -> "服务器请求过于频繁（HTTP 429），已加入后台补传队列"
+                        in 500..599 -> "服务器暂不可用（HTTP $status），已加入后台补传队列"
+                        401, 403 -> "登录已过期，请重新登录"
+                        else -> "上传失败（HTTP $status）"
+                    }
+                    return ManualUploadResult(false, count, message)
+                }
+                val ack = DiagnosticUploader.acknowledgedThrough(body)
+                if (ack == null || ack < batch.events.last().seq) return ManualUploadResult(false, count, "上传失败（服务器确认无效）")
+                count += batch.events.size
+                queue.acknowledge(batch.events.last().seq)
             }
+            return ManualUploadResult(true, count, "已上传 $count 条日志")
         } catch (error: Exception) {
-            runCatching { DiagnosticUploadQueue.awaitPersistence() }
-            val message = if (error is IOException || error is java.net.SocketTimeoutException || error.cause is IOException) "网络连接超时，已加入后台补传队列" else (error.message ?: error.javaClass.simpleName)
-            ManualUploadResult(false, count, if (message.contains("已加入后台")) message else "上传失败（$message）")
+            val message = if (error is IOException) "上传失败，已加入后台补传队列" else "上传失败（${error.javaClass.simpleName}）"
+            return ManualUploadResult(false, count, message)
+        } finally {
+            try { DiagnosticUploadQueue.awaitPersistence() }
+            finally {
+                DiagnosticSpool.release(snapshot)
+                uploading.set(false)
+            }
         }
     }
 
@@ -455,8 +492,6 @@ object ManualDiagnosticUpload {
         }
         return last
     }
-    private fun sha256(value: String): String = java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
-
     private fun sendHttps(json: String, auth: String?, room: String?, serverUrl: String, pin: String): Pair<Int, String> {
         if (!pin.matches(Regex("[a-fA-F0-9]{64}"))) throw IllegalArgumentException("缺少或无效的服务器证书指纹")
         val expected = pin.chunked(2).map { it.toInt(16).toByte() }.toByteArray()

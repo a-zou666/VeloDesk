@@ -1,4 +1,5 @@
 use crate::bridge::Bridge;
+use crate::host_status::HostStatus;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -59,6 +60,8 @@ pub struct Prefs {
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub struct Snapshot {
     pub status: Status,
+    #[serde(default)]
+    pub host: HostStatus,
     pub prefs: Prefs,
     pub devices: Option<Vec<Device>>,
     pub devices_error: Option<String>,
@@ -67,15 +70,48 @@ pub struct Snapshot {
     pub grants_error: Option<String>,
 }
 
-pub fn fetch(bridge: &Bridge) -> Result<Snapshot, String> { fetch_refresh(bridge,None,true) }
-pub fn fetch_refresh(bridge: &Bridge, previous:Option<&Snapshot>, full:bool) -> Result<Snapshot, String> {
+pub fn fetch(bridge: &Bridge) -> Result<Snapshot, String> {
+    fetch_refresh(bridge, None, true, true)
+}
+
+fn partial_host(mut local: HostStatus, verified: &HostStatus) -> HostStatus {
+    // A local failure can take readiness away immediately. Only a fresh
+    // unattended-status check can restore it or clear a remote error.
+    local.unattended_ready &= verified.unattended_ready && local.unattended_enabled;
+    if !verified.host_error.is_empty() {
+        if local.host_error.is_empty() || verified.host_error.starts_with(&local.host_error) {
+            local.host_error.clone_from(&verified.host_error);
+        } else if !local.host_error.contains(&verified.host_error) {
+            local.host_error.push('\n');
+            local.host_error.push_str(&verified.host_error);
+        }
+    }
+    local
+}
+
+pub fn fetch_refresh(
+    bridge: &Bridge, previous: Option<&Snapshot>, full: bool, verify_host: bool,
+) -> Result<Snapshot, String> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let call = |v: &Value| bridge.call_until(v, deadline);
-    let status: Status = serde_json::from_value(call(&serde_json::json!({"action":"status"}))?)
+    let status_value = call(&serde_json::json!({"action":"status"}))?;
+    let supports_unattended = status_value.get("unattendedEnabled").is_some();
+    let local = HostStatus::from_status(&status_value)?;
+    let status: Status = serde_json::from_value(status_value)
         .map_err(|e| format!("status 字段不完整：{e}"))?;
-    if !full { if let Some(old)=previous { if old.status.username==status.username && old.status.device==status.device {
-        let mut next=old.clone();next.status=status;return Ok(next);
-    } } }
+    let cached = previous.filter(|old| !full && old.status.username == status.username
+        && old.status.device == status.device && old.status.server == status.server
+        && old.status.pin == status.pin && old.status.configured == status.configured);
+    let host = if supports_unattended && (verify_host || cached.is_none()) {
+        HostStatus::from_status(&call(&serde_json::json!({"action":"unattended-status"}))?)?
+    } else if let Some(old) = cached {
+        partial_host(local, &old.host)
+    } else {
+        local
+    };
+    if let Some(old) = cached {
+        return Ok(Snapshot { status, host, ..old.clone() });
+    }
     let prefs: Prefs = serde_json::from_value(call(&serde_json::json!({"action":"prefs"}))?)
         .map_err(|e| format!("prefs 字段不完整：{e}"))?;
     let (devices, devices_error, holder_revoke) = if status.username.is_empty() {
@@ -109,6 +145,7 @@ pub fn fetch_refresh(bridge: &Bridge, previous:Option<&Snapshot>, full:bool) -> 
     } else {(None,None)};
     Ok(Snapshot {
         status,
+        host,
         prefs,
         devices,
         devices_error,
@@ -165,6 +202,24 @@ pub fn group(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_poll_cannot_promote_readiness_or_erase_registry_errors() {
+        let local = HostStatus {
+            unattended_enabled: true, unattended_ready: true, service_running: true,
+            ..Default::default()
+        };
+        let remote = HostStatus {
+            unattended_ready: false, host_error: "registry unavailable".into(), ..local.clone()
+        };
+        let next = partial_host(local.clone(), &remote);
+        assert!(!next.unattended_ready);
+        assert_eq!(next.host_error, remote.host_error);
+        assert_eq!(partial_host(local.clone(), &next), next);
+        assert!(!partial_host(local.clone(), &HostStatus::default()).unattended_ready);
+        let offline = partial_host(HostStatus::default(), &local);
+        assert!(!offline.unattended_ready && !offline.service_running);
+        assert!(partial_host(local.clone(), &local).unattended_ready);
+    }
     #[test]
     fn saved_and_owned_share_online_truth() {
         let d = vec![

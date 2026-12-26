@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstdint>
@@ -106,10 +107,12 @@ inline std::array<uint8_t, 20> hmac_sha1(const std::string& key, const uint8_t* 
 
 inline bool is_relay_control(const uint8_t* p, size_t n) { return n >= relay_head + 1 && p[0] == relay_magic && p[1] == relay_version; }
 inline std::vector<uint8_t> encode_relay_bind(uint8_t role, const RelayToken& token, uint64_t nonce, const std::string& username, const std::string& password) {
+  if ((role != relay_host && role != relay_client) || username.empty() ||
+      username.size() > max_relay_username || password.empty() || !nonce) return {};
   std::vector<uint8_t> out = {relay_magic, relay_version, uint8_t(RelayType::bind), role};
   out.insert(out.end(), token.begin(), token.end());
   for (int i = 0; i < 8; ++i) out.push_back(uint8_t(nonce >> (8 * i)));
-  const size_t ulen = std::min(username.size(), max_relay_username);
+  const size_t ulen = username.size();
   out.push_back(uint8_t(ulen));
   out.insert(out.end(), username.begin(), username.begin() + ptrdiff_t(ulen));
   const auto mac = hmac_sha1(password, out.data(), out.size());
@@ -122,6 +125,8 @@ struct RelayReply { RelayType type; uint8_t role; RelayToken token; uint8_t valu
 inline std::optional<RelayReply> decode_relay_reply(const uint8_t* p, size_t n) {
   if (!is_relay_control(p, n) || n != relay_head + 1) return std::nullopt;
   if (p[2] != uint8_t(RelayType::bound) && p[2] != uint8_t(RelayType::refused)) return std::nullopt;
+  if ((p[3] != relay_host && p[3] != relay_client) ||
+      (p[2] == uint8_t(RelayType::bound) && p[20] > 1)) return std::nullopt;
   RelayReply r{RelayType(p[2]), p[3], {}, p[20]};
   std::memcpy(r.token.data(), p + 4, 16);
   return r;

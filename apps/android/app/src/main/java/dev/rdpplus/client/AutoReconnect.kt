@@ -21,10 +21,12 @@ internal class AutoReconnect(
     fun connected(now: Long) { everConnected = true; connectedAt = now }
 
     /** Delay before the next attempt, or null when the failure must be shown to the user. */
-    fun failed(now: Long, reason: String): Long? {
+    fun failed(now: Long, reason: String, terminalFailure: Boolean = false): Long? {
         if (connectedAt >= 0 && now - connectedAt >= stableMs) attempts = 0
         connectedAt = -1
-        if (!everConnected || !allowed(reason) || attempts >= delaysMs.size) return null
+        if (terminalFailure || !everConnected || !allowed(reason) || attempts >= delaysMs.size) return null
+        // Retry one transient transport close immediately, then use the bounded schedule.
+        if (isTransientTransport(reason) && attempts == 0) { attempts++; return 0L }
         return delaysMs[attempts++]
     }
 
@@ -34,7 +36,15 @@ internal class AutoReconnect(
     fun exhausted(): Boolean = everConnected && attempts >= delaysMs.size
 
     companion object {
-        private val terminal = listOf("接管", "验证", "凭证", "授权", "无效的远端显示信息", "请先更新", "服务器配置")
+        fun terminalFailure(error: Exception): Boolean = when (error) {
+            is DeviceServiceException -> error.status == 401 || error.status == 403 || error.status == 410
+            is SignalHttpException -> error.status == 401 || error.status == 403
+            is AccountStorageException -> true
+            else -> false
+        }
+        private val terminal = listOf("HTTP 401", "HTTP 403", "接管", "验证", "凭证", "授权", "无效的远端显示信息", "请先更新", "服务器配置")
         fun allowed(reason: String): Boolean = terminal.none { reason.contains(it) }
+        private fun isTransientTransport(reason: String): Boolean =
+            reason.startsWith("transport_transient") || reason.contains("TRANSIENT_TRANSPORT")
     }
 }

@@ -1,6 +1,5 @@
 use crate::{
     SessionWindow,
-    bridge::Bridge,
     keyboard, native,
     sessioninfo::{self, InfoPanel, Phase},
     viewer::{self, Command, Manager},
@@ -476,6 +475,7 @@ struct TouchKeyboard {
     opened: Option<Instant>,
     next_check: Option<Instant>,
     visible: bool,
+    dismissed: bool,
 }
 
 fn keyboard_lift(y: f32, top: f32, height: f32) -> f32 {
@@ -513,6 +513,30 @@ impl TouchKeyboard {
         if self.pending.is_some() && applied > self.tap_baseline_seq {
             self.editable = Some(text_editable);
         }
+    }
+
+    fn cancel_pending(&mut self) {
+        self.pending = None;
+        self.editable = None;
+    }
+
+    fn update_occlusion(&mut self, occupied: bool) -> bool {
+        if occupied {
+            self.visible = true;
+            false
+        } else {
+            let was_visible = self.visible;
+            self.visible = false;
+            if was_visible {
+                self.dismissed = true;
+                self.cancel_pending();
+            }
+            was_visible
+        }
+    }
+
+    fn preserve_focus_loss(touch_keyboard_foreground: bool, activation_grace: bool) -> bool {
+        touch_keyboard_foreground || activation_grace
     }
 
     fn decision(&mut self, now: Instant) -> Option<bool> {
@@ -558,22 +582,32 @@ impl TouchKeyboard {
     fn show(&mut self, ui: &SessionWindow) {
         self.pending = None;
         ui.set_keyboard_error("".into());
-        if self.pane.is_some() { return; }
+        let pane = match self.pane.take() {
+            Some(pane) if !self.dismissed => {
+                self.pane = Some(pane);
+                return;
+            }
+            Some(pane) => pane,
+            None => match native::touch_keyboard(native::hwnd(ui)) {
+                Ok(pane) => pane,
+                Err(e) => {
+                    ui.set_keyboard_error(format!("打开触摸键盘失败 {e}").into());
+                    return;
+                }
+            },
+        };
         ui.window().with_winit_window(|w| w.set_ime_allowed(true));
         native::set_ime_enabled(native::hwnd(ui), true);
-        match native::touch_keyboard(native::hwnd(ui)).and_then(|pane| Ok((pane.TryShow()?, pane))) {
-            Ok((true, pane)) => {
+        self.opened = Some(Instant::now());
+        self.next_check = None;
+        match pane.TryShow() {
+            Ok(_) => {
+                self.dismissed = false;
                 self.pane = Some(pane);
-                self.opened = Some(Instant::now());
             }
-            result => {
-                let message = match result {
-                    Err(e) => format!("打开触摸键盘失败 {e}"),
-                    _ => "Windows 未显示触摸键盘，请检查系统触摸键盘设置".to_owned(),
-                };
-                ui.set_keyboard_error(message.into());
-                ui.window().with_winit_window(|w| w.set_ime_allowed(false));
-                native::set_ime_enabled(native::hwnd(ui), false);
+            Err(e) => {
+                self.pane = Some(pane);
+                ui.set_keyboard_error(format!("打开触摸键盘失败 {e}").into());
             }
         }
     }
@@ -594,12 +628,11 @@ impl TouchKeyboard {
         self.next_check = Some(now + Duration::from_millis(80));
         match pane.OccludedRect() {
             Ok(r) if r.Height > 0. && r.Width > 0. => {
-                self.visible = true;
+                self.update_occlusion(true);
                 let hwnd = native::hwnd(ui);
                 let (origin_x, origin_y, scale) = native::client_origin_and_scale(hwnd)
                     .unwrap_or((0.0, 0.0, ui.window().scale_factor() as f64));
                 let vh = ui.get_viewport_height();
-                let vw = ui.get_viewport_width();
                 // InputPane::OccludedRect is reported in screen coordinates. Convert into
                 // window-local logical coordinates while handling both DIP and physical returns.
                 let bottom_dip = (origin_y / scale) as f32 + vh;
@@ -630,13 +663,12 @@ impl TouchKeyboard {
                 }
             }
             Ok(_) => {
-                if self.visible || self.opened.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
-                    self.close(ui, false);
-                }
+                self.update_occlusion(false);
+                ui.set_keyboard_lift(0.);
             }
             Err(e) => {
                 ui.set_keyboard_error(format!("读取触摸键盘位置失败 {e}").into());
-                self.close(ui, false);
+                ui.set_keyboard_lift(0.);
             }
         }
     }
@@ -668,6 +700,7 @@ struct Cursor {
     scale: u32,
     parts: Vec<Option<Vec<u8>>>,
     image: Option<slint::Image>,
+    bgra: Option<Vec<u8>>,
 }
 fn get(p: &[u8], at: usize, n: usize) -> u64 {
     let mut v = 0;
@@ -1271,8 +1304,32 @@ fn winit_cursor_for_pointer_kind(kind: i32) -> Option<winit::window::CursorIcon>
         _ => Some(CursorIcon::Default),
     }
 }
+fn native_custom_cursor(ui: &SessionWindow, input: &Input) -> Option<isize> {
+    let kind = ui.get_pointer_kind();
+    if !input.cursor.2 {
+        return None;
+    }
+    let cursor = input.images.get(&input.cursor_id)?;
+    if !cursor_uses_native_custom(kind, cursor.bgra.is_some()) {
+        return None;
+    }
+    let bgra = cursor.bgra.as_deref()?;
+    let (_, _, sx, sy) = geometry(ui, input.size)?;
+    let scale = (sx * cursor.scale as f64 / 1024. * ui.window().scale_factor() as f64)
+        .min(sy * cursor.scale as f64 / 1024. * ui.window().scale_factor() as f64);
+    native::create_hcursor_from_premultiplied_bgra(
+        cursor.w,
+        cursor.h,
+        cursor.hot.0,
+        cursor.hot.1,
+        bgra,
+        scale,
+    )
+}
 fn sync_system_cursor(ui: &SessionWindow, input: &Input) {
+    let hwnd = native::hwnd(ui);
     if ui.get_view_only() || ui.get_remote_shape() {
+        native::set_window_custom_cursor(hwnd, None);
         return;
     }
     let active = ui.get_connected()
@@ -1282,22 +1339,32 @@ fn sync_system_cursor(ui: &SessionWindow, input: &Input) {
         && !ui.get_more_open()
         && !ui.get_text_open();
     let kind = ui.get_pointer_kind();
+    if !active {
+        native::set_window_custom_cursor(hwnd, None);
+    }
+    let custom_cursor = (active && kind >= 0 && !(1..=12).contains(&kind))
+        .then(|| native_custom_cursor(ui, input))
+        .flatten();
     ui.window().with_winit_window(|w| {
-        if active {
-            match winit_cursor_for_pointer_kind(kind) {
-                Some(icon) => {
-                    w.set_cursor_visible(true);
-                    w.set_cursor(icon);
-                }
-                None => {
-                    w.set_cursor_visible(false);
-                }
-            }
+        if !active || kind < 0 {
+            w.set_cursor_visible(!kind.is_negative());
+            w.set_cursor(winit::window::CursorIcon::Default);
+        } else if (1..=12).contains(&kind) {
+            native::set_window_custom_cursor(hwnd, None);
+            w.set_cursor_visible(true);
+            w.set_cursor(winit_cursor_for_pointer_kind(kind).unwrap_or(winit::window::CursorIcon::Default));
+        } else if let Some(cursor) = custom_cursor {
+            native::set_window_custom_cursor(hwnd, Some(cursor));
+            w.set_cursor_visible(true);
         } else {
+            native::set_window_custom_cursor(hwnd, None);
             w.set_cursor_visible(true);
             w.set_cursor(winit::window::CursorIcon::Default);
         }
     });
+}
+fn cursor_uses_native_custom(kind: i32, has_image: bool) -> bool {
+    has_image && !(1..=12).contains(&kind)
 }
 fn cursor(ui: &SessionWindow, input: &mut Input, raw: &[u8]) -> Result<(), String> {
     if raw.len() < 24 {
@@ -1324,6 +1391,14 @@ fn cursor(ui: &SessionWindow, input: &mut Input, raw: &[u8]) -> Result<(), Strin
             input.touch_supported = (caps & 128) != 0;
             let text_editable = (caps & CAPABILITY_TEXT_EDITABLE) != 0;
             input.keyboard.on_cursor(applied, text_editable);
+            if !text_editable {
+                let had_pending = input.keyboard.pending.is_some();
+                input.keyboard.cancel_pending();
+                ui.set_keyboard_lift(0.);
+                if had_pending && input.keyboard.pane.is_some() {
+                    input.keyboard.close(ui, true);
+                }
+            }
             if !ui.get_view_only()
                 && !ui.get_remote_shape()
                 && ui.get_connected()
@@ -1362,6 +1437,7 @@ fn cursor(ui: &SessionWindow, input: &mut Input, raw: &[u8]) -> Result<(), Strin
                             scale: get(p, 12, 2) as u32,
                             parts: vec![None; count],
                             image: None,
+                            bgra: None,
                         },
                     );
                 }
@@ -1379,6 +1455,7 @@ fn cursor(ui: &SessionWindow, input: &mut Input, raw: &[u8]) -> Result<(), Strin
                     if pixels.len() != (w * h * 4) as usize {
                         return Err("光标图像字节数错误".into());
                     }
+                    c.bgra = Some(pixels.clone());
                     for pixel in pixels.chunks_exact_mut(4) {
                         pixel.swap(0, 2);
                     }
@@ -1391,6 +1468,7 @@ fn cursor(ui: &SessionWindow, input: &mut Input, raw: &[u8]) -> Result<(), Strin
         _ => {}
     }
     if !ui.get_view_only() && !ui.get_remote_shape() {
+        sync_system_cursor(ui, input);
         return Ok(());
     }
     ui.set_cursor_visible(false);
@@ -1420,7 +1498,7 @@ fn cursor(ui: &SessionWindow, input: &mut Input, raw: &[u8]) -> Result<(), Strin
 }
 impl Panel {
     pub fn new(
-        bridge: Bridge,
+        admission: viewer::Admission,
         mut info: Value,
         name: String,
         quality: String,
@@ -1428,7 +1506,7 @@ impl Panel {
         target_monitor: Option<winit::monitor::MonitorHandle>,
     ) -> Result<Self, String> {
         let fixture = info["fixture"].as_bool() == Some(true);
-        info["handle"].as_str().ok_or("会话缺少 handle")?;
+        let bridge = &admission.bridge;
         let fixture_report = info["fixtureReport"].as_str().map(std::path::PathBuf::from);
         let fixture_seconds = info["fixtureSeconds"].as_u64().unwrap_or(12);
         if !info.is_object() {
@@ -1473,7 +1551,7 @@ impl Panel {
         info["matchDisplay"] = (!fixture && !view_only).into();
         let (display_tx, display_rx) = mpsc::channel();
         let mut display_tx = Some(display_tx);
-        let manager = Manager::start(bridge.clone(), info, quality, view_only, audio_enabled, diagnostics.clone(), display_rx);
+        let manager = Manager::start(admission, info, quality, view_only, audio_enabled, diagnostics.clone(), display_rx);
         let shared = manager.shared.clone();
         let tx = manager.tx.clone();
         let input = Rc::new(RefCell::new(Input {
@@ -1648,6 +1726,8 @@ impl Panel {
                         u.set_status(e.into());
                     }
                     release_all_input(&command_tx, &u, &mut command_input.borrow_mut(), u.get_connected() && !u.get_view_only());
+                    u.set_quality_pending(true);
+                    u.set_quality_error("".into());
                     send(
                         &command_tx,
                         Command::Quality(
@@ -1658,14 +1738,13 @@ impl Panel {
                         ),
                         &u,
                     );
-                    u.set_connected(false);
-                    u.set_status("正在切换画质…".into());
                 }
                 "reconnect" => {
                     command_retry.borrow_mut().manual(Instant::now());
                     u.set_failed(false);
                     u.set_retry_text("正在重新连接…".into());
                     u.set_status("正在重新连接…".into());
+                    u.set_idle(false);
                     send(&command_tx, Command::Reconnect, &u);
                 }
                 "audio" => send(&command_tx, Command::Audio(u.get_audio()), &u),
@@ -1800,7 +1879,14 @@ impl Panel {
                     event_touch_move_timer.stop();
                     let mut i = event_input.borrow_mut();
                     release_all_input(&event_tx, &u, &mut i, u.get_connected() && !u.get_view_only());
-                    i.keyboard.close(&u, false);
+                    let preserve_keyboard = i.keyboard.pane.is_some()
+                        && TouchKeyboard::preserve_focus_loss(
+                            native::is_touch_keyboard_focus_window(),
+                            i.keyboard.opened.is_some_and(|opened| opened.elapsed() <= Duration::from_secs(2)),
+                        );
+                    if !preserve_keyboard {
+                        i.keyboard.close(&u, false);
+                    }
                     i.mouse_in_video = false;
                     u.set_captured(false);
                     u.set_hide_local_cursor(false);
@@ -2110,6 +2196,7 @@ impl Panel {
                 let Some(frame) = frame else {
                     return;
                 };
+                if frame.generation() != shared.generation() { return; }
                 let upload_started = Instant::now();
                 uploaded_peer.store(frame.peer(), Ordering::Relaxed);
                 match frame.to_slint_image() {
@@ -2251,6 +2338,8 @@ impl Panel {
         let mut last_health = 0i32;
         let mut last_ui_health = -1i32;
         let mut cached_stats: Option<viewer::Stats> = None;
+        let mut idle_fence = sessioninfo::IdleFence::default();
+        let mut quality_error_until = None;
         let mut next_health_sample = Instant::now() + Duration::from_secs(10);
         let start = Instant::now();
         let mut fixture_sent = false;
@@ -2323,10 +2412,26 @@ impl Panel {
                 u.set_captured(false);
             }
             let now = Instant::now();
+            if let Some((tier, error)) = shared.stream.lock().expect("stream mutex").take() {
+                if let Some(index) = tiers.iter().position(|value| *value == tier) {
+                    u.set_quality_index(index as i32);
+                }
+                u.set_quality_pending(false);
+                quality_error_until = (!error.is_empty()).then(|| now + Duration::from_secs(6));
+                u.set_quality_error(error.into());
+            }
+            if quality_error_until.is_some_and(|until| now >= until) {
+                quality_error_until = None;
+                u.set_quality_error("".into());
+            }
             if let Some((s, error)) = shared.state.lock().expect("state mutex").take() {
                 let was_connected = u.get_connected();
                 phase = Phase::from_code(s);
+                if matches!(s, 3 | 4) {
+                    u.set_quality_pending(false);
+                }
                 if s != 1 {
+                    u.set_idle(false);
                     render_in_flight.store(false, Ordering::Release);
                     touch_move_timer.stop();
                     let mut i = input.borrow_mut();
@@ -2341,6 +2446,9 @@ impl Panel {
                 } else {
                     u.set_connected(true);
                     u.set_keyboard_error("".into());
+                    if !was_connected {
+                        send(&tx, Command::Wire(viewer::wire(12, &[])), &u);
+                    }
                 }
                 if phase != Phase::Connected && u.get_status_open() {
                     u.set_status_open(false);
@@ -2413,7 +2521,8 @@ impl Panel {
             }
             timer_drain();
             if shared.stats_dirty.swap(false, Ordering::AcqRel) {
-                cached_stats = shared.stats.lock().expect("stats mutex").clone();
+                cached_stats = shared.stats.lock().expect("stats mutex").clone()
+                    .filter(|stats| stats.generation == shared.generation());
                 if let Some(stats) = cached_stats.as_ref() {
                     last_rtt = Some(stats.rtt);
                     last_fps = Some(stats.fps);
@@ -2423,6 +2532,11 @@ impl Panel {
                     if stats.path != last_ui_path {
                         last_ui_path = stats.path.clone();
                         u.set_path(stats.path.clone().into());
+                    }
+                    if phase == Phase::Connected && idle_fence.accept(
+                        stats.generation, stats.idle_epoch, stats.idle_revision, stats.idle,
+                    ) {
+                        u.set_idle(stats.idle);
                     }
                     let net_text = network_summary(stats.rtt, stats.fps);
                     if net_text != last_ui_network {
@@ -2483,6 +2597,7 @@ impl Panel {
                 let mut r = timer_retry.borrow_mut();
                 if r.take_due(now) {
                     u.set_retry_text(format!("正在重连 · 第 {} 次", r.attempt()).into());
+                    u.set_idle(false);
                     send(&tx, Command::Reconnect, &u);
                 } else if r.stuck(now) {
                     // The request never produced a state change: count it as a failed attempt.
@@ -2499,7 +2614,7 @@ impl Panel {
                     u.set_retry_text(format!("网络中断 · {} 秒后重连（第 {} 次）", r.seconds_left(now), r.attempt()).into());
                 }
             }
-            let frozen = matches!(phase, Phase::Connected | Phase::Reconnecting) && match *timer_frame_time.lock().expect("frame time mutex") {
+            let frozen = !u.get_idle() && matches!(phase, Phase::Connected | Phase::Reconnecting) && match *timer_frame_time.lock().expect("frame time mutex") {
                 Some(at) => sessioninfo::video_frozen(at.elapsed()),
                 None => false,
             };
@@ -2508,7 +2623,9 @@ impl Panel {
             } else if !frozen && phase == Phase::Connected && u.get_status() == "视频暂时中断，等待恢复" {
                 u.set_status("已连接".into());
             }
-            let reconnect = sessioninfo::reconnect_visible(phase, frozen) || timer_retry.borrow().pending();
+            let recovering_picture = timer_frame_time.lock().expect("frame time mutex").is_some()
+                && matches!(phase, Phase::Connecting | Phase::Reconnecting);
+            let reconnect = recovering_picture || sessioninfo::reconnect_visible(phase, frozen) || timer_retry.borrow().pending();
             let (network_health, smooth_label) = match cached_stats.as_ref() {
                 Some(stats) => evaluate_smoothness(
                     u.get_connected(),
@@ -2640,6 +2757,7 @@ impl Drop for Panel {
     fn drop(&mut self) {
         self.traffic.borrow_mut().flush();
         self.closed_signal.store(true, Ordering::Release);
+        native::set_window_custom_cursor(native::hwnd(&self.ui), None);
         if let Some(clip_sync) = self.clip_sync.take() {
             clip_sync.borrow_mut().stop();
         }
@@ -2692,6 +2810,39 @@ mod tests {
         k.tap((20, 50));
         k.on_cursor(14, true);
         assert_eq!(k.decision(Instant::now() + Duration::from_secs(4)), None);
+    }
+
+    #[test]
+    fn floating_touch_keyboard_zero_occlusion_keeps_pane_and_ime_state() {
+        use super::*;
+        let mut k = TouchKeyboard::default();
+        k.opened = Some(Instant::now());
+        assert!(!k.update_occlusion(false));
+        assert!(!k.dismissed);
+        assert!(k.opened.is_some());
+    }
+
+    #[test]
+    fn touch_keyboard_focus_grace_preserves_transient_activation() {
+        use super::*;
+        assert!(TouchKeyboard::preserve_focus_loss(true, false));
+        assert!(TouchKeyboard::preserve_focus_loss(false, true));
+        assert!(!TouchKeyboard::preserve_focus_loss(false, false));
+    }
+
+    #[test]
+    fn explicit_touch_keyboard_dismissal_blocks_automatic_reopen() {
+        use super::*;
+        let mut k = TouchKeyboard::default();
+        k.visible = true;
+        assert!(k.update_occlusion(false));
+        assert!(k.dismissed);
+        assert_eq!(k.decision(Instant::now()), None);
+
+        k.tap((20, 50));
+        let tap = k.pending.expect("deliberate tap starts a pending decision");
+        k.on_cursor(k.tap_baseline_seq + 1, true);
+        assert_eq!(k.decision(tap + Duration::from_millis(200)), Some(true));
     }
 
     #[test]
@@ -2970,6 +3121,16 @@ mod tests {
         for (kind, expected) in cases {
             assert_eq!(super::winit_cursor_for_pointer_kind(kind), expected, "kind={kind}");
         }
+    }
+
+    #[test]
+    fn custom_cursor_routing_uses_native_path_and_clears_for_standard_shapes() {
+        assert!(super::cursor_uses_native_custom(13, true));
+        assert!(super::cursor_uses_native_custom(0, true));
+        assert!(super::cursor_uses_native_custom(255, true));
+        assert!(!super::cursor_uses_native_custom(1, true));
+        assert!(!super::cursor_uses_native_custom(12, true));
+        assert!(!super::cursor_uses_native_custom(13, false));
     }
 
     #[test]

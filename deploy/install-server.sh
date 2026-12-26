@@ -52,6 +52,9 @@ else
   trap 'rm -f "$TMP_BIN"' EXIT
   (
     cd "$REPO_ROOT/services/signal"
+    for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY; do
+      if [[ "${!name:-}" == *10808* ]]; then unset "$name"; fi
+    done
     CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o "$TMP_BIN" .
   )
   install -m 0755 "$TMP_BIN" "$BIN_TARGET"
@@ -62,6 +65,12 @@ if [[ ! -f "$PRIVATE_DIR/server.json" ]]; then
   "$BIN_TARGET" --init-public "$PRIVATE_DIR" --public-ip "$PUBLIC_IP"
 else
   echo "已检测到现有 $PRIVATE_DIR/server.json，保留原有证书指纹与密钥。"
+  # Upgrade only the generated 64-port default. Leave custom ranges intact.
+  if grep -Eq '^[[:space:]]*"relayMin":[[:space:]]*50000,[[:space:]]*$' "$PRIVATE_DIR/server.json" &&
+     grep -Eq '^[[:space:]]*"relayMax":[[:space:]]*50063,[[:space:]]*$' "$PRIVATE_DIR/server.json"; then
+    sed -i -E 's/^([[:space:]]*"relayMax":[[:space:]]*)50063,/\150255,/' "$PRIVATE_DIR/server.json"
+    echo "旧版默认 TURN 端口池已扩展，请同步放行 50000-50255/UDP。"
+  fi
 fi
 chmod 600 "$PRIVATE_DIR"/*.json
 
@@ -82,7 +91,17 @@ Restart=on-failure
 RestartSec=5
 Environment=GOMEMLIMIT=160MiB
 Environment=GOMAXPROCS=2
-MemoryMax=192M
+Environment=GOGC=100
+Environment=RDPPLUS_RELAY_BATCH=32
+Environment=RDPPLUS_RELAY_BATCH_ENABLED=1
+Environment=RDPPLUS_RELAY_RCVBUF=2097152
+Environment=RDPPLUS_RELAY_SNDBUF=2097152
+Environment=RDPPLUS_DIAG_JOURNAL=off
+Environment=RDPPLUS_DIAG_SAMPLES=off
+Environment=RDPPLUS_RELAY_STATS_INTERVAL=60s
+Environment=RDPPLUS_MAX_ROOMS=64
+Environment=RDPPLUS_MAX_TURN_ALLOCATIONS=128
+MemoryMax=256M
 TasksMax=128
 NoNewPrivileges=yes
 ProtectSystem=strict
@@ -116,7 +135,7 @@ echo ""
 echo "请在云服务器安全组 / 防火墙中放行以下端口："
 echo "  - 25565/TCP         (HTTPS 信令与账号认证)"
 echo "  - 3478/UDP + TCP    (TURN 与 RDPT 抗丢包中转)"
-echo "  - 50000-50063/UDP   (WebRTC TURN 媒体中继端口段)"
+echo "  - 50000-50255/UDP   (默认 TURN 中继端口池，现有配置请按 relayMin 至 relayMax 放行)"
 echo ""
 echo "将下面这段配置填入客户端 default-server.json（切勿提交到公开仓库）："
 echo "{\"server\":\"$SERVER_URL\",\"pin\":\"$SERVER_PIN\"}"

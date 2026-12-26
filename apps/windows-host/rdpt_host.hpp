@@ -9,6 +9,7 @@
 #include "rdpplus/rdpt/control.hpp"
 #include "rdpplus/path_policy.hpp"
 #include "mf_encoder.hpp"
+#include <functional>
 #include "api/video/video_sink_interface.h"
 #include "api/video/video_source_interface.h"
 #include <algorithm>
@@ -29,7 +30,6 @@
 #include <thread>
 #include <utility>
 
-namespace {
 namespace rdpt_host_detail {
 class LocalLogWriter {
  public:
@@ -388,44 +388,7 @@ class FrameAdmission {
   size_t last_idr_bytes_ = 0, last_rfi_bytes_ = 0;
 };
 
-// The GPU capturer retains an immutable texture for repeated frames. CPU
-// capture allocates a fresh I420 buffer, so compare every visible sample, even
-// chroma. Sparse hashes miss small caret, cursor and single-character changes.
-class IdleDesktop {
- public:
-  using Buffer = webrtc::VideoFrameBuffer;
-  bool skip(const webrtc::scoped_refptr<Buffer>& buffer, int64_t now) const {
-    return last_ && now - changed_ >= 300000 && now - sent_ < 500000 && same(*last_, *buffer);
-  }
-  bool accepted(const webrtc::scoped_refptr<Buffer>& buffer, int64_t now) {
-    const bool changed = !last_ || !same(*last_, *buffer);
-    if (changed) changed_ = now;
-    last_ = buffer;
-    sent_ = now;
-    return changed;
-  }
- private:
-  static bool plane(const uint8_t* a, int sa, const uint8_t* b, int sb, int w, int h) {
-    if (sa == w && sb == w) return std::memcmp(a, b, size_t(w) * h) == 0;
-    for (int y = 0; y < h; ++y) if (std::memcmp(a + y * sa, b + y * sb, w)) return false;
-    return true;
-  }
-  static bool same(const Buffer& a, const Buffer& b) {
-    if (&a == &b) return true;
-    if (a.type() != Buffer::Type::kI420 || b.type() != Buffer::Type::kI420 ||
-        a.width() != b.width() || a.height() != b.height()) return false;
-    const auto* x = a.GetI420(); const auto* y = b.GetI420();
-    const int w = a.width(), h = a.height(), cw = (w + 1) / 2, ch = (h + 1) / 2;
-    return plane(x->DataY(), x->StrideY(), y->DataY(), y->StrideY(), w, h) &&
-           plane(x->DataU(), x->StrideU(), y->DataU(), y->StrideU(), cw, ch) &&
-           plane(x->DataV(), x->StrideV(), y->DataV(), y->StrideV(), cw, ch);
-  }
-  webrtc::scoped_refptr<Buffer> last_;
-  int64_t sent_ = 0, changed_ = 0;
-};
-
 }  // namespace rdpt_host_detail
-}  // namespace
 
 // The room's TURN credentials and the relay entries the client sent (rdpplus/rdpt/relay.hpp).
 struct RdptRelaySetup {
@@ -438,7 +401,8 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
   RdptHost(const rdpplus::rdpt::Offer& offer, webrtc::VideoSourceInterface<webrtc::VideoFrame>* source, int fps,
            uint32_t start_bps, uint32_t max_bps, RdptRelaySetup relay,
            std::shared_ptr<CapturePlanState> capture_plan = nullptr,
-           int session_width = 0, int session_height = 0)
+           int session_width = 0, int session_height = 0,
+           std::unique_ptr<NvEncoder> warm_nvenc = {}, std::function<void()> control_ready = {})
       : offer_(offer), source_(source), fps_(std::max(1, fps)), relay_(std::move(relay)),
         capture_plan_(std::move(capture_plan)),
         session_source_width_(session_width > 1 ? (session_width & ~1) : 0),
@@ -447,7 +411,9 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         rate_(start_bps, std::min<uint32_t>(250000, max_bps), max_bps), max_bps_(max_bps), created_us_(rdpplus::rdpt::link_now_us()) {
     const char* pref = std::getenv("RDPPLUS_RDPT_ENCODER");
     force_mf_ = pref && (std::string(pref) == "mf" || std::string(pref) == "software");
-    use_nvenc_ = !force_mf_ && NvEncoder::available();
+    if (!force_mf_) warm_nvenc_ = warm_nvenc ? std::move(warm_nvenc) : NvEncoder::prewarm();
+    use_nvenc_ = bool(warm_nvenc_);
+    control_ready_ = std::move(control_ready);
     const char* floor_pref = std::getenv("RDPPLUS_RDPT_MIN_RESOLUTION");
     if (floor_pref && *floor_pref) {
       if (auto parsed = rdpt_host_detail::parse_resolution_floor(floor_pref)) {
@@ -460,7 +426,6 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         rdpt_host_detail::write_local_log("ANOMALY_INVALID_MIN_RESOLUTION format=WIDTHxHEIGHT using=1280x800");
       }
     }
-    sender_.set_rfi_enabled(offer_.rfi && use_nvenc_);
   }
   void set_lock_resolution(bool locked) {
     if (!has_env_min_resolution_) lock_resolution_ = locked;
@@ -469,36 +434,59 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
 
   // Bind only the authenticated server relay before video starts.
   bool open() {
-    if(relay_.relays.empty()||relay_.username.empty()||relay_.password.empty())return false;
-    if (!link_.open([this](const uint8_t* p, size_t n) { on_packet(p, n); })) return false;
-    if(!link_.set_relay(relay_.relays, offer_.relay_token, rdpplus::rdpt::relay_host, relay_.username, relay_.password)){link_.stop();return false;}
-    running_ = true;
-    rdpplus::rdpt::Answer ans;
-    ans.rfi = offer_.rfi && use_nvenc_;
-    ans.prio = offer_.prio;
-    ans.t1 = offer_.t1;
-    ans.deliv = offer_.deliv;
-    ans.swfec = offer_.swfec;
-    ans.hevc = offer_.hevc && use_nvenc_ && NvEncoder::available() && NvEncoder::hevc_available();
+    if (relay_.relays.size() != 1 || offer_.relays.empty() || relay_.relays.front() != offer_.relays.front() ||
+        relay_.username.empty() || relay_.password.empty()) return false;
+    rdpplus::rdpt::Answer local;
+    local.rfi = use_nvenc_;
+    local.prio = local.t1 = local.deliv = local.swfec = true;
+    local.hevc = offer_.hevc && warm_nvenc_ && warm_nvenc_->supports_hevc();
+    rdpplus::rdpt::apply_feature_defaults(local);
+    const auto ans = rdpplus::rdpt::negotiate_features(offer_, local);
     negotiated_ = ans;
-    link_.set_v2_options(ans.prio, ans.swfec);
+    if (!link_.set_negotiated(ans, offer_.session)) return false;
+    sender_.set_rfi_enabled(ans.rfi);
+    // UdpLink charges the shared window only for actual transmissions,
+    // including sliding parity, packed headers, and repairs.
+    sender_.set_protection_budget(link_.protection_budget());
+    link_.set_transport_locked_callback(control_ready_);
+    if (!link_.open([this](const uint8_t* p, size_t n) { on_packet(p, n); })) return false;
+    if (!link_.set_relay(relay_.relays, offer_.relay_token, rdpplus::rdpt::relay_host, relay_.username, relay_.password)) {
+      link_.stop();
+      return false;
+    }
+    running_ = true;
+    source_->AddOrUpdateSink(this, webrtc::VideoSinkWants());
+    if (capture_plan_) {
+      std::lock_guard lock(frame_mutex_);
+      if (!pending_) pending_ = capture_plan_->latest();
+    }
     {std::lock_guard lock(mutex_);answer_=rdpplus::rdpt::encode_answer(ans);}
     std::cout<<"RDPT_RELAY_CONFIG entries="<<relay_.relays.size()<<'\n';
     encoder_thread_ = std::thread([this] { encode_loop(); });
     return true;
   }
   std::optional<std::string> take_answer() { std::lock_guard lock(mutex_); auto a = std::move(answer_); answer_.reset(); return a; }
-  std::optional<std::string> take_control() { std::lock_guard lock(mutex_); auto c = std::move(control_out_); control_out_.reset(); return c; }
+  std::optional<std::string> take_control() {
+    std::lock_guard lock(mutex_);
+    if (controls_.empty()) return {};
+    auto c = std::move(controls_.front());
+    controls_.pop_front();
+    return c;
+  }
+  void notify_activity() {
+    { std::lock_guard lock(frame_mutex_); input_activity_ = true; }
+    cv_.notify_one();
+  }
   bool locked() const { return link_.locked(); }
   // Diagnostics expose the relay family without revealing addresses.
   std::string peer() const { return link_.path_kind(); }
   bool relayed() const { return link_.relayed(); }
   rdpplus::rdpt::UdpLink& link() { return link_; }
   void start() {
-    if (streaming_.exchange(true)) return;
-    force_key_ = true;
+    if (streaming_ || !running_) return;
     link_.set_pacing_bps(current_rate());
-    source_->AddOrUpdateSink(this, webrtc::VideoSinkWants());
+    { std::lock_guard lock(frame_mutex_); streaming_ = true; signaled_ = true; }
+    cv_.notify_one();
     std::cout << "RDPT_STREAM start path=" << peer() << " rtt_ms=" << int(link_.rtt_ms()) << " rate_kbps=" << current_rate() / 1000 << '\n';
   }
   bool streaming() const { return streaming_; }
@@ -514,12 +502,16 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
     return streaming_ && heard && now - heard > 20000000;
   }
   void stop() {
-    if (capture_plan_) capture_plan_->clear();
-    if (streaming_.exchange(false)) source_->RemoveSink(this);
-    if (!running_.exchange(false)) { link_.stop(); return; }
+    {
+      std::lock_guard lock(frame_mutex_);
+      streaming_ = false;
+      if (!running_.exchange(false)) return;
+    }
+    source_->RemoveSink(this);
     cv_.notify_all();
     link_.stop();
     if (encoder_thread_.joinable()) encoder_thread_.join();
+    if (capture_plan_) capture_plan_->clear();
   }
 
   void OnFrame(const webrtc::VideoFrame& frame) override {
@@ -529,26 +521,30 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
   }
   Result OnEncodedImage(const webrtc::EncodedImage& image, const webrtc::CodecSpecificInfo*) override {
     last_qp_.store(image.qp_);
-    last_encoded_bytes_.store(image.size());
-    last_encode_us_.store(rdpplus::rdpt::link_now_us());
+    const auto submission = mf_ ? mf_->output_submission() : submission_;
     const bool key = image._frameType == webrtc::VideoFrameType::kVideoFrameKey;
-    const bool had_recovery = next_frame_recovery_.exchange(false);
-    const bool recovery = !key && had_recovery;
+    const bool recovery = !key && submission.rfi;
+    const bool final_static = negotiated_.idle && activity_.current(submission) &&
+                              submission.purpose == FramePurpose::refinement;
     const uint32_t fid = frame_id_++;
-    if (nvenc_) nvenc_->tag_encoded_frame(fid, key);
     const uint8_t codec_byte = negotiated_.hevc && nvenc_ && nvenc_->is_hevc() ? 1 : 0;
     const bool gdr = nvenc_ ? nvenc_->last_frame_gdr() : false;
-    const bool droppable = !key && !recovery && !gdr && negotiated_.t1 && nvenc_ ? nvenc_->last_frame_droppable() : false;
+    const bool droppable = !final_static && !key && !recovery && !gdr && negotiated_.t1 && nvenc_ ? nvenc_->last_frame_droppable() : false;
     auto payload = rdpplus::rdpt::video_payload(uint16_t(image._encodedWidth), uint16_t(image._encodedHeight), key, image.data(), image.size(), codec_byte);
     {
       std::lock_guard lock(sender_mutex_);
       const auto now = rdpplus::rdpt::link_now_us();
-      auto packets = sender_.on_frame(now, fid, std::move(payload), key, recovery, droppable, gdr);
+      auto packets = sender_.on_frame(now, fid, std::move(payload), key, recovery, droppable, gdr, final_static);
       if (packets.empty()) {
         rdpt_host_detail::write_local_log("RDPT_ENCODER invalid_frame_bytes=" + std::to_string(image.size()));
         return Result(Result::ERROR_SEND_FAILED);
       }
-      link_.queue(std::move(packets), false);
+      if (!link_.queue(std::move(packets), false)) {
+        rdpt_host_detail::write_local_log("RDPT_ENCODER rejected media batch");
+        return Result(Result::ERROR_SEND_FAILED);
+      }
+      if (nvenc_) nvenc_->tag_encoded_frame(fid, key);
+      sent_frame_ = fid;
       if (key) {
         std::lock_guard admission_lock(admission_mutex_);
         admission_.record_idr_size(image.size());
@@ -567,14 +563,56 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         recovery_guard_until_us_ = now + guard_us;
       }
     }
+    activity_.output(submission, fid, negotiated_.idle ||
+        rdpt_host_detail::should_refine_static(image.qp_, image.size(), submission.target_bps, submission.fps));
     frames_ += 1; keyframes_ += key ? 1 : 0;
     return Result(Result::OK);
   }
 
  private:
+  using FramePurpose = rdpt_host_detail::FramePurpose;
+  void control(std::string text) {
+    {
+      std::lock_guard lock(mutex_);
+      // Idle/live controls are epoch-scoped. Drop every older control before
+      // queueing the new one so SCTP cannot deliver a stale idle after wake.
+      if (text.starts_with("rdpt-idle ") || text.starts_with("rdpt-live ")) {
+        controls_.erase(std::remove_if(controls_.begin(), controls_.end(), [](const std::string& item) {
+          return item.starts_with("rdpt-idle ") || item.starts_with("rdpt-live ");
+        }), controls_.end());
+      }
+      if (!controls_.empty() && controls_.back() == text) return;
+      controls_.push_back(std::move(text));
+    }
+    if (control_ready_) control_ready_();
+  }
+  // Protected by sender_mutex_. Keep the normal repair budget and sliding
+  // window until the receiver confirms this exact epoch and final picture.
+  void set_static_idle_locked(bool idle) {
+    link_.set_idle(idle);
+    sender_.set_idle(idle);
+    rate_.set_idle(idle);
+    link_.set_pacing_bps(rate_.rate());
+    if (idle) {
+      queue_ms_ = 0;
+      last_delivered_bps_ = 0;
+    }
+  }
+  void leave_idle() {
+    {
+      std::lock_guard lock(sender_mutex_);
+      awaiting_idle_ack_.reset();
+      set_static_idle_locked(false);
+    }
+    // Input may arrive before the final reference is even transmitted.
+    // Leave queued media and retransmission history to the normal pacer.
+    idle_announced_ = false;
+    // LIVE closes the announced epoch. Only the next IDLE opens a new one.
+    control(rdpplus::rdpt::encode_live(idle_epoch_));
+  }
   void on_packet(const uint8_t* p, size_t n) {
-    auto fb = rdpplus::rdpt::decode_feedback(p, n);
-    if (!fb || fb->session != offer_.session) return;
+    auto fb = rdpplus::rdpt::decode_feedback(p, n, offer_.session);
+    if (!fb || (fb->has_idle && !negotiated_.idle) || (fb->has_decoded && !negotiated_.decack)) return;
     const int64_t now = rdpplus::rdpt::link_now_us();
     double loss = 0;
     bool log_high_loss = false, log_queue_spike = false;
@@ -585,12 +623,23 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       const double rtt = link_.rtt_ms();
       if (rtt > 0) { sender_.set_rtt_ms(rtt); rate_.on_rtt(rtt); }
       sender_.set_send_budget(rate_.rate(), link_.queued_bytes());
+      // Transport delivery alone cannot certify an encoder reference.
+      const uint32_t confirmed_frame = fb->decoded_frame;
+      const bool confirmed = negotiated_.decack && fb->has_decoded && sent_frame_ &&
+          int32_t(*sent_frame_ - confirmed_frame) >= 0 &&
+          (!has_ack_ || int32_t(confirmed_frame - last_ack_frame_.load()) >= 0);
       auto repairs = sender_.on_feedback(now, *fb);
       // Feedback carries the receiver's current dependency state. Once it has
       // decoded a replacement frame, outstanding repeated requests are stale.
-      receiver_needs_key_ = fb->key_request;
-      receiver_needs_rfi_ = fb->ref_invalid && fb->has_ack;
-      if (fb->has_ack) { last_ack_frame_.store(fb->ack_frame); has_ack_.store(true); }
+      receiver_needs_rfi_ = fb->ref_invalid && confirmed && negotiated_.rfi;
+      receiver_needs_key_ = fb->key_request || (fb->ref_invalid && !receiver_needs_rfi_);
+      if (confirmed) { last_ack_frame_.store(confirmed_frame); has_ack_.store(true); }
+      recovery_wanted_ = receiver_needs_key_ || receiver_needs_rfi_;
+      if (awaiting_idle_ack_ && confirmed && fb->has_idle && !recovery_wanted_ &&
+          fb->idle_epoch == awaiting_idle_ack_->epoch && confirmed_frame == awaiting_idle_ack_->final_frame) {
+        awaiting_idle_ack_.reset();
+        set_static_idle_locked(true);
+      }
       const bool fresh_delivery = fb->received != 0 || fb->lost != 0;
       // Each feedback resets the receiver's byte counter. Include idle slices
       // even when the separate loss window has not settled any packets yet.
@@ -600,7 +649,11 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       if (fresh_delivery || fb->has_delivery) last_delivered_bps_.store(delivered_bps);
       rate_.observe_sent_payload_total(now, link_.payload_sent_bytes());
       rate_.on_feedback(now, fb->delay_ms, sender_.estimator().loss(now), sender_.estimator().raw_loss(now), fresh_delivery, delivered_bps, 0);
-      link_.set_swfec_loss(sender_.estimator().loss(now), sender_.estimator().burst());
+      // Sliding parity must react to a newly observed burst before the EWMA
+      // has accumulated a full window. Keep the transport signal loss-only.
+      const double swfec_loss = std::max(sender_.estimator().loss(now),
+                                         sender_.estimator().raw_loss(now));
+      link_.set_swfec_loss(swfec_loss, sender_.estimator().burst());
       loss = sender_.estimator().loss(now);
       if (loss >= 0.15 && (!last_high_loss_log_us_ || now - last_high_loss_log_us_ >= 5000000)) {
         last_high_loss_log_us_ = now;
@@ -610,65 +663,138 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         last_queue_spike_log_us_ = now;
         log_queue_spike = true;
       }
-      if (fresh_delivery) queue_ms_ = fb->delay_ms;
+      if (fresh_delivery && !rate_.idle()) queue_ms_ = fb->delay_ms;
       link_.set_pacing_bps(rate_.rate());
       if (!repairs.empty()) link_.queue(std::move(repairs), true);
       // One IDR per gap however often the receiver repeats its request (rdpplus/keyframe_gate.hpp).
       if (rtt > 0) min_idr_gap_us_.store(std::clamp<int64_t>(int64_t(rtt * 1500), 400000, 1500000));
     }
+    if (recovery_wanted_) {
+      { std::lock_guard lock(frame_mutex_); signaled_ = true; }
+      cv_.notify_one();
+    }
     if (log_high_loss) rdpt_host_detail::write_local_log("ANOMALY_HIGH_LOSS loss=" + std::to_string(loss));
     if (log_queue_spike) rdpt_host_detail::write_local_log("ANOMALY_QUEUE_SPIKE queue_ms=" + std::to_string(fb->delay_ms));
   }
-  void switch_to_software(const char* reason) {
-    std::cout << "RDPT_ENCODER fallback=software reason=" << reason << '\n';
-    rdpt_host_detail::write_local_log(std::string("ANOMALY_ENCODER_FALLBACK reason=") + reason);
-    mf_hw_fallback_ = true;
+  // Only the encode thread releases the MFT, NVENC registrations and warm
+  // session. A retained texture may belong to a different device generation.
+  bool recover_device_loss(std::optional<webrtc::VideoFrame>& frame, int64_t now,
+                           bool init_device_lost = false) {
+    const bool stale = frame && D3DFrame::device_removed(*frame);
+    const bool lost = init_device_lost || (nvenc_ && nvenc_->device_removed()) ||
+                      (warm_nvenc_ && warm_nvenc_->device_removed()) || (mf_ && mf_->device_removed());
+    if (stale) frame.reset(); // wait for the next capture, never read back a dead texture
+    if (!lost) return stale;
+
+    warm_nvenc_.reset();
+    nvenc_ = nullptr;
     mf_ = nullptr;
     encoder_.reset();
-    width_ = height_ = encode_errors_ = 0;
+    width_ = height_ = encode_errors_ = applied_fps_ = 0;
+    applied_ = 0;
     resolution_floor_hit_ = resolution_floor_pressure_ = false;
     force_key_ = true;
+    pending_rfi_ = deferred_key_ = idr_required_ = false;
+    {
+      std::lock_guard lock(sender_mutex_);
+      has_ack_ = false;
+    }
+    if (now - last_device_loss_us_ > 5000000) device_restarts_ = 0;
+    last_device_loss_us_ = now;
+    std::cerr << "RDPT_ENCODER device_removed restart=" << ++device_restarts_ << '\n';
+    if (device_restarts_ <= 2) return true;
+    // Never send H.264 inside a negotiated HEVC session.
+    if (negotiated_.hevc || mf_hw_fallback_) {
+      std::cerr << "RDPT_ENCODER device_recovery_exhausted\n";
+      failed_ = true;
+      return true;
+    }
+    if (use_nvenc_) {
+      use_nvenc_ = false;
+      { std::lock_guard lock(sender_mutex_); sender_.set_rfi_enabled(false); }
+      if (negotiated_.rfi) control("rdpt-rfi 0");
+    }
+    mf_hw_fallback_ = true;
+    std::cerr << "RDPT_ENCODER fallback=software reason=device_removed\n";
+    rdpt_host_detail::write_local_log("ANOMALY_ENCODER_FALLBACK reason=device_removed");
+    return true;
   }
   void encode_loop() {
     int64_t next_log = rdpplus::rdpt::link_now_us() + 2000000;
     uint64_t last_sent = 0;
+    int64_t timer = next_log;
+    std::optional<webrtc::VideoFrame> frame;
     while (running_) {
-      std::optional<webrtc::VideoFrame> frame;
-      const auto wait_ms = (mf_ && mf_->is_async()) ? std::chrono::milliseconds(5) : std::chrono::milliseconds(100);
+      std::optional<webrtc::VideoFrame> capture;
+      bool activity = false;
       {
         std::unique_lock lock(frame_mutex_);
-        cv_.wait_for(lock, wait_ms, [&] { return !running_ || pending_.has_value(); });
-        frame.swap(pending_);
+        const auto wait = std::min(timer, next_log) - rdpplus::rdpt::link_now_us();
+        cv_.wait_for(lock, std::chrono::microseconds(wait), [&] {
+          return !running_ || signaled_ || input_activity_ || pending_;
+        });
+        if (!running_) break;
+        capture.swap(pending_);
+        activity = std::exchange(input_activity_, false);
+        signaled_ = false;
       }
-      if (mf_ && running_ && streaming_ && !failed_ && mf_->poll() != WEBRTC_VIDEO_CODEC_OK) {
-        if (mf_->is_software()) failed_ = true;
-        else switch_to_software("poll_failed");
-      }
-      const int64_t now = rdpplus::rdpt::link_now_us();
+      int64_t now = rdpplus::rdpt::link_now_us();
       if (now >= next_log) { log(now, last_sent); next_log = now + 2000000; }
-      bool refining = false;
-      if (!frame && running_ && streaming_ && !failed_ && encoder_ &&
-          refine_remaining_ > 0 && refine_frame_) {
-        apply_path_cap(now);
-        if (refine_until_us_ > 0 && now >= refine_until_us_) {
-          refine_remaining_ = 0;
-          refine_until_us_ = 0;
-          refine_frame_.reset();
-        }
-        const auto refine_debt = rdpt_host_detail::FrameAdmission::delay_us(link_.queued_bytes(), current_rate());
-        if (refine_remaining_ > 0 && refine_frame_ && now - last_encode_us_.load() >= 90000 &&
-            refine_debt <= 20000 && queue_ms_.load() < 20) {
-          frame = *refine_frame_;
-          --refine_remaining_;
-          if (refine_remaining_ <= 0) {
-            refine_until_us_ = 0;
-            refine_frame_.reset();
-          }
-          refining = true;
+      timer = next_log;
+      if (failed_) continue;
+      const bool pixels = capture && (!frame || !rdpt_host_detail::IdleDesktop::same(
+          *frame->video_frame_buffer(), *capture->video_frame_buffer()));
+      if (pixels) {
+        frame = std::move(capture);
+        if (last_motion_frame_us_ && now - last_motion_frame_us_ <= 120000)
+          motion_active_until_us_ = now + 400000;
+        last_motion_frame_us_ = now;
+      } else if (capture) ++idle_skips_;
+      if ((pixels || activity) && activity_.wake(now, pixels)) {
+        // Only the frame cadence restarts. Leave rate, debt and codec refs intact.
+        next_encode_us_ = 0;
+        if (idle_announced_) leave_idle();
+      }
+      if (recover_device_loss(frame, now)) {
+        if (frame) timer = now + 50000;
+        continue;
+      }
+      if (!frame) continue;
+      if (mf_ && mf_->awaiting_output()) {
+        const auto rc = mf_->poll();
+        if (rc != WEBRTC_VIDEO_CODEC_OK) {
+          if (recover_device_loss(frame, now)) { timer = now + 50000; continue; }
+          std::cerr << "RDPT_ENCODER poll_failed rc=" << rc << '\n';
+          failed_ = true;
+          continue;
         }
       }
-      if (!running_ || !frame || !streaming_ || failed_) continue;
-      apply_path_cap(now);
+      const bool streaming = streaming_.load();
+      if (!streaming && encoder_) continue;
+      if (streaming) apply_path_cap(now);
+      const bool awaiting = mf_ && mf_->awaiting_output();
+      const bool work_pending = recovery_wanted_ || pending_rfi_ || deferred_key_ || force_key_;
+      const auto due = awaiting && !activity_.dirty() ? std::optional<FramePurpose>{} :
+          activity_.next(now, negotiated_.idle, queue_ms_.load() <= 20 &&
+              rdpt_host_detail::FrameAdmission::delay_us(link_.queued_bytes(), current_rate()) <= 20000);
+      if (!due && !work_pending) {
+        if (negotiated_.idle && activity_.idle() && !awaiting && (!idle_announced_ || now >= renew_at_)) {
+          if (!idle_announced_) {
+            if (++idle_epoch_ == 0) ++idle_epoch_;
+            idle_announced_ = true;
+            std::lock_guard lock(sender_mutex_);
+            awaiting_idle_ack_ = rdpplus::rdpt::IdleMessage{idle_epoch_, activity_.final_frame()};
+          }
+          control(rdpplus::rdpt::encode_idle(idle_epoch_, activity_.final_frame()));
+          renew_at_ = now + rdpt_host_detail::DesktopActivity::renew_us;
+        }
+        timer = awaiting ? now + 3000 : (activity_.idle() && negotiated_.idle ?
+            renew_at_ : activity_.next_timer(now, negotiated_.idle));
+        continue;
+      }
+      // A held recovery, brief backpressure or a busy MFT must retry the last
+      // immutable surface even if DXGI never produces another desktop update.
+      timer = now + 5000;
       const int w = frame->width(), h = frame->height();
       const bool plan_live = plan_published_ || (capture_plan_ && capture_plan_->active());
       // Preserve the logical session resolution while CapturePlan downscales frames on the GPU.
@@ -823,16 +949,20 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         enc_w = budget_size.first; enc_h = budget_size.second;
         resolution_pressure_since_us_ = resolution_recovery_since_us_ = 0;
       }
-      // Publish the desired encode size and capture cadence so DesktopSource scales on the GPU
+      // Capture independently of encoder throttling. DesktopSource scales on the GPU
       // without CPU readbacks or fighting WebRTC's ScaleLadder.
+      if (!activity_.dirty() && encoder_) {
+        enc_w = width_;
+        enc_h = height_;
+      }
       if (capture_plan_) {
-        if (!plan_published_ || enc_w != published_plan_w_ || enc_h != published_plan_h_ || eff_fps != published_plan_fps_) {
+        if (!plan_published_ || enc_w != published_plan_w_ || enc_h != published_plan_h_ || fps_ != published_plan_fps_) {
           const bool size_changed = !plan_published_ || enc_w != published_plan_w_ || enc_h != published_plan_h_;
-          published_plan_gen_ = capture_plan_->publish(enc_w, enc_h, eff_fps);
+          published_plan_gen_ = capture_plan_->publish(enc_w, enc_h, fps_);
           plan_published_ = true;
           published_plan_w_ = enc_w;
           published_plan_h_ = enc_h;
-          published_plan_fps_ = eff_fps;
+          published_plan_fps_ = fps_;
           if (size_changed) plan_changed_us_ = now;
         }
         const bool plan_failed = published_plan_gen_ != 0 &&
@@ -846,9 +976,6 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
           enc_h = h;
         }
       }
-      // Admit at the requested cadence even when source and target fps aren't
-      // integer multiples (e.g. 60 -> 20). Never catch up on expired captures.
-      if (!refining && eff_fps == applied_fps_ && now + 1500 < next_encode_us_ && !force_key_) continue;
       const auto debt = rdpt_host_detail::FrameAdmission::delay_us(link_.queued_bytes(), current_rate());
       using Admission = rdpt_host_detail::FrameAdmission;
       Admission::Decision decision;
@@ -877,29 +1004,29 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         nvenc_ = nullptr;
         mf_ = nullptr;
         encoder_.reset();
-        refine_remaining_ = 0;
-        refine_until_us_ = 0;
-        refine_frame_.reset();
         webrtc::VideoCodec codec{};
         codec.codecType = webrtc::kVideoCodecH264; codec.width = uint16_t(enc_w); codec.height = uint16_t(enc_h);
         codec.maxFramerate = uint32_t(fps_cap); codec.startBitrate = target / 1000; codec.maxBitrate = 200000; codec.minBitrate = 100;
         const webrtc::VideoEncoder::Settings settings(webrtc::VideoEncoder::Capabilities(false), 1, 1200);
         if (use_nvenc_) {
-          auto nv = std::make_unique<NvEncoder>(nullptr, true);
+          auto nv = warm_nvenc_ ? std::move(warm_nvenc_) : std::make_unique<NvEncoder>(nullptr);
+          nv->configure_rdpt(negotiated_.rfi, negotiated_.t1);
           nv->set_hevc_enabled(negotiated_.hevc);
           nv->set_gdr_enabled(true);
-          nv->set_temporal_t1_enabled(negotiated_.t1);
-          nv->set_publish_network_stats(false);
           if (nv->InitEncode(&codec, settings) == 0) {
             nvenc_ = nv.get();
             encoder_ = std::move(nv);
           } else {
-            use_nvenc_ = false;
-            { std::lock_guard lock(sender_mutex_); sender_.set_rfi_enabled(false); }
-            if (offer_.rfi) { std::lock_guard lock(mutex_); control_out_ = "rdpt-rfi 0"; }
-            eff_fps = std::min(eff_fps, 60);
-            codec.maxFramerate = uint32_t(std::min(fps_, 60));
-            std::cout << "RDPT_ENCODER nvenc_init_failed fallback=mf\n";
+            const bool removed = nv->device_removed() ||
+                (device_restarts_ && now - last_device_loss_us_ <= 5000000 && nv->device_unavailable());
+            if (removed) {
+              recover_device_loss(frame, now, true);
+              timer = now + 50000;
+            } else {
+              std::cerr << "RDPT_ENCODER nvenc_init_failed size=" << enc_w << 'x' << enc_h << '\n';
+              failed_ = true;
+            }
+            continue;
           }
         }
         if (!encoder_) {
@@ -907,6 +1034,11 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
           mf->set_hevc_enabled(false);
           mf->set_publish_network_stats(false);
           if (mf->InitEncode(&codec, settings) != 0) {
+            if (mf->device_removed()) {
+              recover_device_loss(frame, now, true);
+              timer = now + 50000;
+              continue;
+            }
             std::cout << "RDPT_ENCODER init_failed " << enc_w << "x" << enc_h << '\n';
             failed_ = true;
             continue;
@@ -932,6 +1064,8 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
           continue;
         }
         encoder_->RegisterEncodeCompleteCallback(this);
+        std::cout << "RDPT_ENCODER initialized=" << (nvenc_ ? "nvenc" : mf_->encoder_mode_label())
+                  << " size=" << enc_w << 'x' << enc_h << '\n';
         if (resizing_existing_encoder) {
           const double prev_pixels = double(width_) * height_;
           const double next_pixels = double(enc_w) * enc_h;
@@ -949,6 +1083,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         width_ = enc_w; height_ = enc_h; applied_ = 0; applied_fps_ = 0; force_key_ = true;
         resolution_pressure_since_us_ = resolution_recovery_since_us_ = 0;
       }
+      if (!streaming) { timer = next_log; continue; }
       resolution_floor_hit_ = budget_size.at_floor && width_ == budget_size.first && height_ == budget_size.second;
       resolution_floor_pressure_ = budget_size.at_floor;
       const bool rate_changed = uint64_t(target) * 100 > uint64_t(applied_) * 108 || uint64_t(target) * 100 < uint64_t(applied_) * 92;
@@ -961,13 +1096,13 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         last_rate_update_us_ = now;
       }
       const uint32_t recovery_rate = std::max<uint32_t>(1800000u, uint32_t(double(dip_min_rate_bps_) * 1.4));
-      if (dip_min_rate_bps_ > 0 && target >= recovery_rate &&
+      if (due == FramePurpose::changed_content && dip_min_rate_bps_ > 0 && target >= recovery_rate &&
           debt <= 20000 && queue_ms_ < 20 &&
           now - last_idr_us_ >= 2000000 &&
           now - last_clarity_refresh_us_ >= 3000000) {
         dip_min_rate_bps_ = 0;
         last_clarity_refresh_us_ = now;
-        if (nvenc_ && has_ack_.load()) {
+        if (nvenc_ && negotiated_.rfi && has_ack_.load()) {
           pending_rfi_ = true;
           pending_rfi_ack_ = last_ack_frame_.load();
         } else {
@@ -975,71 +1110,75 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         }
         rdpt_host_detail::write_local_log("ANOMALY_CLARITY_REFRESH");
       }
-      const bool forced = force_key_.exchange(false);
-      bool requested_key = false;
-      const bool in_flight_recovery = [&] {
+      const bool forced = force_key_.load();
+      const bool guarded = [&] {
         std::lock_guard admission_lock(admission_mutex_);
         return admission_.recovery_in_flight(now);
       }() || now < recovery_guard_until_us_ || now < key_guard_until_us_;
-      const bool key_allowed = !in_flight_recovery && now >= key_guard_until_us_ && now - last_idr_us_ >= min_idr_gap_us_.load();
+      const bool key_allowed = !guarded && now - last_idr_us_ >= min_idr_gap_us_.load();
+      const int64_t rfi_gap = std::clamp<int64_t>(int64_t(link_.rtt_ms() * 2200.0), 180000, 650000);
+      const int64_t same_ack_gap = int64_t(link_.rtt_ms() * 2000.0);
+      bool requested_key = false;
+      std::optional<uint32_t> rfi_ack;
       {
         std::lock_guard lock(sender_mutex_);
-        if (forced || key_allowed) requested_key = sender_.take_key_request() && receiver_needs_key_;
-        uint32_t ack = 0;
-        if (sender_.take_rfi_request(ack) && receiver_needs_rfi_) { pending_rfi_ = true; pending_rfi_ack_ = ack; }
-      }
-      if (!forced && !requested_key && !in_flight_recovery && pending_rfi_) {
-        const int64_t rfi_gap = std::clamp<int64_t>(int64_t(link_.rtt_ms() * 2200.0), 180000, 650000);
-        if (has_ack_.load() && int32_t(last_ack_frame_.load() - pending_rfi_ack_) > 0) pending_rfi_ = false;
-        const int64_t same_ack_gap = int64_t(link_.rtt_ms() * 2000.0);
-        if (pending_rfi_ && now - last_rfi_us_ >= rfi_gap &&
-            (pending_rfi_ack_ != last_rfi_ack_ || now - last_rfi_us_ >= same_ack_gap)) {
+        if (has_ack_ && nvenc_) nvenc_->observe_ack(last_ack_frame_.load());
+        if (pending_rfi_ && (!has_ack_ || pending_rfi_ack_ != last_ack_frame_.load()))
           pending_rfi_ = false;
-          last_rfi_us_ = now;
-          last_rfi_ack_ = pending_rfi_ack_;
-          if (nvenc_ && nvenc_->invalidate_refs_after(pending_rfi_ack_)) {
-            next_frame_recovery_ = true;
-            std::cout << "RDPT_RFI ack_frame=" << pending_rfi_ack_ << '\n';
-          } else {
-            deferred_key_ = true;
-          }
+        requested_key = (receiver_needs_key_ && (forced || key_allowed)) ||
+                        (forced && receiver_needs_rfi_);
+        if (forced || requested_key || (deferred_key_ && key_allowed)) {
+          receiver_needs_key_ = receiver_needs_rfi_ = false;
+        } else if (!guarded && !idr_required_ && (receiver_needs_rfi_ || pending_rfi_) &&
+                   now - last_rfi_us_ >= rfi_gap &&
+                   (last_ack_frame_.load() != last_rfi_ack_ || now - last_rfi_us_ >= same_ack_gap)) {
+          if (has_ack_) rfi_ack = last_ack_frame_.load();
+          receiver_needs_rfi_ = pending_rfi_ = false;
+        }
+        recovery_wanted_ = receiver_needs_key_ || receiver_needs_rfi_;
+      }
+      bool rfi = false;
+      if (rfi_ack) {
+        last_rfi_us_ = now;
+        last_rfi_ack_ = *rfi_ack;
+        if (nvenc_ && nvenc_->invalidate_refs_after(*rfi_ack)) {
+          rfi = true;
+          std::cout << "RDPT_RFI ack_frame=" << *rfi_ack << '\n';
+        } else {
+          // A partial invalidation can leave the DPB unusable. Do not submit
+          // another delta while waiting for the minimum IDR gap to expire.
+          idr_required_ = deferred_key_ = true;
         }
       }
       const bool key = forced || requested_key || (deferred_key_ && key_allowed);
-      const bool idle_hit = !key && !next_frame_recovery_ && !refining && idle_.skip(frame->video_frame_buffer(), now);
-      if (idle_hit) {
-        if (refine_until_us_ > 0 && now >= refine_until_us_) {
-          refine_remaining_ = 0;
-          refine_until_us_ = 0;
-          refine_frame_.reset();
-        }
-        if (refine_remaining_ > 0 && now - last_encode_us_.load() >= 90000 &&
-            debt <= 20000 && queue_ms_.load() < 20) {
-          --refine_remaining_;
-          if (refine_remaining_ <= 0) {
-            refine_until_us_ = 0;
-            refine_frame_.reset();
-          }
-          refining = true;
-        } else {
-          ++idle_skips_;
-          continue;
-        }
+      if (!key && (idr_required_ || (!rfi && !due))) continue;
+      // An encoder's first key for changed pixels is still content. Only a
+      // recovery IDR or a successful invalidation may jump the cadence.
+      // Guarded requests keep their retry timer without relabeling ordinary work.
+      const bool recovering = rfi || requested_key || (key && (deferred_key_ || !due));
+      if (!recovering && now + 1500 < next_encode_us_) {
+        timer = awaiting ? std::min(next_encode_us_, now + 3000) : next_encode_us_;
+        if (recovery_wanted_ || pending_rfi_ || deferred_key_) timer = std::min(timer, now + 5000);
+        continue;
       }
-      if (key) {
-        deferred_key_ = false;
-        pending_rfi_ = false;
-        next_frame_recovery_ = false;
-        recovery_guard_until_us_ = 0;
-        last_idr_us_ = now;
+      const FramePurpose purpose = recovering ? FramePurpose::recovery : *due;
+      if (purpose == FramePurpose::recovery && idle_announced_) {
+        leave_idle();
+        activity_.wake(now, false);
       }
-      if (nvenc_ && has_ack_.load()) nvenc_->observe_ack(last_ack_frame_.load());
+      if (purpose == FramePurpose::refinement &&
+          (debt > 20000 || queue_ms_.load() > 20 || !activity_.can_refine(rdpplus::rdpt::link_now_us()))) continue;
       std::vector<webrtc::VideoFrameType> types{key ? webrtc::VideoFrameType::kVideoFrameKey : webrtc::VideoFrameType::kVideoFrameDelta};
       std::optional<webrtc::VideoFrame> scaled_frame;
       const webrtc::VideoFrame* enc_frame = &(*frame);
       if (enc_w != w || enc_h != h) {
         auto src_i420 = frame->video_frame_buffer()->ToI420();
-        if (!src_i420) continue;
+        if (!src_i420) {
+          if (recover_device_loss(frame, now)) continue;
+          rdpt_host_detail::write_local_log("RDPT_ENCODER readback_failed");
+          failed_ = true;
+          continue;
+        }
         auto dst_i420 = webrtc::I420Buffer::Create(enc_w, enc_h);
         libyuv::I420Scale(src_i420->DataY(), src_i420->StrideY(),
                           src_i420->DataU(), src_i420->StrideU(),
@@ -1059,41 +1198,38 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       }
       const int64_t interval = 1000000 / eff_fps;
       next_encode_us_ = std::max(now - interval / 2, std::min(now + 1500, next_encode_us_)) + interval;
+      submission_ = {purpose, activity_.generation(), target, eff_fps, rfi};
+      if (mf_) mf_->set_submission(submission_);
       const auto rc = encoder_->Encode(*enc_frame, &types);
       if (rc == WEBRTC_VIDEO_CODEC_OK) {
-        last_encode_us_.store(now);
-        if (!refining) {
-          const bool content_changed = idle_.accepted(frame->video_frame_buffer(), now);
-          if (content_changed) {
-            if (last_motion_frame_us_ > 0 && now - last_motion_frame_us_ <= 120000) {
-              motion_active_until_us_ = now + 400000;
-            }
-            last_motion_frame_us_ = now;
-          }
-          if (rdpt_host_detail::should_refine_static(last_qp_.load(), last_encoded_bytes_.load(), target, eff_fps)) {
-            refine_remaining_ = 2;
-            refine_frame_ = *frame;
-            refine_until_us_ = now + 1000000;
-          } else {
-            // Clear stale refine frame whenever a newer frame is encoded so we never flash old content.
-            refine_remaining_ = 0;
-            refine_until_us_ = 0;
-            refine_frame_.reset();
-          }
-        } else if (last_qp_.load() >= 0 && last_qp_.load() < 24) {
-          refine_remaining_ = 0;
-          refine_until_us_ = 0;
-          refine_frame_.reset();
+        if (key) {
+          force_key_ = false;
+          idr_required_ = deferred_key_ = pending_rfi_ = false;
+          recovery_guard_until_us_ = 0;
+          last_idr_us_ = now;
         }
+        activity_.submitted(submission_, now);
+        if (mf_ && mf_->awaiting_output()) timer = now + 3000;
+        else if (pending_rfi_ || deferred_key_ || recovery_wanted_) timer = now + 5000;
+        else if (purpose == FramePurpose::refinement || purpose == FramePurpose::recovery) timer = now;
+        else timer = activity_.next_timer(now, negotiated_.idle);
         encode_errors_ = 0;
+      } else if (recover_device_loss(frame, now)) {
+        timer = now + 50000;
       } else if (rc == WEBRTC_VIDEO_CODEC_NO_OUTPUT) {
         // Transient MFT input pressure. Keep the previous desktop reference.
-        if (key) force_key_ = true;
-      } else if (mf_ && !mf_->is_software() && (rc == WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE || encode_errors_ >= 2)) {
-        switch_to_software("encode_failed");
-      } else if (rc == WEBRTC_VIDEO_CODEC_ENCODER_FAILURE || ++encode_errors_ > 30) {
+        if (key || rfi) {
+          force_key_ = true;
+          if (recovering) deferred_key_ = true;
+        }
+      } else if (mf_ || rc == WEBRTC_VIDEO_CODEC_ENCODER_FAILURE ||
+                 rc == WEBRTC_VIDEO_CODEC_ERR_PARAMETER || ++encode_errors_ > 30) {
         std::cout << "RDPT_ENCODER encode_failed rc=" << rc << '\n';
         failed_ = true;
+      } else {
+        if (encode_errors_ == 1) std::cerr << "RDPT_ENCODER retry_after_error rc=" << rc << '\n';
+        force_key_ = true;
+        if (recovering) deferred_key_ = true;
       }
     }
     // Destroy the encoder on the same thread that initialized its COM / Media Foundation state.
@@ -1111,14 +1247,10 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
     { std::lock_guard admission_lock(admission_mutex_); admission_ = {}; }
     key_guard_until_us_ = recovery_guard_until_us_ = 0;
     pending_rfi_ = deferred_key_ = false;
-    next_frame_recovery_ = false;
     plan_published_ = false;
     published_plan_w_ = published_plan_h_ = published_plan_fps_ = 0;
     published_plan_gen_ = 0;
     plan_changed_us_ = 0;
-    refine_remaining_ = 0;
-    refine_until_us_ = 0;
-    refine_frame_.reset();
     resolution_pressure_since_us_ = resolution_recovery_since_us_ = 0;
     last_resize_us_ = 0;
     dip_min_rate_bps_ = 0;
@@ -1140,12 +1272,6 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
   uint32_t encoder_rate(int64_t now) {
     std::lock_guard lock(sender_mutex_);
     if (rate_.backoff_without_feedback(now)) link_.set_pacing_bps(rate_.rate());
-    // Account for transport-level SWFEC parity bytes emitted by UdpLink outside Sender.
-    const uint64_t swfec_sent = link_.swfec_sent_bytes();
-    if (swfec_sent > last_swfec_sent_bytes_) {
-      sender_.record_external_wire(now, size_t(swfec_sent - last_swfec_sent_bytes_));
-    }
-    last_swfec_sent_bytes_ = swfec_sent;
     // Both backends have a 100 kbps floor. Frame admission handles any
     // residual overshoot when a very slow path spends most bits on repair.
     return std::max(100000u, sender_.encoder_budget_bps(now, rate_.rate()));
@@ -1175,6 +1301,7 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
          << " min_res=" << min_resolution_.width << 'x' << min_resolution_.height << " floor_res=" << floor_width_ << 'x' << floor_height_
          << " floor_pressure=" << (resolution_floor_pressure_ ? "yes" : "no") << " floor_hit=" << (resolution_floor_hit_ ? "yes" : "no")
          << " relay=" << (link_.relay_refused() ? "refused" : link_.relay_bound() ? (link_.relay_peer_bound() ? "ready" : "bound") : "-")
+         << " idle=" << idle_announced_ << " generation=" << activity_.generation()
          << " idle_skips=" << idle_skips_ << " pressure_skips=" << backpressure_skips_;
     std::cout << line.str() << '\n';
     rdpt_host_detail::write_local_log(line.str());
@@ -1193,7 +1320,6 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
   int64_t plan_changed_us_ = 0;
   rdpplus::rdpt::UdpLink link_;
   std::mutex sender_mutex_;
-  uint64_t last_swfec_sent_bytes_ = 0;
   rdpplus::rdpt::Sender sender_;
   rdpplus::rdpt::RateController rate_;
   const uint32_t max_bps_;
@@ -1205,8 +1331,14 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
   int64_t next_encode_us_ = 0, key_guard_until_us_ = 0, recovery_guard_until_us_ = 0;
   rdpt_host_detail::FrameAdmission admission_;
   std::mutex admission_mutex_;
-  rdpt_host_detail::IdleDesktop idle_;
-  std::optional<uint32_t> feedback_seq_;
+  rdpt_host_detail::DesktopActivity activity_;
+  rdpt_host_detail::FrameSubmission submission_;
+  bool idle_announced_ = false;
+  uint32_t idle_epoch_ = 0;
+  int64_t renew_at_ = 0;
+  std::atomic<bool> recovery_wanted_{false};
+  std::optional<uint32_t> feedback_seq_, sent_frame_;
+  std::optional<rdpplus::rdpt::IdleMessage> awaiting_idle_ack_;
   bool receiver_needs_key_ = false, receiver_needs_rfi_ = false;
   uint64_t idle_skips_ = 0, backpressure_skips_ = 0;
   int source_width_ = 0, source_height_ = 0;
@@ -1224,33 +1356,34 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
   std::atomic<bool> running_{false}, streaming_{false}, failed_{false}, force_key_{true};
   std::thread encoder_thread_;
   std::mutex mutex_;
-  std::optional<std::string> answer_, control_out_;
+  std::optional<std::string> answer_;
+  std::deque<std::string> controls_;
+  std::function<void()> control_ready_;
   rdpplus::rdpt::Answer negotiated_{};
   std::mutex frame_mutex_;
   std::condition_variable cv_;
   std::optional<webrtc::VideoFrame> pending_;
-  std::optional<webrtc::VideoFrame> refine_frame_;
-  int refine_remaining_ = 0;
-  int64_t refine_until_us_ = 0;
+  bool signaled_ = false, input_activity_ = false;
+  std::unique_ptr<NvEncoder> warm_nvenc_;
   std::unique_ptr<webrtc::VideoEncoder> encoder_;
   NvEncoder* nvenc_ = nullptr;
   MfH264Encoder* mf_ = nullptr;
   bool force_mf_ = false, use_nvenc_ = false;
   std::atomic<bool> mf_hw_fallback_{false};
   int width_ = 0, height_ = 0, encode_errors_ = 0, applied_fps_ = 0;
+  int device_restarts_ = 0;
+  int64_t last_device_loss_us_ = 0;
   int floor_width_ = 0, floor_height_ = 0;
   bool resolution_floor_hit_ = false, resolution_floor_pressure_ = false;
   uint32_t applied_ = 0, frame_id_ = 0, pending_rfi_ack_ = 0;
   uint32_t last_rfi_ack_ = UINT32_MAX;
   int64_t last_idr_us_ = 0, last_rfi_us_ = 0;
   std::atomic<int64_t> min_idr_gap_us_{400000};
-  bool deferred_key_ = false, pending_rfi_ = false;
-  std::atomic<bool> next_frame_recovery_{false}, has_ack_{false};
+  bool deferred_key_ = false, pending_rfi_ = false, idr_required_ = false;
+  std::atomic<bool> has_ack_{false};
   std::atomic<uint32_t> last_ack_frame_{0};
   std::atomic<uint32_t> frames_{0}, keyframes_{0}, flushes_{0};
   std::atomic<uint16_t> queue_ms_{0};
   std::atomic<int> last_qp_{-1};
-  std::atomic<size_t> last_encoded_bytes_{0};
-  std::atomic<int64_t> last_encode_us_{0};
   std::atomic<uint32_t> last_delivered_bps_{0};
 };

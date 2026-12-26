@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha1"
 	"crypto/tls"
@@ -10,7 +11,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -35,6 +35,7 @@ type publicConfig struct {
 	TurnSecret      string `json:"turnSecret"`
 	Certificate     string `json:"certificate"`
 	PrivateKey      string `json:"privateKey"`
+	RelayEndpoint   string `json:"relayEndpoint,omitempty"`
 }
 type enrollmentConfig struct {
 	Server          string `json:"server"`
@@ -77,7 +78,7 @@ func initializePublic(directory, ip string) error {
 	if err != nil {
 		return err
 	}
-	config := publicConfig{PublicIP: ip, SignalPort: 25565, TurnPort: 3478, RelayMin: 50000, RelayMax: 50063,
+	config := publicConfig{PublicIP: ip, SignalPort: 25565, TurnPort: 3478, RelayMin: 50000, RelayMax: 50255,
 		EnrollmentToken: secret(), TurnSecret: secret(),
 		Certificate: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})),
 		PrivateKey:  string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}))}
@@ -93,9 +94,12 @@ func initializePublic(directory, ip string) error {
 }
 
 type publicRoom struct {
-	broker    *broker
-	hostToken string
-	expires   time.Time
+	broker      *broker
+	hostToken   string
+	expires     time.Time
+	authVersion int
+	device      string
+	revision    int64
 }
 type publicHub struct {
 	mu                  sync.Mutex
@@ -103,23 +107,126 @@ type publicHub struct {
 	stateDir            string
 	rooms               map[string]*publicRoom
 	registry            *registry
+	relay               *rdptRelay
 	diagCursors         map[string]diagCursor
 	diagCursorDirty     bool
 	diagCursorLastFlush time.Time
 	turnMu              sync.Mutex
-	turnAllocations     map[turnAllocationKey]struct{}
+	turnAllocations     map[turnAllocationKey]*turnRelaySocket
+	turnPending         map[turnAllocationKey]*publicRoom
+	turnSockets         sync.Map // relay address object -> *turnRelaySocket until Pion announces creation
 }
 
+// Use a single lock order for registration, revocation and admission:
+// registry -> hub -> broker. Never wait for a request body under these locks.
 func (h *publicHub) lookup(id string) *publicRoom {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	room := h.rooms[id]
-	if room != nil && time.Now().After(room.expires) {
-		delete(h.rooms, id)
+	if room != nil && !time.Now().Before(room.expires) {
+		h.revokeRoomLocked(id)
 		return nil
 	}
 	return room
 }
+
+func (h *publicHub) revokeRoom(id string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.revokeRoomLocked(id)
+}
+
+func (h *publicHub) revokeRoomLocked(id string) {
+	h.closeRoomLocked(id, false)
+}
+
+// Check idleness and stop accepting offers under the same broker lock.
+func (h *publicHub) closeRoomLocked(id string, idleOnly bool) bool {
+	room := h.rooms[id]
+	if room != nil && room.broker != nil {
+		b := room.broker
+		b.mu.Lock()
+		if idleOnly {
+			b.expireLocked(time.Now())
+			if b.active != nil {
+				b.mu.Unlock()
+				return false
+			}
+		}
+		b.active, b.closed = nil, true
+		b.signalLocked()
+		b.mu.Unlock()
+	}
+	delete(h.rooms, id)
+	if room != nil {
+		h.releaseTurnRoom(room)
+	}
+	if h.relay != nil {
+		h.relay.revokeRoom(id)
+	}
+	return true
+}
+
+func (h *publicHub) expireRoomsLocked(now time.Time) {
+	for id, room := range h.rooms {
+		if !now.Before(room.expires) {
+			h.revokeRoomLocked(id)
+		}
+	}
+}
+
+func (h *publicHub) maintainRooms(ctx context.Context) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			h.mu.Lock()
+			h.expireRoomsLocked(now)
+			h.mu.Unlock()
+			if r := h.registry; r != nil {
+				r.mu.Lock()
+				r.sweepAdmissionsLocked(h, now)
+				r.sweepGrantBoxesLocked(now.Unix())
+				r.mu.Unlock()
+			}
+		}
+	}
+}
+
+func relayRoomLimit() int { return configuredRelayRoomLimit() }
+
+func authV2Rollout() (strict bool, err error) {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("RDPPLUS_AUTH_V2_ROLLOUT"))) {
+	case "", "compat":
+		return false, nil
+	case "strict":
+		return true, nil
+	default:
+		return true, errors.New("RDPPLUS_AUTH_V2_ROLLOUT must be compat or strict")
+	}
+}
+
+func (h *publicHub) iceConfigFor(room, role string, upgraded bool) iceConfig {
+	if role != "host" {
+		role = "client"
+	}
+	username := fmt.Sprintf("%d:%s:%s", time.Now().Add(3*time.Hour).Unix(), room, role)
+	address := h.config.RelayEndpoint
+	if address == "" {
+		address = net.JoinHostPort(h.config.PublicIP, strconv.Itoa(h.config.TurnPort))
+	}
+	// Clients always receive one fixed UDP destination. Legacy host parsers
+	// also use the RDPT list as an allowlist for older viewers' first rcand.
+	relays := []string{address}
+	if !upgraded && role == "host" && h.config.RelayEndpoint == "" && h.config.PublicIPv6 != "" {
+		relays = rdptRelayAddresses(h.config)
+	}
+	return iceConfig{URLs: []string{"turn:" + address + "?transport=udp"}, Username: username, Password: h.turnPassword(username), RdptRelay: relays}
+}
+
 func validRoomID(id string) bool {
 	if len(id) != 43 {
 		return false
@@ -134,10 +241,90 @@ func validRoomID(id string) bool {
 	return true
 }
 
+func (h *publicHub) register(w http.ResponseWriter, r *http.Request, strict bool) {
+	var input struct {
+		ClientToken string `json:"clientToken"`
+		Room        string `json:"room"`
+		Device      string `json:"device"`
+		Revision    int64  `json:"revision"`
+		AuthVersion int    `json:"authVersion"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&input); err != nil {
+		http.Error(w, "Invalid registration", 400)
+		return
+	}
+	token, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !bearer || token == "" {
+		http.Error(w, "Unauthorized", 401)
+		return
+	}
+	switch input.AuthVersion {
+	case 2:
+		if h.registry == nil || !h.registry.verifyHostCredential(input.Device, token, input.Revision) {
+			http.Error(w, "Unauthorized", 401)
+			return
+		}
+	case 0, 1:
+		if strict || input.Device != "" || input.Revision != 0 ||
+			(!authorized(r, h.config.EnrollmentToken) && (h.registry == nil || !h.registry.validLogin(token))) {
+			http.Error(w, "Unauthorized", 401)
+			return
+		}
+		input.AuthVersion = 1
+	default:
+		http.Error(w, "Unsupported auth version", 400)
+		return
+	}
+	if len(input.ClientToken) != 64 {
+		http.Error(w, "Invalid registration", 400)
+		return
+	}
+	// Recheck after bcrypt, keeping the device stable until the room exists.
+	if input.AuthVersion == 2 {
+		h.registry.mu.Lock()
+		if !h.registry.hostRegistrationCurrentLocked(input.Device, input.Revision) {
+			h.registry.mu.Unlock()
+			http.Error(w, "Enrollment is no longer valid", 401)
+			return
+		}
+	}
+	h.mu.Lock()
+	now := time.Now()
+	h.expireRoomsLocked(now)
+	var result registration
+	if len(h.rooms) < relayRoomLimit() {
+		id := secret()
+		// A protected room always gets a new ID. Previous admissions and
+		// relay credentials cannot carry over to another registration.
+		if input.AuthVersion == 1 && validRoomID(input.Room) && h.rooms[input.Room] == nil {
+			id = input.Room
+		}
+		result = registration{Room: id, HostToken: secret(), AuthVersion: input.AuthVersion, Revision: input.Revision}
+		h.rooms[id] = &publicRoom{broker: &broker{token: input.ClientToken, sealed: true}, hostToken: result.HostToken,
+			expires: now.Add(90 * time.Second), authVersion: input.AuthVersion, device: input.Device, revision: input.Revision}
+	}
+	h.mu.Unlock()
+	if input.AuthVersion == 2 {
+		h.registry.mu.Unlock()
+	}
+	if result.Room == "" {
+		http.Error(w, "Too many host sessions; retry after 90 seconds", 429)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(result)
+}
+
 func (h *publicHub) handler() http.Handler {
+	strict, rolloutErr := authV2Rollout()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if rolloutErr != nil {
+			http.Error(w, rolloutErr.Error(), http.StatusServiceUnavailable)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, "/v2/") && h.registry != nil {
 			h.registry.handler(h).ServeHTTP(w, r)
 			return
@@ -151,37 +338,7 @@ func (h *publicHub) handler() http.Handler {
 			return
 		}
 		if r.URL.Path == "/v1/register" && r.Method == "POST" {
-			if !authorized(r, h.config.EnrollmentToken) && !(h.registry != nil && h.registry.validLogin(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))) {
-				http.Error(w, "Unauthorized", 401)
-				return
-			}
-			var input struct {
-				ClientToken string `json:"clientToken"`
-				Room        string `json:"room"`
-			}
-			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&input); err != nil || len(input.ClientToken) != 64 {
-				http.Error(w, "Invalid registration", 400)
-				return
-			}
-			h.mu.Lock()
-			defer h.mu.Unlock()
-			for id, room := range h.rooms {
-				if time.Now().After(room.expires) {
-					delete(h.rooms, id)
-				}
-			}
-			if len(h.rooms) >= 16 {
-				http.Error(w, "Too many host sessions; retry after 90 seconds", 429)
-				return
-			}
-			id, token := secret(), secret()
-			if validRoomID(input.Room) && h.rooms[input.Room] == nil {
-				id = input.Room
-			}
-			h.rooms[id] = &publicRoom{broker: &broker{token: input.ClientToken, sealed: true}, hostToken: token, expires: time.Now().Add(90 * time.Second)}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(201)
-			json.NewEncoder(w).Encode(map[string]string{"room": id, "hostToken": token})
+			h.register(w, r, strict)
 			return
 		}
 		id := r.URL.Query().Get("room")
@@ -200,21 +357,36 @@ func (h *publicHub) handler() http.Handler {
 			http.Error(w, "Unauthorized", 401)
 			return
 		}
+		ticket := r.Header.Get("X-VeloDesk-Access")
+		protected := room.authVersion >= 2
 		if host {
+			r.URL.Path = strings.TrimPrefix(r.URL.Path, "/h")
 			h.mu.Lock()
+			if h.rooms[id] != room {
+				h.mu.Unlock()
+				http.Error(w, "Host unavailable", 404)
+				return
+			}
+			if r.URL.Path == "/v1/unregister" && r.Method == http.MethodDelete {
+				h.revokeRoomLocked(id)
+				h.mu.Unlock()
+				w.WriteHeader(204)
+				return
+			}
+			if r.URL.Path == "/v1/lease" && r.Method == http.MethodPut &&
+				r.URL.Query().Get("rotate") == "idle" && h.closeRoomLocked(id, true) {
+				h.mu.Unlock()
+				w.WriteHeader(http.StatusGone)
+				return
+			}
 			room.expires = time.Now().Add(90 * time.Second)
 			h.mu.Unlock()
-			r.URL.Path = strings.TrimPrefix(r.URL.Path, "/h")
-		}
-		if r.URL.Path == "/v1/lease" && r.Method == "PUT" && host {
-			w.WriteHeader(204)
-			return
-		}
-		if r.URL.Path == "/v1/unregister" && r.Method == "DELETE" && host {
-			h.mu.Lock()
-			delete(h.rooms, id)
-			h.mu.Unlock()
-			w.WriteHeader(204)
+			if r.URL.Path == "/v1/lease" && r.Method == http.MethodPut {
+				w.WriteHeader(204)
+				return
+			}
+		} else if (strict && !protected) || (protected && (h.registry == nil || !h.registry.allowClient(room, id, ticket, r))) {
+			http.Error(w, "Access ticket required", http.StatusForbidden)
 			return
 		}
 		if r.URL.Path == "/v1/ice" && r.Method == "GET" {
@@ -222,15 +394,21 @@ func (h *publicHub) handler() http.Handler {
 			if host {
 				role = "host"
 			}
-			username := fmt.Sprintf("%d:%s:%s", time.Now().Add(3*time.Hour).Unix(), id, role)
-			address := fmt.Sprintf("%s:%d", h.config.PublicIP, h.config.TurnPort)
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(iceConfig{URLs: []string{"turn:" + address + "?transport=udp", "turn:" + address + "?transport=tcp"}, Username: username, Password: h.turnPassword(username), RdptRelay: rdptRelayAddresses(h.config)})
+			json.NewEncoder(w).Encode(h.iceConfigFor(id, role, room.authVersion >= 2))
 			return
 		}
 		if host {
 			room.broker.hostHandler(room.hostToken).ServeHTTP(w, r)
 		} else {
+			if protected && r.Method == http.MethodPost && r.URL.Path == "/v1/resume" {
+				h.registry.resumeHolder(w, room, id, ticket, r.URL.Query().Get("id"))
+				return
+			}
+			if protected && r.Method == http.MethodPost && r.URL.Path == "/v1/offer" {
+				h.registry.admitOffer(w, r, room, id, ticket)
+				return
+			}
 			room.broker.handler(false).ServeHTTP(w, r)
 		}
 	})
@@ -245,7 +423,7 @@ func (h *publicHub) validDiagRoomToken(token string) bool {
 	now := time.Now()
 	for id, room := range h.rooms {
 		if now.After(room.expires) {
-			delete(h.rooms, id)
+			h.revokeRoomLocked(id)
 			continue
 		}
 		if equalSecret(token, room.hostToken) || room.broker != nil && equalSecret(token, room.broker.token) {
@@ -263,18 +441,22 @@ func (h *publicHub) turnAuth(username, realm string, src net.Addr) ([]byte, bool
 	return h.turnAuthAt(username, realm, src, time.Now())
 }
 func (h *publicHub) turnCredentialExpiry(username, realm string, now time.Time) (int64, bool) {
+	expires, room := h.turnCredential(username, realm, now)
+	return expires, room != nil
+}
+func (h *publicHub) turnCredential(username, realm string, now time.Time) (int64, *publicRoom) {
 	fields := strings.Split(username, ":")
 	if len(fields) != 3 || realm != "rdpplus" {
-		return 0, false
+		return 0, nil
 	}
 	expires, err := strconv.ParseInt(fields[0], 10, 64)
-	if err != nil || expires <= 0 || expires > now.Add(3*time.Hour+time.Minute).Unix() || h.lookup(fields[1]) == nil {
-		return 0, false
+	if err != nil || expires <= 0 || expires > now.Add(3*time.Hour+time.Minute).Unix() {
+		return 0, nil
 	}
 	if fields[2] != "host" && fields[2] != "client" {
-		return 0, false
+		return 0, nil
 	}
-	return expires, true
+	return expires, h.lookup(fields[1])
 }
 func (h *publicHub) turnAuthAt(username, realm string, src net.Addr, now time.Time) ([]byte, bool) {
 	expires, ok := h.turnCredentialExpiry(username, realm, now)
@@ -311,7 +493,33 @@ func publicPeer(_ net.Addr, ip net.IP) bool {
 	}
 	return true
 }
+func (c publicConfig) validate() error {
+	ip, err := netip.ParseAddr(c.PublicIP)
+	if err != nil || !ip.Is4() || c.SignalPort < 1024 || c.SignalPort > 65535 || c.TurnPort < 1024 || c.TurnPort > 65535 || c.RelayMin < 1024 || c.RelayMax <= c.RelayMin || len(c.EnrollmentToken) != 43 || len(c.TurnSecret) != 43 {
+		return errors.New("invalid public server configuration")
+	}
+	if n := int(c.RelayMax) - int(c.RelayMin) + 1; n < maxTurnAllocations() {
+		return fmt.Errorf("relayMin..relayMax has %d UDP ports for %d TURN allocations; expand the pool and firewall (default 50000-50255)", n, maxTurnAllocations())
+	}
+	if c.TurnPort >= int(c.RelayMin) && c.TurnPort <= int(c.RelayMax) {
+		return errors.New("TURN listener must be outside relayMin..relayMax")
+	}
+	if c.RelayEndpoint != "" {
+		endpoint, parseErr := netip.ParseAddrPort(c.RelayEndpoint)
+		if parseErr != nil || endpoint.String() != c.RelayEndpoint || endpoint.Port() == 0 {
+			return errors.New("invalid relayEndpoint")
+		}
+		if !endpoint.Addr().Is4() {
+			return errors.New("relayEndpoint requires IPv4: the IPv6 listener only supports RDPT, not TURN")
+		}
+	}
+	return nil
+}
+
 func runPublic(file, stateDirectory string) error {
+	if _, err := authV2Rollout(); err != nil {
+		return err
+	}
 	data, err := os.ReadFile(file)
 	if err != nil {
 		return err
@@ -320,8 +528,8 @@ func runPublic(file, stateDirectory string) error {
 	if err = json.Unmarshal(data, &c); err != nil {
 		return err
 	}
-	if net.ParseIP(c.PublicIP).To4() == nil || c.SignalPort < 1024 || c.SignalPort > 65535 || c.TurnPort < 1024 || c.TurnPort > 65535 || c.RelayMin < 1024 || c.RelayMax <= c.RelayMin || c.RelayMax-c.RelayMin > 255 || len(c.EnrollmentToken) != 43 || len(c.TurnSecret) != 43 {
-		return errors.New("invalid public server configuration")
+	if err = c.validate(); err != nil {
+		return err
 	}
 	cert, err := tls.X509KeyPair([]byte(c.Certificate), []byte(c.PrivateKey))
 	if err != nil {
@@ -344,19 +552,14 @@ func runPublic(file, stateDirectory string) error {
 		return err
 	}
 	defer https.Close()
-	udp, err := net.ListenPacket("udp4", fmt.Sprintf(":%d", c.TurnPort))
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{Port: c.TurnPort})
 	if err != nil {
 		return err
 	}
-	if conn, ok := udp.(*net.UDPConn); ok {
-		if err := conn.SetReadBuffer(16 << 20); err != nil {
-			log.Printf("warning: set TURN UDP read buffer: %v", err)
-		}
-		if err := conn.SetWriteBuffer(16 << 20); err != nil {
-			log.Printf("warning: set TURN UDP write buffer: %v", err)
-		}
-	}
 	defer udp.Close()
+	if err = configureRelayUDP(udp); err != nil {
+		return fmt.Errorf("configure relay UDP4: %w", err)
+	}
 	tcp, err := net.Listen("tcp4", fmt.Sprintf(":%d", c.TurnPort))
 	if err != nil {
 		return err
@@ -364,6 +567,11 @@ func runPublic(file, stateDirectory string) error {
 	defer tcp.Close()
 	// RDPT relay datagrams share the TURN port (no new firewall rule); see rdpt_relay.go.
 	rdpt := newRdptRelay(h.relayCredentials, time.Now)
+	h.relay = rdpt
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go rdpt.runMaintenance(ctx)
+	go h.maintainRooms(ctx)
 	if c.PublicIPv6 != "" {
 		if a, e := netip.ParseAddr(c.PublicIPv6); e != nil || !a.Is6() || a.Is4In6() {
 			return errors.New("invalid publicIPv6")
@@ -372,16 +580,13 @@ func runPublic(file, stateDirectory string) error {
 		if e != nil {
 			return e
 		}
-		if err := udp6.SetReadBuffer(16 << 20); err != nil {
-			log.Printf("warning: set TURN UDP6 read buffer: %v", err)
-		}
-		if err := udp6.SetWriteBuffer(16 << 20); err != nil {
-			log.Printf("warning: set TURN UDP6 write buffer: %v", err)
-		}
 		defer udp6.Close()
+		if err = configureRelayUDP(udp6); err != nil {
+			return fmt.Errorf("configure relay UDP6: %w", err)
+		}
 		go serveRelayOnly(udp6, rdpt)
 	}
-	generator := &turn.RelayAddressGeneratorPortRange{RelayAddress: net.ParseIP(c.PublicIP), Address: "0.0.0.0", MinPort: c.RelayMin, MaxPort: c.RelayMax, MaxRetries: 64}
+	generator := h.trackTurnSockets(&turn.RelayAddressGeneratorPortRange{RelayAddress: net.ParseIP(c.PublicIP), Address: "0.0.0.0", MinPort: c.RelayMin, MaxPort: c.RelayMax, MaxRetries: 64})
 	relayConfig := h.turnServerConfig(time.Now)
 	relayConfig.PacketConnConfigs = []turn.PacketConnConfig{{PacketConn: &relayDemux{PacketConn: udp, relay: rdpt}, RelayAddressGenerator: generator, PermissionHandler: publicPeer}}
 	relayConfig.ListenerConfigs = []turn.ListenerConfig{{Listener: tcp, RelayAddressGenerator: generator, PermissionHandler: publicPeer}}

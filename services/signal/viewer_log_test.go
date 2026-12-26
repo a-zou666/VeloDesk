@@ -147,3 +147,33 @@ func TestDiagnosticLogPrunesOldestBeforeTotalLimit(t *testing.T) {
 		t.Fatalf("new diagnostics unavailable after quota prune: %q %v", got, err)
 	}
 }
+
+func assertNoSampleRows(t *testing.T, dir string) {
+	t.Helper()
+	logs, err := filepath.Glob(filepath.Join(dir, "diag-logs", "*.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range logs {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), "RDPT_SAMPLE") {
+			t.Errorf("%s persisted routine samples (%d bytes)", filepath.Base(name), len(data))
+		}
+	}
+}
+func TestViewerRoutineSamplesExcludedFromMixedBatches(t *testing.T) {
+	t.Setenv("RDPPLUS_DIAG_SAMPLES", "")
+	dir := t.TempDir()
+	now := time.Now().UTC()
+	if err := appendDiagLog(dir, "windows", "device", []string{"RDPT_SAMPLE fps=60", "RDPT_STOP reason=decode_failed", "RDPT_SAMPLE fps=59"}, now); err != nil {
+		t.Fatal(err)
+	}
+	assertNoSampleRows(t, dir)
+	data, err := os.ReadFile(filepath.Join(dir, "diag-logs", "diag-"+now.Format("20060102")+".log"))
+	if err != nil || strings.Count(string(data), "RDPT_STOP") != 1 {
+		t.Fatalf("lost actionable diagnostic: %v", err)
+	}
+}

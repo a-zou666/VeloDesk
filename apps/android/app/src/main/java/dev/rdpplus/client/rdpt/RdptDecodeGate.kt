@@ -101,12 +101,8 @@ internal class RdptDecodeGate(
     }
 
     fun poll(): RdptReceiver.Frame? {
-        var nanos = TimeUnit.MILLISECONDS.toNanos(1L)
         lock.withLock {
-            while (queue.isEmpty()) {
-                if (nanos <= 0L) return null
-                nanos = notEmpty.awaitNanos(nanos)
-            }
+            if (queue.isEmpty()) return null
             val entry = queue.removeFirst()
             pending = queue.size
             return entry.frame

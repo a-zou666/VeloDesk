@@ -450,3 +450,37 @@ func TestRelayAccountingAndSlotReuse(t *testing.T) {
 			r.bindWriteFailed.Load(), r.rebindings.Load(), r.bucketDropped.Load())
 	}
 }
+
+type intermittentRelayWriter struct {
+	net.PacketConn
+	calls int
+}
+
+func (w *intermittentRelayWriter) WriteTo(data []byte, addr net.Addr) (int, error) {
+	w.calls++
+	if w.calls%5 == 0 {
+		return len(data) - 1, nil
+	}
+	return w.PacketConn.WriteTo(data, addr)
+}
+
+func TestRDPTPartialSendsUnderLoad(t *testing.T) {
+	p := rdptBoundPair(t)
+	writer := &intermittentRelayWriter{PacketConn: p.server}
+	name := "100:room:client"
+	dest, _ := relayAddr(p.client.LocalAddr())
+	reply := p.r.bind(writer, dest, relayBindPacket(relayRoleClient, [16]byte{1}, 2, name, "pw-"+name))
+	if len(reply) != 21 || reply[2] != relayBound {
+		t.Fatal("bind")
+	}
+	for i := 1; i <= 10000; i++ {
+		binary.LittleEndian.PutUint64(p.packet[2:], uint64(i))
+		p.send()
+		if i%5 != 0 {
+			p.read(t)
+		}
+	}
+	if writer.calls != 10000 || p.r.writeFailed.Load() != 2000 || p.r.dropped.Load() != 2000 || p.r.forwarded.Load() != 8001 || p.r.droppedBytes.Load() != 2000*uint64(len(p.packet)) {
+		t.Fatalf("calls=%d failed=%d forwarded=%d drops=%d", writer.calls, p.r.writeFailed.Load(), p.r.forwarded.Load(), p.r.dropped.Load())
+	}
+}

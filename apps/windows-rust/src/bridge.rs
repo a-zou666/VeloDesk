@@ -45,10 +45,48 @@ impl Bridge {
             source_directory: None,
         })
     }
+    pub fn owner_connect(&self, device: &str) -> Result<Value, String> {
+        let mut request = serde_json::json!({"action":"owner-connect", "device":device});
+        let mut info = match self.call(&request) {
+            // Older desktop bridges name the registry owner-connect adapter
+            // "owned". Only negotiate a spelling on explicit unknown action.
+            Err(e) if e == "未知操作" => {
+                request["action"] = "owned".into();
+                self.call(&request)?
+            }
+            result => result?,
+        };
+        if !info.is_object() { return Err("连接响应无效".into()); }
+        info["ownerDevice"] = device.into();
+        Ok(info)
+    }
+    pub fn signal(&self, request: &Value) -> Result<Value, String> {
+        if request["action"] != "resume-connect" { return self.call(request); }
+        if request["qualityChange"] == true {
+            // Legacy "reconnect" deletes the live exchange. Never use it to
+            // probe admission for a quality change, even for opaque handles.
+            let mut resume = request.clone();
+            resume.as_object_mut().expect("resume request").remove("qualityChange");
+            return self.call(&resume);
+        }
+        match self.call(request) {
+            Err(e) if e == "未知操作" => {
+                // Older pairing handles have no admission ticket. Never
+                // replay a consumed owner ticket as a fresh connection.
+                if request.get("device").is_some() {
+                    return Err("本机后台不支持恢复同账号授权会话，请更新后台服务".into());
+                }
+                self.call(&serde_json::json!({"action":"reconnect","handle":request["handle"]}))
+            }
+            result => result,
+        }
+    }
     pub fn call(&self, body: &Value) -> Result<Value, String> {
         let action = body["action"].as_str().ok_or("请求缺少 action")?;
         let seconds = if ["login", "register", "logout"].contains(&action) {
             15
+        } else if matches!(action, "answer" | "offer" | "resume-connect") {
+            10
         } else {
             55
         };
@@ -60,6 +98,9 @@ impl Bridge {
             "login" => "登录",
             "register" => "注册",
             "logout" => "退出登录",
+            "owner-connect" => "连接同账号设备",
+            "resume-connect" => "恢复会话",
+            "offer" | "answer" => "信令请求",
             _ => "读取本机状态",
         };
         let remaining = || {
@@ -88,8 +129,9 @@ impl Bridge {
         stream
             .set_write_timeout(Some(remaining()?))
             .map_err(|e| e.to_string())?;
+        let headers = session_headers(body)?;
         let head = format!(
-            "POST /api HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {origin}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "POST /api HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {origin}\r\nAuthorization: Bearer {}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.port,
             self.token,
             data.len()
@@ -119,6 +161,26 @@ impl Bridge {
         parse_reply(&reply).map_err(|e| auth_error(action,&e))
     }
 }
+// The Go desktop bridge owns pinned HTTPS and may retain admission entirely
+// behind the handle. Forward only the two defined headers, never arbitrary JSON.
+fn session_headers(body: &Value) -> Result<String, String> {
+    let action = body["action"].as_str().ok_or("请求缺少 action")?;
+    let mut headers = String::new();
+    if matches!(action, "offer" | "answer" | "disconnect") {
+        if let Some(ticket) = body.get("accessTicket") {
+            let ticket = ticket.as_str().ok_or("准入凭证格式无效")?;
+            if ticket.is_empty() || ticket.len() > 4096 || !ticket.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err("准入凭证无效".into());
+            }
+            headers.push_str(&format!("X-VeloDesk-Access: {ticket}\r\n"));
+        }
+        if action == "answer" {
+            headers.push_str("Prefer: wait=5\r\n");
+        }
+    }
+    Ok(headers)
+}
+
 fn auth_error(action: &str, error: &str) -> String {
     if !["login","register","logout"].contains(&action) { return error.into(); }
     if error.contains("无法连接设备服务") { return "网络不可用，请检查网络后重试".into(); }
@@ -195,6 +257,9 @@ fn parse_reply(reply: &[u8]) -> Result<Value, String> {
     if (300..400).contains(&code) {
         return Err(format!("本地接口拒绝重定向（HTTP {code}）"));
     }
+    if matches!(code, 401 | 403 | 404 | 409 | 410) {
+        return Err(format!("会话请求被拒绝 (HTTP {code})"));
+    }
     if code >= 500 {
         return Err(format!("服务器异常（HTTP {code}），请重试"));
     }
@@ -211,6 +276,101 @@ fn parse_reply(reply: &[u8]) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quality_change_never_deletes_a_legacy_exchange() {
+        use std::io::{BufRead, BufReader};
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let bridge = Bridge::parse(&format!("http://127.0.0.1:{}/#{}",
+            server.local_addr().unwrap().port(), "x".repeat(43))).unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            drop(server);
+            let mut reader = BufReader::new(&stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+            }
+            let len = headers.lines().find_map(|h| h.strip_prefix("Content-Length: ")).unwrap();
+            let mut data = vec![0; len.parse().unwrap()];
+            reader.read_exact(&mut data).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&data).unwrap(),
+                serde_json::json!({"action":"resume-connect","handle":"opaque"}));
+            let reply = r#"{"error":"未知操作"}"#;
+            write!(stream, "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
+        });
+        let request = serde_json::json!({"action":"resume-connect","handle":"opaque","qualityChange":true});
+        assert_eq!(bridge.signal(&request).unwrap_err(), "未知操作");
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn owner_admission_and_resume_use_the_same_handle() {
+        use std::io::{BufRead, BufReader};
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let bridge = Bridge::parse(&format!("http://127.0.0.1:{}/#{}",
+            server.local_addr().unwrap().port(), "x".repeat(43))).unwrap();
+        let worker = std::thread::spawn(move || {
+            for expected in ["owner-connect", "offer", "answer", "resume-connect", "offer"] {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+                }
+                let len = headers.lines().find_map(|h| h.strip_prefix("Content-Length: ")).unwrap();
+                let mut data = vec![0; len.parse().unwrap()];
+                reader.read_exact(&mut data).unwrap();
+                let req: Value = serde_json::from_slice(&data).unwrap();
+                assert_eq!(req["action"], expected);
+                if expected != "owner-connect" { assert_eq!(req["handle"], "channel"); }
+                assert_eq!(headers.contains("Prefer: wait=5\r\n"), expected == "answer");
+                if matches!(expected, "offer" | "answer") {
+                    let token = req["accessTicket"].as_str().unwrap();
+                    assert!(headers.contains(&format!("X-VeloDesk-Access: {token}\r\n")));
+                } else {
+                    assert!(!headers.contains("X-VeloDesk-Access:"));
+                    assert_eq!(req["device"], "123");
+                }
+                let reply = match expected {
+                    "owner-connect" => serde_json::json!({"handle":"channel","accessTicket":"first"}),
+                    "resume-connect" => {
+                        assert_eq!(req["sessionId"], "session");
+                        serde_json::json!({"accessTicket":"fresh"})
+                    }
+                    "offer" => serde_json::json!({"status":201,"body":"session"}),
+                    _ => serde_json::json!({"status":204}),
+                }.to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
+            }
+        });
+        let info = bridge.owner_connect("123").unwrap();
+        let mut req = serde_json::json!({"action":"offer","handle":info["handle"],"accessTicket":info["accessTicket"]});
+        let offer = bridge.signal(&req).unwrap();
+        req["action"] = "answer".into();
+        bridge.signal(&req).unwrap();
+        let renewed = bridge.signal(&serde_json::json!({
+            "action":"resume-connect","handle":info["handle"],"device":info["ownerDevice"],"sessionId":offer["body"]
+        })).unwrap();
+        req["action"] = "offer".into();
+        req["accessTicket"] = renewed["accessTicket"].clone();
+        assert_eq!(req["accessTicket"], "fresh");
+        bridge.signal(&req).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn admission_headers_are_scoped_and_cannot_inject_headers() {
+        let mut v = serde_json::json!({"action":"offer","accessTicket":"test_ticket"});
+        assert_eq!(session_headers(&v).unwrap(), "X-VeloDesk-Access: test_ticket\r\n");
+        v["action"] = "answer".into();
+        assert_eq!(session_headers(&v).unwrap(), "X-VeloDesk-Access: test_ticket\r\nPrefer: wait=5\r\n");
+        v["action"] = "resume-connect".into();
+        assert_eq!(session_headers(&v).unwrap(), "");
+        v["action"] = "offer".into();
+        v["accessTicket"] = "x\r\nExtra: forged".into();
+        assert!(session_headers(&v).is_err());
+        assert!(!crate::sessioninfo::reconnect_allowed(&parse_reply(b"HTTP/1.1 403 Forbidden\r\n\r\nUnauthorized").unwrap_err()));
+    }
     #[test]
     fn upstream_auth_errors_use_user_facing_reasons() {
         assert_eq!(auth_error("login","账号或密码不正确\n (401)"),"账号或密码错误");

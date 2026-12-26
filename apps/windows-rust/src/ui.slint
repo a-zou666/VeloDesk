@@ -396,13 +396,18 @@ export component Workbench inherits Window {
     in property <bool> expiring;
     in property <bool> has-qr;
     in property <bool> holder-revoke;
+    in-out property <bool> unattended-enabled;
+    in property <bool> unattended-ready;
+    in property <bool> service-installed;
+    in property <bool> service-running;
+    in property <string> host-phase;
+    in property <string> host-error;
     in property <string> version;
     in property <bool> has-logs;
     in property <[string]> quality-labels;
     in-out property <int> quality-index;
     in-out property <int> network-index;
     in-out property <string> device-input;
-    in-out property <string> session-target;
     in-out property <string> code-input;
     in-out property <bool> remember: true;
     in-out property <bool> options-open;
@@ -433,7 +438,7 @@ export component Workbench inherits Window {
     callback select-device(string);
     callback list-action(string, string);
     list-action(kind, value) => {
-        if kind == "connect-owned" { root.command("owned", value); }
+        if kind == "connect-owned" { root.command("owner-connect", value); }
         else if kind == "connect-saved" { root.command("saved", value); }
         else if kind == "manage-owned" { root.select-device(value); }
         else if kind == "manage-saved" { root.select-saved(value); }
@@ -666,6 +671,14 @@ export component Workbench inherits Window {
                         Text { text: "网络类型"; color: #47544f; font-size: 12px; vertical-stretch: 0; }
                         ComboBox { model: ["自动判断", "Wi-Fi / 有线", "手机热点或移动网络"]; current-index <=> root.network-index; enabled: root.ready && !root.prefs-busy; selected => { root.save-prefs(); } }
                         Text { text: "选“手机热点或移动网络”会降低码率上限，网络拥堵时更不容易断线。"; color: #7a857e; font-size: 11px; wrap: word-wrap; vertical-stretch: 0; }
+                        Rectangle {
+                            vertical-stretch: 0; border-radius: 9px; background: #f3ede0; border-width: 1px; border-color: #dfd5c3;
+                            VerticalLayout {
+                                padding: 10px; spacing: 5px;
+                                CheckBox { text: "启用无人值守服务"; checked <=> root.unattended-enabled; enabled: root.ready && root.account != "" && !root.share-busy; toggled => { root.command("unattended-set", root.unattended-enabled ? "1" : "0"); } }
+                                Text { text: (root.unattended-ready ? "已就绪" : "未就绪") + " · 服务" + (root.service-installed ? "已安装" : "未安装") + " / " + (root.service-running ? "运行中" : "未运行") + (root.host-phase == "" ? "" : " · " + root.host-phase) + (root.host-error == "" ? "" : "\n" + root.host-error); color: root.host-error != "" ? #b84231 : root.unattended-ready ? #1d6b62 : #7a857e; wrap: word-wrap; font-size: 11px; }
+                            }
+                        }
                         if root.feedback != "" : Text { text: root.feedback; color: root.feedback-error ? #b84231 : #1d6b62; wrap: word-wrap; vertical-stretch: 0; }
                         Rectangle { vertical-stretch: 1; }
                     }
@@ -692,6 +705,14 @@ export component Workbench inherits Window {
                     ComboBox { model: root.quality-labels; current-index <=> root.quality-index; enabled: root.ready && !root.prefs-busy; selected => { root.save-prefs(); } }
                     Text { text: "网络类型"; color: #47544f; font-size: 12px; }
                     ComboBox { model: ["自动判断", "Wi-Fi / 有线", "手机热点或移动网络"]; current-index <=> root.network-index; enabled: root.ready && !root.prefs-busy; selected => { root.save-prefs(); } }
+                    Rectangle {
+                        vertical-stretch: 0; border-radius: 9px; background: #f3ede0; border-width: 1px; border-color: #dfd5c3;
+                        VerticalLayout {
+                            padding: 10px; spacing: 5px;
+                            CheckBox { text: "启用无人值守服务"; checked <=> root.unattended-enabled; enabled: root.ready && root.account != "" && !root.share-busy; toggled => { root.command("unattended-set", root.unattended-enabled ? "1" : "0"); } }
+                            Text { text: (root.unattended-ready ? "已就绪" : "未就绪") + " · 服务" + (root.service-installed ? "已安装" : "未安装") + " / " + (root.service-running ? "运行中" : "未运行") + (root.host-phase == "" ? "" : " · " + root.host-phase) + (root.host-error == "" ? "" : "\n" + root.host-error); color: root.host-error != "" ? #b84231 : root.unattended-ready ? #1d6b62 : #7a857e; wrap: word-wrap; font-size: 11px; }
+                        }
+                    }
                     if root.feedback != "" : Text { text: root.feedback; color: root.feedback-error ? #b84231 : #1d6b62; wrap: word-wrap; }
                     Rectangle { height: 1px; background: #e7dec9; }
                     Text { text: "应用与诊断"; font-size: 16px; font-weight: 700; color: #1e2623; }

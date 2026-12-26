@@ -20,10 +20,15 @@ internal static class Program
     {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        if (args.Contains("--legacy")) { Application.Run(new HostWindow()); return; }
+        bool trayOnly = args.Contains("--tray-only");
+        if (!trayOnly && args.Contains("--legacy")) { Application.Run(new HostWindow()); return; }
         try {
-            TrayApplication.Run(AppDomain.CurrentDomain.BaseDirectory);
-        } catch(Exception e) {MessageBox.Show(e.Message,"RDPPlus",MessageBoxButtons.OK,MessageBoxIcon.Error);}
+            TrayApplication.Run(AppDomain.CurrentDomain.BaseDirectory, trayOnly);
+        } catch(Exception e) {
+            Environment.ExitCode = 1;
+            if (trayOnly) Trace.TraceError("Tray startup failed: {0}", e.Message);
+            else MessageBox.Show(e.Message,"RDPPlus",MessageBoxButtons.OK,MessageBoxIcon.Error);
+        }
     }
 }
 

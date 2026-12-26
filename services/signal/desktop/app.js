@@ -356,6 +356,13 @@ async function refresh(includeDevices = false) {
   $("trayRow").hidden = !state.tray;
   $("settingsGrants").disabled = !state.device;
   $("settingsGrants").title = state.device ? "" : "本机尚未生成设备码";
+  const unattended = $("unattendedToggle");
+  if (unattended) {
+    unattended.textContent = state.unattendedEnabled ? "关闭无人值守" : "开启无人值守";
+    unattended.disabled = !state.username;
+    unattended.title = state.unattendedReady ? "主机已就绪" : "无人值守主机离线或尚未启动";
+    $("unattendedHint").textContent = state.unattendedReady ? "主机已就绪，可使用同一账号连接" : "登录后保持主机可用，可随时撤销";
+  }
   renderGlobalStatus();
   updateBadges();
   renderSaved();
@@ -678,6 +685,11 @@ $("code").addEventListener("input", () => setError("connectError", ""));
 
 /* ---------- Settings ---------- */
 $("settingsLogin").onclick = () => $("account").click();
+$("unattendedToggle").onclick = () => withBusy($("unattendedToggle"), "处理中…", async () => {
+  const current = await api("unattended-status");
+  await api("unattended-set", { enabled: !current.unattendedEnabled });
+  await refresh();
+}, "settingsError");
 $("settingsQuality").onchange = async () => {
   const el = $("settingsQuality");
   el.disabled = true; setError("settingsError", "");

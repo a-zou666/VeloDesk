@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-/* Implemented R2 ABI version 1 (Windows x64, cdecl).
+/* Implemented ABI version 3 (Windows x64, cdecl).
  * ABI structs start with struct_size; pointers never transfer implicit ownership.
  * UTF-8 strings are pointer+length, not NUL-terminated; secrets must not be logged.
  * No C++ type, exception, libwebrtc object, or Rust object crosses this boundary. */
@@ -22,7 +22,7 @@ typedef enum { RPV_CPU_PLANES=0, RPV_D3D11_SHARED_HANDLE=1 } rpv_frame_storage;
 typedef struct {
     uint32_t struct_size;
     uint64_t request_id;
-    /* JSON actions offer/answer/viewer-info/disconnect/reconnect. The existing
+    /* JSON actions offer/answer/resume-connect. The existing
      * Go bridge owns SdpAuth sealing/opening and pinned HTTPS; do not seal twice. */
     rpv_bytes action_json;
 } rpv_signal_request;
@@ -52,18 +52,28 @@ typedef struct {
     uint64_t total_bytes;
     double loss_percent;
     uint64_t transport_dropped;
+    uint8_t idle;
+    uint32_t idle_epoch;
+    uint64_t generation, idle_revision;
 } rpv_stats;
 typedef struct {
     uint32_t struct_size;
     void* user;
     void (*on_state)(void*, rpv_state, rpv_bytes error);
     void (*on_signal_request)(void*, const rpv_signal_request*);
-    /* on_frame gives a borrowed reference. Rust retains before returning if it
-     * queues the frame to its UI. Keep at most the newest queued frame. */
+    /* Serialized in decoder order within a generation, including the handoff
+     * to direct delivery. Retain the borrowed reference before queueing it. */
     void (*on_frame)(void*, rpv_frame*);
     void (*on_wire_message)(void*, rpv_bytes);
     void (*on_clipboard)(void*, rpv_bytes utf8);
     void (*on_stats)(void*, const rpv_stats*);
+    /* Optional paired allocator. The lease owns contiguous writable RGBA8
+     * until release_pixels; after publication its bytes are immutable. */
+    void* (*acquire_pixels)(void*, uint32_t, uint32_t, uint8_t**);
+    void (*release_pixels)(void*);
+    /* Before a new peer starts, or with the unchanged generation and tier
+     * when replacement admission fails. Both byte spans are borrowed. */
+    void (*on_stream)(void*, uint64_t generation, rpv_bytes quality, rpv_bytes error);
 } rpv_callbacks;
 typedef struct {
     uint32_t struct_size;
@@ -91,6 +101,8 @@ rpv_result rpv_reconnect(rpv_session*);
 rpv_result rpv_presented(rpv_session*);
 rpv_result rpv_presented_peer(rpv_session*, uint32_t peer);
 uint32_t rpv_frame_peer(const rpv_frame*);
+uint64_t rpv_frame_generation(const rpv_frame*);
+const void* rpv_frame_pixels(const rpv_frame*);
 rpv_result rpv_release_held_input(rpv_session*);
 rpv_result rpv_close(rpv_session*);
 /* destroy waits for all callbacks/work to drain; forbidden inside a callback.

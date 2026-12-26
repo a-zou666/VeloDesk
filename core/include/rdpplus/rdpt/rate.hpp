@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <deque>
 #include <utility>
+#include "rdpplus/rdpt/protection_budget.hpp"
 
 namespace rdpplus::rdpt {
 // Fresh sessions need enough bitrate to establish a useful picture. Rebuilt sessions must
@@ -64,12 +65,24 @@ class RateController {
  public:
   RateController(uint32_t start_bps, uint32_t min_bps, uint32_t max_bps)
       : rate_(std::clamp(double(start_bps), double(min_bps), double(std::max(min_bps, max_bps)))), min_(min_bps), max_(std::max(min_bps, max_bps)) {}
+  // Idle feedback is a liveness signal. It cannot validate an in-flight
+  // experiment or advance the lifetime of an established capacity estimate.
+  void set_idle(bool idle) {
+    if (idle == idle_) return;
+    idle_ = idle;
+    if (idle) suspend_measurements();
+    timeout_armed_ = false;
+    awaiting_wake_media_ = !idle;
+  }
+  bool idle() const { return idle_; }
   void set_max(uint32_t max_bps) { max_ = std::max(min_, double(max_bps)); rate_ = std::min(rate_, max_); }
   void cap_rate(uint32_t cap_bps) { rate_ = std::min(rate_, std::max(min_, double(cap_bps))); }
   void on_rtt(double rtt_ms) { if (rtt_ms > 0) { rtt_ = rtt_ms; min_rtt_ = std::min(min_rtt_, rtt_ms); } }
   // Optional shard payload (h->len) rate tracker over ~250 ms windows, aligned with receiver
   // delivered_bytes so headers and SWFEC parity overhead do not distort policer detection.
   void on_sent_payload(int64_t now_us, uint64_t payload_bytes) {
+    if (idle_) return;
+    if (payload_bytes) arm_on_media(now_us);
     if (!payload_window_started_ || now_us < payload_window_start_us_) {
       payload_window_started_ = true;
       payload_window_start_us_ = now_us;
@@ -88,7 +101,17 @@ class RateController {
           500000000ULL, payload_window_bytes_ * 8000000ULL / uint64_t(elapsed_us)));
     }
   }
+  void observe_sent_payload_total(int64_t now_us, const SentPayload& sent) {
+    // Retain the link's send clock across idle. This callback normally runs
+    // only on feedback, which can disappear completely after a wake.
+    send_budget_ = sent.budget;
+    observe_sent_payload_total(now_us, sent.bytes);
+  }
   void observe_sent_payload_total(int64_t now_us, uint64_t total_payload_bytes) {
+    const bool advanced = total_payload_bytes > last_payload_total_;
+    last_payload_total_ = total_payload_bytes;
+    if (idle_) return;
+    if (advanced && !send_budget_) arm_on_media(now_us);
     if (!payload_total_started_ || now_us < payload_total_window_us_ ||
         total_payload_bytes < payload_total_base_) {
       payload_total_started_ = true;
@@ -109,7 +132,7 @@ class RateController {
     }
   }
   void reset_sent_payload() {
-    feedback_seen_ = false;
+    timeout_armed_ = awaiting_wake_media_ = false;
     payload_window_started_ = false;
     payload_window_start_us_ = 0;
     payload_window_bytes_ = 0;
@@ -123,8 +146,12 @@ class RateController {
   // Receivers send heartbeats even on a static desktop. If all feedback
   // disappears, gradually reduce the load before the path comes back.
   bool backoff_without_feedback(int64_t now_us) {
+    if (awaiting_wake_media_ && send_budget_) {
+      const auto first = send_budget_->first_media_us();
+      if (first >= 0) arm_on_media(first);
+    }
     const auto interval = int64_t(std::max(1000.0, 4 * rtt_) * 1000);
-    if (!feedback_seen_ || now_us - last_feedback_or_backoff_ < interval ||
+    if (idle_ || !timeout_armed_ || now_us - last_feedback_or_backoff_ < interval ||
         rate_ <= std::max(min_, 1000000.0)) return false;
     last_feedback_or_backoff_ = now_us;
     rate_ = std::max({min_, 1000000.0, rate_ * 0.5});
@@ -137,6 +164,7 @@ class RateController {
   // Rolling ~250 ms delivery rate accumulator, aligned with payload_window_us_ so
   // 10 ms inter-frame feedback slices do not trigger false policer collapses.
   uint32_t observe_delivered_window(int64_t now_us, uint32_t delivered_bytes, uint16_t window_ms) {
+    if (idle_) return 0;
     if (window_ms == 0) return recent_delivered_bps_;
     if (!deliv_samples_.empty() &&
         (now_us < deliv_samples_.back().at_us || now_us - deliv_samples_.back().at_us > 1000000)) {
@@ -168,11 +196,26 @@ class RateController {
   // queue_ms from the receiver; loss = smoothed loss (with peak); raw_loss = peak-free window loss for Probe-Down.
   void on_feedback(int64_t now_us, uint16_t queue_ms, double loss, double raw_loss = -1.0,
                    bool fresh_delivery = true, uint32_t delivered_bps = 0, uint32_t sent_bps = 0) {
-    feedback_seen_ = true;
-    last_feedback_or_backoff_ = now_us;
     // Heartbeats repeat the last closed delay window. They prove the path is alive, but
     // cannot justify repeatedly cutting (or probing up) while the video source is idle.
-    if (!fresh_delivery || (queue_sample_started_ && now_us <= last_queue_sample_)) return;
+    if (idle_) return;
+    if (awaiting_wake_media_ && (send_budget_ ? send_budget_->first_media_us() < 0 : !fresh_delivery)) return;
+    awaiting_wake_media_ = false;
+    timeout_armed_ = true;
+    last_feedback_or_backoff_ = now_us;
+    if (!fresh_delivery) {
+      if (queue_sample_started_ && now_us - last_queue_sample_ >= 500000) {
+        suspend_measurements();
+        timeout_armed_ = true;
+      }
+      return;
+    }
+    if (suspended_) {
+      suspended_ = false;
+      if (policer_cap_ > 0) policer_cap_until_ = now_us + cap_remaining_us_;
+      state_ = "hold";
+    }
+    if (queue_sample_started_ && now_us <= last_queue_sample_) return;
     const bool using_payload_rate = (sent_bps == 0 && recent_sent_payload_bps_ > 0);
     if (using_payload_rate) sent_bps = recent_sent_payload_bps_;
     // Feedback is not guaranteed to arrive at a fixed cadence. A fixed 0.3 EWMA step makes
@@ -198,6 +241,24 @@ class RateController {
         double(sent_bps) >= std::max(min_ * 3.0, 900000.0) && double(delivered_bps) < double(sent_bps) * 0.72 && instant_loss >= 0.22;
     const bool zero_delivery_policer = delivered_bps == 0 && sent_bps > 0 &&
         double(sent_bps) >= std::max(min_ * 3.0, 900000.0) && instant_loss >= 0.50;
+    // A thin desktop update does not exercise the pacing target. Ignore
+    // proportional loss on such samples, but allow a genuine delivery cliff
+    // or an elevated queue to pre-empt the hold, even below the target.
+    if (app_limited && !policer_cap_pending_ && !probe_down_active_ && !policer_probe_up_ &&
+        queue_ < 15 && queue_ms < 25 && !delivery_shortfall && !zero_delivery_policer &&
+        (double(delivered_bps) >= sent_bps * 0.72 || sent_bps < rate_ * 0.15)) {
+      fast_loss_since_ = policer_high_loss_since_ = 0;
+      // Clean application-limited traffic can demonstrate queue stability,
+      // but an upward probe still requires a fresh saturated send window.
+      if (instant_loss >= 0.05) policer_clean_since_ = 0;
+      else if (policer_cap_ > 0 && !policer_clean_since_) policer_clean_since_ = now_us;
+      wait_loss_sum_ = 0;
+      wait_loss_n_ = 0;
+      last_update_ = now_us;
+      if (policer_cap_ > 0) policer_cap_until_ = std::max(policer_cap_until_, now_us + 15000000);
+      state_ = "app_limited";
+      return;
+    }
     const bool zero_delivery_draining = zero_delivery_policer && policer_cap_ > 0 &&
         double(sent_bps) * (1.0 - instant_loss) >= rate_ * 0.85;
     const bool severe_new_policer = delivery_shortfall &&
@@ -458,6 +519,16 @@ class RateController {
       }
     }
     if (policer_cap_ > 0 && !policer_cap_pending_) {
+      // A small token bucket can absorb the first second of a probe. Loss
+      // also trails delivery by the receiver's reorder window. Keep the last
+      // proven ceiling until the next clean interval validates the increase.
+      if (!policer_probe_up_ && policer_up_clean_probes_ && policer_cap_ > policer_up_prev_cap_ &&
+          (instant_loss >= 0.08 || queue_ >= 25)) {
+        policer_cap_ = policer_up_prev_cap_;
+        rate_ = std::min(rate_, policer_cap_);
+        policer_up_interval_us_ = 2000000;
+        ++cuts_;
+      }
       if (queue_ < 25 && instant_loss < 0.04) {
         if (policer_clean_since_ == 0) policer_clean_since_ = now_us;
       } else if (queue_ >= 25 || instant_loss >= 0.06) {
@@ -500,7 +571,11 @@ class RateController {
           policer_up_payload_rate_ = false;
           if (clean_probe && tested_above_prev_cap) {
             ++policer_up_clean_probes_;
-            policer_up_interval_us_ = 1000000;
+            policer_clean_since_ = now_us;
+            // Allow two complete payload windows and a round trip before
+            // starting the next step, even when the first probe was clean.
+            policer_up_interval_us_ = std::min<int64_t>(1000000,
+                2 * payload_window_us_ + int64_t(rtt_ * 1000));
             if (policer_up_clean_probes_ >= 2 || policer_cap_ >= max_ * 0.90) {
               policer_cap_ = 0;
               policer_up_clean_probes_ = 0;
@@ -534,12 +609,10 @@ class RateController {
       if (!policer_probe_up_ && !app_limited && policer_cap_ > 0 && policer_clean_since_ > 0 &&
           now_us - policer_clean_since_ >= policer_up_interval_us_) {
         policer_up_prev_cap_ = policer_cap_;
-        // Cautious recovery: step up by at most +20% (or +250 kbps) instead of +65%/+600 kbps
-        // so UDP-policed relays stay smooth instead of slamming into the ceiling every cycle.
-        // Keep small ceilings within the advertised 20% step. Larger ceilings
-        // retain the additive floor so recovery does not take many seconds.
+        // On narrow paths, first test just above the 10% evidence threshold.
+        // Only use the larger additive step after the increase has settled.
         const double probe_step = policer_cap_ < 1'000'000.0 && policer_up_clean_probes_ == 0
-            ? policer_cap_ * 1.20
+            ? policer_cap_ * 1.125
             : std::max(policer_cap_ * 1.20, policer_cap_ + 250'000.0);
         policer_cap_ = std::min(max_, probe_step);
         rate_ = std::max(rate_, std::min(max_, policer_cap_));
@@ -635,6 +708,22 @@ class RateController {
       policer_high_loss_since_ = 0;
       const double after_loss = probe_loss_n_ > 0 ? (probe_loss_sum_ / double(probe_loss_n_)) : instant_loss;
       probe_loss_sum_ = 0; probe_loss_n_ = 0;
+      // For a rate experiment with matched payload samples, compare both
+      // delivery fractions. A token bucket pins delivered throughput as the
+      // offered load falls. Radio loss leaves the delivered fraction stable.
+      if (probe_down_pre_sent_ > 0 && probe_down_pre_delivered_ > 0 && sent_bps > 0 &&
+          sent_bps <= probe_down_pre_sent_ * 0.85 && delivered_bps > 0 &&
+          delivered_bps < probe_down_pre_delivered_ * 0.90 &&
+          std::abs(after_loss - probe_down_pre_loss_) < 0.04 &&
+          std::abs(double(delivered_bps) / sent_bps - probe_down_pre_delivered_ / probe_down_pre_sent_) < 0.05) {
+        rate_ = std::min(effective_max, probe_down_pre_rate_);
+        probe_down_steps_ = 0;
+        ++policer_probe_misses_;
+        rejected_probe_loss_ = probe_down_pre_loss_;
+        policer_cooldown_until_ = now_us + 120000000;
+        state_ = "hold";
+        return;
+      }
       if (delivered_bps > 0 && sent_bps > 0 && double(delivered_bps) < double(sent_bps) * 0.75 && instant_loss >= 0.25 &&
           (instant_loss <= probe_down_pre_loss_ * 0.75 || double(delivered_bps) < double(sent_bps) * 0.55)) {
         rate_ = std::max(min_, std::min(rate_ * 0.75, double(delivered_bps) * 0.88));
@@ -793,6 +882,42 @@ class RateController {
   const char* state() const { return state_; }
   uint32_t cuts() const { return cuts_; }
  private:
+  void arm_on_media(int64_t now_us) {
+    if (timeout_armed_) return;
+    awaiting_wake_media_ = false;
+    timeout_armed_ = true;
+    last_feedback_or_backoff_ = now_us;
+  }
+  void suspend_measurements() {
+    if (suspended_) {
+      // A previous wake may have sent payload but received no fresh samples.
+      reset_sent_payload();
+      state_ = "idle";
+      return;
+    }
+    suspended_ = true;
+    if (policer_probe_up_) {
+      policer_cap_ = policer_up_prev_cap_;
+      rate_ = std::min(rate_, policer_cap_);
+    }
+    if (probe_down_active_) rate_ = std::min(max_, probe_down_pre_rate_);
+    if (policer_cap_pending_) policer_cap_ = 0; // keep the reduced pacing rate, discard the unverified ceiling
+    cap_remaining_us_ = std::max<int64_t>(0, policer_cap_until_ - last_queue_sample_);
+    probe_down_active_ = policer_cap_pending_ = policer_probe_up_ = false;
+    policer_clean_since_ = policer_confirm_since_ = policer_high_loss_since_ = fast_loss_since_ = 0;
+    policer_cooldown_until_ = hold_until_ = congested_since_ = 0;
+    policer_probe_misses_ = probe_down_steps_ = policer_up_clean_probes_ = 0;
+    wait_loss_sum_ = probe_loss_sum_ = rejected_probe_loss_ = 0;
+    wait_loss_n_ = probe_loss_n_ = 0;
+    queue_sample_started_ = false;
+    queue_ = previous_control_queue_ms_ = 0;
+    last_update_ = INT64_MIN / 2;
+    last_delivered_bps_ = 0;
+    reset_sent_payload();
+    state_ = "idle";
+  }
+  bool idle_ = false, suspended_ = false;
+  int64_t cap_remaining_us_ = 0;
   double rate_, min_, max_, good_rate_ = 0;
   static constexpr double queue_tau_us_ = 280000.0;
   double rtt_ = 60, min_rtt_ = 1e9, queue_ = 0;
@@ -802,7 +927,9 @@ class RateController {
   int wait_loss_n_ = 0, probe_loss_n_ = 0, policer_probe_misses_ = 0, probe_down_steps_ = 0;
   int64_t last_update_ = INT64_MIN / 2, last_cut_ = INT64_MIN / 2, hold_until_ = 0;
   int64_t last_queue_sample_ = 0;
-  bool feedback_seen_ = false;
+  std::shared_ptr<const ProtectionBudget> send_budget_;
+  uint64_t last_payload_total_ = 0;
+  bool timeout_armed_ = false, awaiting_wake_media_ = false;
   int64_t last_feedback_or_backoff_ = 0;
   uint16_t previous_control_queue_ms_ = 0;
   int64_t policer_cap_until_ = 0, policer_high_loss_since_ = 0, policer_cooldown_until_ = 0, probe_down_until_ = 0;

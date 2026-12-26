@@ -214,6 +214,11 @@ func (d *desktopBridge) uploadViewerDiagnostics(in desktopRequest) (any, error) 
 	}
 	d.mu.Lock()
 	pair := d.viewers[in.Handle]
+	if pair == nil {
+		d.mu.Unlock()
+		return nil, errors.New("diagnostic session is closed")
+	}
+	session, scope := pair.diagnosticSession, diagnosticServerScope(pair.remote)
 	if d.diagnosticUploads == nil {
 		var err error
 		d.diagnosticUploads, err = newDesktopDiagnosticUploads(filepath.Dir(d.profilePath))
@@ -224,13 +229,10 @@ func (d *desktopBridge) uploadViewerDiagnostics(in desktopRequest) (any, error) 
 	}
 	uploader := d.diagnosticUploads
 	d.mu.Unlock()
-	if pair == nil {
-		return nil, errors.New("diagnostic session is closed")
-	}
-	if !diagnosticUUIDPattern.MatchString(in.DiagnosticSession) || in.DiagnosticSession != pair.diagnosticSession {
+	if !diagnosticUUIDPattern.MatchString(in.DiagnosticSession) || in.DiagnosticSession != session {
 		return nil, errors.New("diagnostic session unavailable")
 	}
-	through, err := uploader.enqueue(diagnosticServerScope(pair.remote), in.DiagnosticSession, in.Events)
+	through, err := uploader.enqueue(scope, in.DiagnosticSession, in.Events)
 	if err != nil {
 		return nil, err
 	}
@@ -250,13 +252,13 @@ func (d *desktopBridge) uploadDiagnosticsNow() (int, error) {
 	}
 	u := d.diagnosticUploads
 	remote := d.remote
-	pairs := make([]*viewerPair, 0, len(d.viewers))
+	pairs := make([]viewerPair, 0, len(d.viewers))
 	for _, pair := range d.viewers {
-		pairs = append(pairs, pair)
+		pairs = append(pairs, *pair)
 	}
-	profilePath := d.profilePath
-	d.mu.Unlock()
+	profilePath, sessionDir := d.profilePath, d.sessionDir
 	profile, err := readProfile(profilePath)
+	d.mu.Unlock()
 	if err != nil {
 		return 0, err
 	}
@@ -328,7 +330,7 @@ func (d *desktopBridge) uploadDiagnosticsNow() (int, error) {
 	if uploadErr != nil {
 		return uploaded, uploadErr
 	}
-	hostUploaded, err := d.uploadHostLogTail(contexts)
+	hostUploaded, err := uploadHostLogTail(contexts, remote, profilePath, sessionDir)
 	if err != nil {
 		return uploaded, err
 	}
@@ -358,8 +360,11 @@ func (d *desktopBridge) uploadDiagnosticsBounded(timeout time.Duration) (int, er
 	}
 }
 
-func (d *desktopBridge) uploadHostLogTail(contexts map[string]desktopDiagnosticRequest) (int, error) {
-	path := filepath.Join(d.sessionDir, "rdpplus-host.exe.log")
+func uploadHostLogTail(contexts map[string]desktopDiagnosticRequest, remote *pinnedRemote, profilePath, sessionDir string) (int, error) {
+	if sessionDir == "" {
+		return 0, nil
+	}
+	path := filepath.Join(sessionDir, "rdpplus-host.exe.log")
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return 0, nil
@@ -376,7 +381,7 @@ func (d *desktopBridge) uploadHostLogTail(contexts map[string]desktopDiagnosticR
 	if err != nil {
 		return 0, err
 	}
-	device, err := diagnosticDeviceID(filepath.Dir(d.profilePath))
+	device, err := diagnosticDeviceID(filepath.Dir(profilePath))
 	if err != nil {
 		return 0, err
 	}
@@ -387,8 +392,8 @@ func (d *desktopBridge) uploadHostLogTail(contexts map[string]desktopDiagnosticR
 			return nil
 		}
 		var request desktopDiagnosticRequest
-		if d.remote != nil {
-			request = contexts[diagnosticServerScope(d.remote)]
+		if remote != nil {
+			request = contexts[diagnosticServerScope(remote)]
 		}
 		if request == nil {
 			for _, pairRequest := range contexts {

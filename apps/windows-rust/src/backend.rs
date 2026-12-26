@@ -9,10 +9,11 @@ pub struct Backend {
     pub root: PathBuf,
     pub client: PathBuf,
     pub external: bool,
+    tray_only: bool,
     child: Option<Child>,
 }
 impl Backend {
-    pub fn new(root: PathBuf, external: Option<&Path>) -> Result<Self, String> {
+    pub fn new(root: PathBuf, external: Option<&Path>, tray_only: bool) -> Result<Self, String> {
         let programs = std::env::var("ProgramFiles").map_err(|e| e.to_string())?;
         let installed = root.to_string_lossy().to_lowercase().starts_with(
             &(programs.trim_end_matches(['\\', '/']).to_lowercase() + "\\"),
@@ -39,6 +40,7 @@ impl Backend {
             root,
             client,
             external: external.is_some(),
+            tray_only,
             child: None,
         })
     }
@@ -71,6 +73,9 @@ impl Backend {
         command
             .args(["--desktop", "--session-dir"])
             .arg(&self.client);
+        if self.tray_only {
+            command.env("RDPPLUS_TRAY_ONLY", "1");
+        }
         let public_config = self.root.join("public-server.json");
         if public_config.is_file() {
             command.arg("--public-config").arg(public_config);
@@ -114,21 +119,44 @@ impl Backend {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+    fn child_gone(&mut self) -> Result<bool, String> {
+        let Some(child) = &mut self.child else { return Ok(true) };
+        let Some(status) = child.try_wait().map_err(|e| format!("检查后台进程失败：{e}"))?
+            else { return Ok(false) };
+        if !status.success() {
+            eprintln!("后台退出异常：{status}");
+        }
+        self.child = None;
+        Ok(true)
+    }
     pub fn shutdown(&mut self) -> Result<(), String> {
-        if self.external {
+        if self.external || self.child_gone()? {
             return Ok(());
         }
-        let bridge = Bridge::from_file(&self.window_file())?;
-        let status = bridge.call(&serde_json::json!({"action":"tray-status"}))?;
-        if status["phase"] == "connected" {
-            return Err("本机正在被控制，请先停止远程协助再退出。".into());
-        }
-        bridge.call(&serde_json::json!({"action":"shutdown"}))?;
-        if let Some(child) = &mut self.child {
-            let code = child.wait().map_err(|e| e.to_string())?;
-            if !code.success() {
-                return Err(format!("后台退出异常：{code}"));
+        let request = || {
+            let bridge = Bridge::from_file(&self.window_file())?;
+            let status = bridge.call(&serde_json::json!({"action":"tray-status"}))?;
+            match status["phase"].as_str() {
+                Some("connected") => return Err("本机正在被控制，请先停止远程协助再退出。".into()),
+                Some("idle" | "sharing") => {}
+                _ => return Err("无法确认本机控制状态".into()),
             }
+            bridge.call(&serde_json::json!({"action":"shutdown"}))?;
+            Ok(())
+        };
+        if let Err(error) = request() {
+            // A missing file or a failed HTTP call alone cannot prove exit.
+            if self.child_gone()? {
+                eprintln!("后台进程已退出：{error}");
+                return Ok(());
+            }
+            return Err(error);
+        }
+        let child = self.child.as_mut().expect("checked owned child");
+        let code = child.wait().map_err(|e| e.to_string())?;
+        self.child = None;
+        if !code.success() {
+            eprintln!("后台退出异常：{code}");
         }
         Ok(())
     }
@@ -157,6 +185,32 @@ fn migrate_profiles(old: &Path, client: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quit_checks_the_owned_process_before_reading_the_bridge() {
+        use std::os::windows::process::CommandExt;
+        let mut backend = super::Backend {
+            root: Default::default(),
+            client: std::env::temp_dir().join(format!("missing-bridge-{}", std::process::id())),
+            external: false,
+            tray_only: true,
+            child: None,
+        };
+        assert!(backend.shutdown().is_ok());
+        // Wait for EOF on stdin so the process cannot exit before the first check.
+        let child = std::process::Command::new("findstr.exe")
+            .arg("unmatched")
+            .creation_flags(0x08000000)
+            .stdin(std::process::Stdio::piped())
+            .spawn().unwrap();
+        backend.child = Some(child);
+        assert!(backend.shutdown().unwrap_err().contains("读取本地接口"));
+        let child = backend.child.as_mut().unwrap();
+        drop(child.stdin.take());
+        assert!(!child.wait().unwrap().success());
+        assert!(backend.shutdown().is_ok());
+        assert!(backend.child.is_none());
+    }
+
     #[test]
     fn upgrade_preserves_current_profile_and_imports_missing_preferences() {
         let root = std::env::temp_dir().join(format!("receipt27-upgrade-{}", std::process::id()));

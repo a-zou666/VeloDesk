@@ -4,6 +4,9 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <atomic>
+#include <mfapi.h>
+#include <mmsystem.h>
+#include <algorithm>
 #include <cstdio>
 #include <functional>
 #include <iostream>
@@ -21,6 +24,7 @@
 #include "media/base/video_broadcaster.h"
 #include "rtc_base/time_utils.h"
 #include "rdpt_host.hpp"
+#include "../apps/windows-rust/viewer-core/rdpt_viewer.hpp"
 #include "ice_config.hpp"
 #include "rdpplus/rdpt/receiver.hpp"
 #include "rdpplus/scale_ladder.hpp"
@@ -41,6 +45,9 @@ static void relay_config_tests() {
   CHECK(!config.allows_rdpt_relay({"203.0.113.8",3478}));
   CHECK(!config.allows_rdpt_relay({"2001:db8::7",3478}));
   CHECK(!config.allows_rdpt_relay({"203.0.113.7",3479}));
+  Offer wrong_first;
+  wrong_first.relays = {{"203.0.113.8",3478},{"203.0.113.7",3478}};
+  CHECK(!config.selected_relay(wrong_first));
   config=IceConfig::parse(base+"rdpt-relay 203.0.113.7:3478\nrdpt-relay [2001:0db8:0:0:0:0:0:7]:3478\n");
   CHECK(config.rdpt_relays.size()==2);
   CHECK(config.allows_rdpt_relay({"2001:db8::7",3478}));
@@ -92,6 +99,33 @@ static void relay_config_tests() {
   CHECK(rejects(base.substr(0,base.size()-6)+"all\n"));
   webrtc::PeerConnectionInterface::RTCConfiguration rtc;config.apply(rtc);
   CHECK(rtc.type==webrtc::PeerConnectionInterface::kRelay&&rtc.servers.size()==1);
+}
+
+static void ltr_anchor_tests() {
+  using nvenc_detail::ltr_mark_slot;
+  std::array<nvenc_detail::LtrSlot, 2> slots{};
+  CHECK(ltr_mark_slot({}, true, false) == -1);
+  CHECK(ltr_mark_slot(slots, true, true) == -1);
+  CHECK(ltr_mark_slot(slots, true, false) == 0);
+  slots[0] = {true, false, 323, 1, true};
+  CHECK(ltr_mark_slot(std::span(slots).first(1), false, false) == -1);
+  // Feedback arrives after two marking intervals and skips the IDR.
+  for (uint32_t offset : {9u, 18u}) {
+    CHECK(ltr_mark_slot(slots, false, false) == 1);
+    slots[1] = {true, false, 323 + offset, 1 + offset, false};
+  }
+  slots[0].observe_decode(322);
+  CHECK(!slots[0].confirmed);
+  slots[0].observe_decode(325);
+  CHECK(slots[0].confirmed);
+  slots[1].observe_decode(342);
+  CHECK(!slots[1].confirmed && ltr_mark_slot(slots, false, false) == 1);
+  slots[1] = {true, false, 350, 28, false};
+  slots[1].observe_decode(350);
+  CHECK(slots[1].confirmed && ltr_mark_slot(slots, false, false) == 0);
+  slots[0] = {true, false, UINT32_MAX, 32, true};
+  slots[0].observe_decode(0);
+  CHECK(slots[0].confirmed);
 }
 
 static void admission_tests() {
@@ -263,6 +297,10 @@ class Source : public webrtc::VideoSourceInterface<webrtc::VideoFrame> {
  public:
   void AddOrUpdateSink(webrtc::VideoSinkInterface<webrtc::VideoFrame>* sink, const webrtc::VideoSinkWants& wants) override { broadcaster_.AddOrUpdateSink(sink, wants); }
   void RemoveSink(webrtc::VideoSinkInterface<webrtc::VideoFrame>* sink) override { broadcaster_.RemoveSink(sink); }
+  void present(const webrtc::scoped_refptr<webrtc::I420Buffer>& b) {
+    broadcaster_.OnFrame(webrtc::VideoFrame::Builder().set_video_frame_buffer(b)
+        .set_timestamp_us(webrtc::TimeMicros()).set_rotation(webrtc::kVideoRotation_0).build());
+  }
   // A moving gradient with a sharp block, so every frame differs and P frames are not empty.
   void push(int n) {
     auto b = webrtc::I420Buffer::Create(1280, 720);
@@ -365,8 +403,217 @@ static std::string relay_only_phase() {
   return line;
 }
 
+static void refinement_generation_test() {
+  using namespace rdpt_host_detail;
+  for (const bool negotiated : {false, true}) {
+    DesktopActivity activity;
+    activity.wake(0, true);
+    int refinement = 0, keepalive = 0;
+    uint32_t frame = 0;
+    for (int64_t now = 0; now < 10'000'000; now += 1000) {
+      auto due = activity.next(now, negotiated, true);
+      if (!due) continue;
+      refinement += *due == FramePurpose::refinement;
+      keepalive += *due == FramePurpose::legacy_keepalive;
+      FrameSubmission submission{*due, activity.generation(), 4000000, 60};
+      activity.submitted(submission, now);
+      // Every output reports high QP, including keepalives and the refinement.
+      activity.output(submission, frame++, should_refine_static(35, 1024, 4000000, 60));
+    }
+    CHECK(refinement == 1 && keepalive == (negotiated ? 0 : 19));
+    CHECK(frame == 2 + keepalive);
+  }
+}
+
+// A real decoder drives the feedback. Never substitute transport delivery for
+// a successfully decoded and presented reference.
+static void negotiated_idle(int seconds, int repetitions) {
+  CHECK(timeBeginPeriod(1) == TIMERR_NOERROR);
+  CHECK(SUCCEEDED(MFStartup(MF_VERSION)));
+  {
+    TestRelay relay("pw");
+    auto& audit = relay.audit;
+    Source source;
+    std::mutex mutex;
+    std::deque<std::string> messages;
+    std::atomic<unsigned> shown{}, warnings{};
+    RdptViewer::Hooks hooks;
+    hooks.send = [&](const std::string& text) {
+      std::lock_guard lock(mutex);
+      messages.push_back(text);
+      return true;
+    };
+    hooks.frame = [&](const webrtc::VideoFrame& f) {
+      CHECK(f.width() == 1920 && f.height() == 1080);
+      ++shown;
+    };
+    hooks.event = [&](const std::string& text) {
+      if (text.find("SUSPECT") != text.npos || text.find("STALLED") != text.npos ||
+          text.find("FROZEN") != text.npos || text.find("RECONNECT") != text.npos) {
+        std::fprintf(stderr, "IDLE_WARNING event=%s\n", text.c_str());
+        ++warnings;
+      }
+    };
+    const std::vector<Candidate> endpoint{{"127.0.0.1", relay.port()}};
+    RdptViewer viewer({endpoint, "100:room:client", "pw"}, hooks);
+    std::unique_ptr<RdptHost> host;
+    bool start = false, negotiated = false;
+    unsigned submitted = 0, renewals = 0, wakes = 0;
+    uint32_t epoch = 0, final_frame = 0;
+    int64_t live_us = 0;
+    viewer.begin();
+    auto pump = [&] {
+      std::deque<std::string> q;
+      { std::lock_guard lock(mutex); q.swap(messages); }
+      for (const auto& m : q) {
+        if (control_kind(m) == "rdpt-offer") {
+          auto offer = decode_offer(m);
+          CHECK(!host && offer && offer->idle && offer->decack && offer->swfec && offer->relays == endpoint);
+          relay.observe(*offer);
+          host = std::make_unique<RdptHost>(*offer, &source, 60, 12000000, 12000000,
+                                            RdptRelaySetup{endpoint, "100:room:host", "pw"});
+          host->set_lock_resolution(true);
+          CHECK(host->open());
+        } else if (m == "rdpt-start") start = true;
+      }
+      if (host) {
+        if (auto a = host->take_answer()) {
+          auto ans = decode_answer(*a);
+          CHECK(ans && ans->idle && ans->decack && ans->swfec);
+          negotiated = true;
+          viewer.control(*a);
+        }
+        while (auto m = host->take_control()) {
+          if (auto idle = decode_idle(*m)) {
+            ++renewals;
+            epoch = idle->epoch;
+            final_frame = idle->final_frame;
+          } else if (auto live = decode_live(*m)) {
+            CHECK(*live == epoch);
+            live_us = link_now_us();
+            ++wakes;
+          }
+          viewer.control(*m);
+        }
+        if (start && host->locked()) { host->start(); start = false; }
+        CHECK(!host->failed() && !host->dead());
+      }
+      const auto ready = shown.load();
+      if (ready != submitted) { viewer.submitted(); submitted = ready; }
+      viewer.tick();
+      CHECK(!viewer.stopped());
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    auto until = [&](int ms, auto done) {
+      const auto end = link_now_us() + int64_t(ms) * 1000;
+      while (!done() && link_now_us() < end) pump();
+      if (!done()) {
+        std::fprintf(stderr, "timeout=%dms epoch=%u final=%u ack_epoch=%u decoded=%u acks=%u warnings=%u viewer=%s\n",
+                     ms, epoch, final_frame, audit.idle_epoch.load(), audit.decoded_frame.load(),
+                     audit.idle_acks.load(), warnings.load(), viewer.sample().c_str());
+      }
+      CHECK(done());
+    };
+    until(5000, [&] { return host && host->streaming() && negotiated; });
+    auto desktop = [](int y, int chroma) {
+      auto b = webrtc::I420Buffer::Create(1920, 1080);
+      std::memset(b->MutableDataY(), 90, size_t(b->StrideY()) * 1080);
+      std::memset(b->MutableDataU(), 128, size_t(b->StrideU()) * 540);
+      std::memset(b->MutableDataV(), 128, size_t(b->StrideV()) * 540);
+      b->MutableDataY()[1079 * b->StrideY() + 1919] = uint8_t(y);
+      b->MutableDataU()[539 * b->StrideU() + 959] = uint8_t(chroma);
+      return b;
+    };
+    auto still = desktop(90, 128);
+    auto moving = desktop(90, 128);
+    for (int row = 128; row < 400; ++row)
+      std::memset(moving->MutableDataY() + row * moving->StrideY() + 256, 220, 512);
+    const auto begin = link_now_us();
+    for (int i = 0; i < 180; ++i) {
+      source.present(i % 2 ? still : moving);
+      while (link_now_us() < begin + (i + 1) * 1000000LL / 60) pump();
+    }
+    std::printf("CLEAN shown=%u emitted=%u keys=%u requests=%u parity_bytes=%llu viewer=%s\n",
+        shown.load(), audit.frames.load(), audit.keys.load(), audit.key_requests.load(),
+        (unsigned long long)(audit.rs_bytes + audit.sliding_bytes), viewer.sample().c_str());
+    CHECK(shown.load() >= 90 && audit.keys == 1);
+    auto settled = [&](uint32_t old) {
+      return epoch != old && audit.idle_acks > 0 && audit.idle_epoch == epoch && audit.decoded_frame == final_frame;
+    };
+    until(3000, [&] { return settled(0); });
+    const auto media = audit.media_bytes.load(), wire = audit.wire_bytes.load();
+    const auto frames = audit.frames.load(), keys = audit.key_requests.load(), presented = shown.load();
+    const auto controls = renewals;
+    const auto idle_start = link_now_us();
+    int64_t duplicate_at = idle_start;
+    while (link_now_us() - idle_start < seconds * 1000000LL) {
+      if (link_now_us() >= duplicate_at) {
+        source.present(still);
+        duplicate_at += 100000;
+      }
+      pump();
+      CHECK(viewer.active() && viewer.committed() && host->locked());
+      CHECK(!viewer.suspect() && !warnings && audit.frames == frames && audit.media_bytes == media && shown == presented);
+      CHECK(audit.key_requests == keys && audit.keys == 1 && !audit.repair_bytes);
+    }
+    CHECK(renewals - controls >= unsigned(seconds - 1));
+    CHECK(audit.idle_acks >= unsigned(seconds));
+    CHECK(audit.wire_bytes - wire <= uint64_t(seconds) * 1500);
+    CHECK(!audit.rs_bytes && !audit.sliding_bytes && !host->link().swfec_sent_bytes());
+    std::printf("IDLE seconds=%d media_frames=%u wire_bytes=%llu fec_bytes=%llu key_requests=%u warnings=%u\n",
+        seconds, audit.frames - frames, (unsigned long long)(audit.wire_bytes - wire),
+        (unsigned long long)(audit.rs_bytes + audit.sliding_bytes), audit.key_requests - keys, warnings.load());
+    int y = 90, u = 128;
+    for (const std::string kind : {"pixel", "chroma", "cursor", "input"}) {
+      std::vector<int64_t> samples;
+      for (int i = 0; i < repetitions; ++i) {
+        if (kind == "pixel") y = 325 - y;
+        if (kind == "chroma") u = 368 - u;
+        auto changed = desktop(y, u);
+        const bool pixels = kind == "pixel" || kind == "chroma";
+        const auto old = epoch, before = audit.frames.load(), live = wakes, shown_before = shown.load();
+        const auto t = link_now_us();
+        if (pixels) source.present(changed);
+        else host->notify_activity(); // cursor-only and input share the host activity signal
+        until(1000, [&] { return wakes > live && (!pixels || audit.frames > before); });
+        // First emitted shard includes admission, encoding, pacing and loopback.
+        // A conservative upper bound for the host admission latency.
+        samples.push_back((pixels ? audit.last_frame_us.load() : live_us) - t);
+        until(3000, [&] { return settled(old); });
+        if (!(wakes == live + 1 && audit.keys == 1 && !warnings)) {
+          std::fprintf(stderr, "WAKE_CHECK_FAIL kind=%s i=%d wakes=%u live=%u keys=%u warnings=%u epoch=%u old=%u\n",
+                       kind.c_str(), i, wakes, live, audit.keys.load(), warnings.load(), epoch, old);
+        }
+        CHECK(wakes == live + 1 && audit.keys == 1 && !warnings);
+        if (pixels) CHECK(shown > shown_before && audit.frames <= before + 2);
+        else CHECK(audit.frames == before);
+      }
+      std::sort(samples.begin(), samples.end());
+      const auto p95 = samples[(samples.size() * 95 + 99) / 100 - 1];
+      std::printf("WAKE kind=%s n=%d p95_us=%lld\n", kind.c_str(), repetitions, (long long)p95);
+      CHECK(samples.front() >= 0 && p95 < 16000);
+    }
+    viewer.stop("test_end", false);
+    host->stop();
+  }
+  CHECK(SUCCEEDED(MFShutdown()));
+  CHECK(timeEndPeriod(1) == TIMERR_NOERROR);
+}
+
 int main(int argc, char** argv) {
+  struct TimerPeriodGuard {
+    TimerPeriodGuard() { CHECK(timeBeginPeriod(1) == TIMERR_NOERROR); }
+    ~TimerPeriodGuard() { CHECK(timeEndPeriod(1) == TIMERR_NOERROR); }
+  } timer_period_guard;
+  refinement_generation_test();
+  if (argc == 4 && std::string(argv[1]) == "--idle") {
+    int seconds = std::stoi(argv[2]), n = std::stoi(argv[3]);
+    CHECK(seconds >= 1 && n > 0);
+    negotiated_idle(seconds, n);
+    return 0;
+  }
   relay_config_tests();
+  ltr_anchor_tests();
   admission_tests();
   resolution_budget_tests();
   const char* enc_pref = std::getenv("RDPPLUS_RDPT_ENCODER");
@@ -374,6 +621,11 @@ int main(int argc, char** argv) {
   const bool expect_rfi = !force_mf && NvEncoder::available();
   if (!NvEncoder::available() && !MfH264Encoder::available()) { std::puts("RDPT_HOST_TEST skipped: no NVENC or MF H264"); return 0; }
   const std::string relay_line = relay_only_phase();
+  if (argc == 2 && std::string(argv[1]) == "--legacy") {
+    std::puts("Legacy keepalive checks passed");
+    return 0;
+  }
+  negotiated_idle(4, 2);
   TestRelay relay("pw");
   Offer offer;
   for (int i = 0; i < 32; ++i) offer.key[size_t(i)] = uint8_t(i * 7 + 1);

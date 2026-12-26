@@ -109,6 +109,8 @@ fn main() {
         "viewer-core/viewer.cpp",
         "viewer-core/json.hpp",
         "viewer-core/mf_decoder.hpp",
+        "viewer-core/frame_progress.hpp",
+        "../../core/include/rdpplus/rdpt/sliding_fec.hpp",
         "viewer-core/rdpt_viewer.hpp",
         "viewer-core/rdpt_fallback_policy.hpp",
         "../../core/include/rdpplus/rdpt/udp_link.hpp",

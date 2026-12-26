@@ -29,12 +29,13 @@ object ExperienceMessages {
         return "$type · 上次连接：$date · "+when { expires<=0 -> "剩余有效期：未记录";days>0 -> "剩余 $days 天";else -> "已过期" }
     }
     fun error(e: Exception): String = when(e) {
+        is AccountStorageException -> e.message ?: "本机授权记录无法读取"
         is DeviceServiceException -> when {
             e.status==410 || e.detail.contains("授权已失效") || e.detail.contains("授权已过期") -> "授权已过期，请重新输入验证码连接"
             e.status==401 -> "验证未通过，请在电脑端查看最新验证码后重试；账号操作请重新登录"
             e.status==404 && e.detail.contains("未知操作") -> REVOKE_OLD_SERVER
             e.status==404 -> "设备当前不在线，请确认电脑已开启远程协助"
-            e.status==403 -> "你没有这项操作权限，请确认登录账号"
+            e.status==403 -> "账号未获授权，请确认登录账号"
             e.status==429 -> "操作太频繁，请稍后再试"
             e.status>=500 -> "服务器暂时无法处理请求，请稍后重试"
             else -> chinese(e.detail)

@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -132,6 +133,16 @@ func (in diagUpload) records(now time.Time) ([]diagRecord, bool, error) {
 func readableDiagRecord(record diagRecord) string {
 	return fmt.Sprintf("event_at=%s received_at=%s source=%q device=%q device_name=%q session=%q seq=%d %s", record.At.UTC().Format(time.RFC3339Nano), record.Received.UTC().Format(time.RFC3339Nano), record.Source, record.Device, record.DeviceName, record.Session, record.Seq, record.Line)
 }
+
+// Browser lines may start with "HH:MM:SS.mmm sN", native lines with elapsed
+// milliseconds. The address scrubber can turn the clock into "x:x.mmm".
+// Match the event name only, never a sample name in another event's details.
+var routineSampleLine = regexp.MustCompile(`^(?:(?:\d+ms|(?:\d\d:\d\d:\d\d|x:x)\.\d{3})\s+)?(?:s\d+\s+)?(?:VIEWER_MEDIA_SAMPLE|VIEWER_SAMPLE|RDPT_SAMPLE)(?:\s|$)`)
+
+func routineDiagnosticSample(line string) bool {
+	return routineSampleLine.MatchString(strings.TrimSpace(line))
+}
+
 func (filter diagFilter) matches(record diagRecord) bool {
 	return (filter.Source == "" || filter.Source == record.Source) && (filter.Device == "" || filter.Device == record.Device) && (filter.Session == "" || filter.Session == record.Session)
 }
@@ -435,13 +446,19 @@ func (h *publicHub) appendDiagRecords(records []diagRecord, stream string, now t
 		}
 	}
 	cursor := h.diagCursors[stream]
-	accepted := make([]diagRecord, 0, len(records))
+	samples := diagnosticSamplesEnabled()
+	var accepted []diagRecord
 	for _, record := range records {
 		if stream == "" || record.Seq > cursor.Through {
-			accepted = append(accepted, record)
 			if stream != "" {
 				cursor.Through = record.Seq
 				cursor.Received = now.UTC()
+			}
+			if samples || !routineDiagnosticSample(record.Line) {
+				if accepted == nil {
+					accepted = make([]diagRecord, 0, len(records))
+				}
+				accepted = append(accepted, record)
 			}
 		}
 	}
@@ -465,8 +482,10 @@ func (h *publicHub) appendDiagRecords(records []diagRecord, stream string, now t
 			return 0, err
 		}
 	}
-	for _, record := range accepted {
-		log.Printf("DIAG_EVENT %s", readableDiagRecord(record))
+	if diagnosticJournalEnabled() {
+		for _, record := range accepted {
+			log.Printf("DIAG_EVENT %s", readableDiagRecord(record))
+		}
 	}
 	if stream != "" && cursor.Through > 0 {
 		h.diagCursors[stream] = cursor

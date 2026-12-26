@@ -28,6 +28,7 @@ type clientProfile struct {
 	DeviceToken string        `json:"deviceToken"`
 	Revision    int64         `json:"revision"`
 	Name        string        `json:"name"`
+	Unattended  bool          `json:"unattended,omitempty"`
 	Saved       []savedDevice `json:"saved"`
 }
 

@@ -469,6 +469,39 @@ void random_loss_15pct_with_jitter_spikes() {
   CHECK(rc.rate() >= 8'000'000);
 }
 
+void low_jitter_loss_matrix() {
+  for (int pct : {1, 3, 5, 8, 15, 25, 30}) {
+    for (double fraction : {0.5, 1.0}) {
+      for (int rtt : {78, 100, 250, 500}) {
+        RateController rc(12'000'000, 250'000, 12'000'000);
+        rc.on_rtt(rtt);
+        uint32_t rng = 0x89ABCDEFu;
+        uint64_t sum = 0;
+        int probing = 0;
+        for (int step = 0; step < 1500; ++step) {
+          rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+          const double loss = pct * 0.01 + (int(rng % 101) - 50) * 0.0001;
+          const uint32_t sent = uint32_t(rc.rate() * fraction);
+          rc.on_feedback(step * 40000LL, uint16_t(rng % 5), loss, loss, true,
+                         uint32_t(sent * (1 - loss)), sent);
+          if (step < 75) continue;
+          sum += rc.rate();
+          // A deliberate 900ms probe is not a policer verdict. Bound its
+          // duration AND require full steady-state throughput between probes.
+          probing = rc.policer_probe_active() ? probing + 1 : 0;
+          if (rc.policer_cap() || probing > 25 || (!probing && rc.rate() < 10'000'000))
+            std::fprintf(stderr, "loss=%d%% fraction=%.1f rtt=%d t_ms=%d cap=%u rate=%u state=%s\n",
+                         pct, fraction, rtt, step * 40, rc.policer_cap(), rc.rate(), rc.state());
+          CHECK(rc.policer_cap() == 0);
+          CHECK(probing <= 25);
+          if (!probing) CHECK(rc.rate() >= 10'000'000);
+        }
+        CHECK(sum / 1425 >= 11'000'000);
+      }
+    }
+  }
+}
+
 void sustained_random_loss_with_delivery_does_not_latch_a_cap() {
   for (const double base_loss : {0.30, 0.36, 0.38, 0.40, 0.42}) {
     for (const double source_fraction : {0.5, 1.0}) {
@@ -1377,6 +1410,7 @@ int main() {
   random_loss_15pct_with_delivery_feedback();
   random_loss_15pct_with_jitter_spikes();
   sustained_random_loss_with_delivery_does_not_latch_a_cap();
+  low_jitter_loss_matrix();
   delivery_window_dips_do_not_deep_cut_moderate_random_loss();
   random_loss_with_wire_overhead_rejects_the_cap();
   clean_feedback_after_pending_deadline_keeps_the_cut();

@@ -3,6 +3,7 @@ package dev.rdpplus.client
 import android.Manifest
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -131,7 +132,15 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
     }
     private lateinit var gestures: GestureDetector
     private lateinit var status: TextView
+    private var viewerVisible = false
     private var pairingLink = ""
+    private var accessTicket = ""
+    private var ownerDevice: String? = null
+    private var grantId: String? = null
+    private var guestDevice: String? = null
+    private var needsAdmission = false
+    private var renewingAdmission = false
+    private var suppliedIce: Pairing.Ice? = null
     private lateinit var surface: SurfaceViewRenderer
     private lateinit var cursor: CursorView
     private lateinit var inputSurface: View
@@ -323,6 +332,10 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                 subtitle = "切换画质档位后将自动重新建立低延迟流"
             ) { index ->
                 if (quality != values[index]) {
+                    if (guestDevice != null) {
+                        returnForAuthorization(values[index])
+                        return@showSingleChoice
+                    }
                     previousQuality = quality
                     quality = values[index]
                     ui.quality.isEnabled = false
@@ -607,26 +620,36 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         }
         viewport.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> layoutDesktop(); drawCursor() }
         setFullscreen(false)
-        quality=QualityTiers.current(intent.getStringExtra("quality"))
-        intent.getStringExtra("pairing")?.let { pairingLink=it;main.post { if(!isDestroyed)connect() } }
+        quality=QualityTiers.current(savedInstanceState?.getString("quality") ?: intent.getStringExtra("quality"))
+        intent.getStringExtra("pairing")?.let {
+            pairingLink=it
+            ownerDevice = intent.getStringExtra("ownerDevice")
+            grantId = intent.getStringExtra("grantId")
+            guestDevice = intent.getStringExtra("guestDevice")
+            if (guestDevice == null && ownerDevice == null && grantId == null &&
+                !intent.getStringExtra("accessTicket").isNullOrBlank()) guestDevice = ""
+            needsAdmission = savedInstanceState != null && hasAdmissionSource()
+            if (!needsAdmission) {
+                accessTicket = intent.getStringExtra("accessTicket").orEmpty()
+                suppliedIce = intent.getStringExtra("ice")?.let { Pairing.Ice.fromJson(it) }
+            }
+            intent.removeExtra("accessTicket")
+            intent.removeExtra("ice")
+            main.post { if(!isDestroyed)connect() }
+        }
         Thread { ExitRecords.unreported(applicationContext)?.let { report -> main.post { if (!isDestroyed) showExitReport(report) } } }.start()
     }
     private fun uploadDiagnostics(snapshotOverride: String? = null) {
         if (!diagnosticUploadInProgress.compareAndSet(false, true)) return
-        val values = android.net.Uri.parse(pairingLink).let { uri ->
-            val host = uri.getQueryParameter("host") ?: ""
-            val port = uri.getQueryParameter("port") ?: "8443"
-            val server = if (host.isNotEmpty()) "https://$host:$port" else ""
-            Triple(server, uri.getQueryParameter("pin") ?: "", uri.getQueryParameter("room"))
-        }
-        val roomToken = android.net.Uri.parse(pairingLink).getQueryParameter("key")
+        val link = pairingLink
         val snapshot = snapshotOverride ?: connectionDiagnostics?.snapshot()
         Thread {
             val result = try {
-                ManualDiagnosticUpload.uploadNow(applicationContext, values.first, values.second,
-                    roomToken = roomToken, room = values.third, currentSnapshot = snapshot)
+                val pairing = Pairing(link)
+                ManualDiagnosticUpload.uploadNow(applicationContext, pairing.serverUrl, pairing.certificatePin,
+                    roomCapability = pairing.diagnosticCapability(), room = pairing.room, currentSnapshot = snapshot)
             } catch (e: Exception) {
-                ManualUploadResult(false, 0, e.message ?: "日志上传失败")
+                ManualUploadResult(false, 0, "日志上传失败（" + e.javaClass.simpleName + "）")
             }
             main.post { diagnosticUploadInProgress.set(false); if (!isDestroyed) Toast.makeText(this, result.message, Toast.LENGTH_LONG).show() }
         }.start()
@@ -1011,8 +1034,50 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         scrollDragDx=0f;scrollDragDy=0f;scrollVelX=0f;scrollVelY=0f;lastScrollMoveAt=0L
     }
 
+    private fun hasAdmissionSource() = ownerDevice != null || grantId != null || guestDevice != null
+
+    private fun returnForAuthorization(requestedQuality: String = quality) {
+        setResult(RESULT_FIRST_USER, Intent().putExtra("guestDevice", guestDevice).putExtra("quality", requestedQuality))
+        leaveSession("请重新输入验证码连接")
+    }
+
+    private fun renewAdmission() {
+        val owner = ownerDevice
+        val grant = grantId
+        renewingAdmission = true
+        ui.setBusy(true)
+        ui.cancel.setOnClickListener { leaveSession("已取消连接") }
+        Thread({
+            val fresh = try {
+                val profile = DeviceAccount(applicationContext).read()
+                if (owner != null) SessionAdmission.owner(profile, owner)
+                else SessionAdmission.remembered(profile, checkNotNull(grant))
+            } catch (e: Exception) {
+                val terminal = AutoReconnect.terminalFailure(e)
+                main.post {
+                    renewingAdmission = false
+                    if (!isFinishing && !isDestroyed) connectionFailed(ExperienceMessages.error(e), terminal)
+                }
+                return@Thread
+            }
+            main.post {
+                renewingAdmission = false
+                if (isFinishing || isDestroyed) return@post
+                pairingLink = fresh.link
+                accessTicket = fresh.ticket
+                suppliedIce = fresh.ice
+                needsAdmission = false
+                connect()
+            }
+        }, "session-admission").start()
+    }
+
     private fun connect() {
-        if (session != null) return
+        if (session != null || renewingAdmission || isFinishing || isDestroyed) return
+        if (needsAdmission) {
+            if (guestDevice != null) returnForAuthorization() else renewAdmission()
+            return
+        }
         val connectionStartedAt = android.os.SystemClock.elapsedRealtime()
         val pairingLink = this.pairingLink.trim()
         val pairing = try { Pairing(pairingLink) } catch (_: Exception) {
@@ -1184,8 +1249,15 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
                     if (hint != null) ui.hint(hint)
                 }
             })
+            session!!.setViewerVisible(viewerVisible)
             session!!.setAudioEnabled(audioEnabled);session!!.setClipboardEnabled(clipboardEnabled)
-            session!!.connect(pairingLink,quality,cellular,connectionStartedAt,reconnectAttempt=autoReconnect.attempt)
+            val ticket = accessTicket
+            val ice = suppliedIce
+            accessTicket = ""
+            suppliedIce = null
+            needsAdmission = hasAdmissionSource()
+            session!!.connect(pairingLink,quality,cellular,connectionStartedAt,reconnectAttempt=autoReconnect.attempt,
+                accessTicket=ticket,suppliedIce=ice)
             surface.requestFocus()
         } catch (e: Exception) { diagnostics.event("CONNECT_CREATE_ERROR ${e.javaClass.simpleName}");connectionFailed("连接未完成，请检查网络后重试") }
     }
@@ -1685,7 +1757,7 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         hardwareKeyboard = keyboard
         ui.setHardware(mouse, keyboard)
     }
-    private fun connectionFailed(reason: String) {
+    private fun connectionFailed(reason: String, terminalFailure: Boolean = false) {
         val qualityFailed=previousQuality!=null
         previousQuality?.let { quality=it };previousQuality=null
         ui.quality.isEnabled=true;ui.quality.tooltipText=""
@@ -1697,13 +1769,21 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         ui.connect.setOnClickListener { main.removeCallbacks(retryConnect);reconnectGate?.stop();reconnectGate=null;autoReconnect.reset();connect() }
         ui.cancel.setOnClickListener { main.removeCallbacks(retryConnect);reconnectGate?.stop();reconnectGate=null;finish() }
         main.removeCallbacks(retryConnect)
-        val delay = if (qualityFailed) null else autoReconnect.failed(android.os.SystemClock.elapsedRealtime(), reason)
+        reconnectGate?.stop()
+        reconnectGate = null
+        if (needsAdmission && guestDevice != null) {
+            ui.connect.text = "重新验证"
+            ui.connect.setOnClickListener { returnForAuthorization() }
+            ui.message(ExperienceMessages.session(reason) + " 请获取新的验证码后重新连接。", true)
+            return
+        }
+        val delay = if (qualityFailed) null else autoReconnect.failed(android.os.SystemClock.elapsedRealtime(), reason, terminalFailure)
         if (delay != null) {
             if (reconnectGate == null) reconnectGate = NetworkReconnectGate(this, main, { ui.message("等待网络恢复…") }, { retryConnect.run() })
             connectionDiagnostics?.event("AUTO_RECONNECT attempt=${autoReconnect.attempt} delay_ms=$delay")
             ui.message("连接中断，${(delay + 999) / 1000} 秒后自动重连（第 ${autoReconnect.attempt}/${autoReconnect.maxAttempts} 次）。" + ExperienceMessages.session(reason))
             reconnectGate?.schedule(delay)
-        } else if (autoReconnect.exhausted()) {
+        } else if (!terminalFailure && autoReconnect.exhausted()) {
             ui.message("已自动重连 ${autoReconnect.maxAttempts} 次仍未成功。" + ExperienceMessages.session(reason) + " 可点「重新连接」再试。", true)
         }
     }
@@ -1757,11 +1837,22 @@ class MainActivity : Activity(), InputManager.InputDeviceListener {
         }
         requestedOrientation=ActivityInfo.SCREEN_ORIENTATION_FULL_USER
     }
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putString("quality", quality)
+        super.onSaveInstanceState(outState)
+    }
     override fun onStart() {
         super.onStart()
+        viewerVisible = true
+        session?.setViewerVisible(true)
         if (session != null && (micEnabled || cameraEnabled)) {
             AvForegroundService.sync(applicationContext, micEnabled, cameraEnabled)
         }
+    }
+    override fun onStop() {
+        viewerVisible = false
+        session?.setViewerVisible(false)
+        super.onStop()
     }
     override fun onDestroy() { main.removeCallbacks(retryConnect);reconnectGate?.stop();reconnectGate=null;inputManager.unregisterInputDeviceListener(this);disconnect("已关闭");super.onDestroy() }
 }

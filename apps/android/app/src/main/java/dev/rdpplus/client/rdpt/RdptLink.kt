@@ -11,11 +11,12 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     interface Events {
         fun locked(path: String)
         fun frame(frame: RdptReceiver.Frame)
+        fun resumed() {}
         fun suspect(silentMs: Long) {}
         fun silent()
     }
     private val socket = DatagramSocket(null as java.net.SocketAddress?).apply {
-        bind(InetSocketAddress(0)); soTimeout = 4
+        bind(InetSocketAddress(0)); soTimeout = 1000
         try { trafficClass = 0x88 } catch (_: Exception) {}
         try { receiveBufferSize = 4 shl 20 } catch (_: Exception) {}
     }
@@ -31,11 +32,17 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     @Volatile var lastHeardMs = 0L; private set
     @Volatile var streaming = false
     @Volatile var active = false
-    @Volatile var prioEnabled = false
-    @Volatile var swfecEnabled = false
+    @Volatile private var capabilities: RdptControl.Answer? = null
+    private val idleState = RdptIdleState()
+    @Volatile var idle = false
+        private set
     @Volatile var fecRecovered = 0L; private set
-    private var lastShardArrivalUs = 0L
-    private var meanShardIntervalMs = 0.0
+    private var lastFeedbackMs: Long? = null
+    private var nacking = false
+    private data class Ping(val seq: Long, val sentUs: Long, val idleEpoch: Long)
+    private val pendingPings = arrayOfNulls<Ping>(32)
+    private var lastShardArrivalMs = 0L
+    private var lastCaptureMs = 0L
     private var jitterEwmaMs = 0.0
     private var counter = 0L
     private var suspectReported = false
@@ -55,14 +62,12 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
         // Closing the socket unblocks receive(); the daemon worker exits and owns no
         // externally visible resource after that point. Do not block the main thread.
     }
-    fun wantKey() { keyWanted = true }
+    fun wantKey() { keyWanted.set(true) }
     fun heardAgoMs(): Long = if (lastHeardMs > 0) nowMs() - lastHeardMs else 0L
-    fun setRfiEnabled(enabled: Boolean) { receiver.rfiEnabled = enabled }
-    fun setDeliveryEnabled(enabled: Boolean) { receiver.deliveryEnabled = enabled }
+    fun setRfiEnabled(enabled: Boolean) { receiver.rfiEnabled = enabled && capabilities?.rfi == true }
     val t1Dropped: Long get() = receiver.t1Dropped
-    @Volatile private var keyWanted = false
-    private data class RelayEndpoint(val address: InetSocketAddress, var bound: Boolean = false, var paired: Boolean = false)
-    @Volatile private var relays: List<RelayEndpoint> = emptyList()
+    private val keyWanted = java.util.concurrent.atomic.AtomicBoolean()
+    private var relay: InetSocketAddress? = null
     private var relayToken = ByteArray(16)
     private var relayUser = ""
     private var relayPass = ""
@@ -71,44 +76,91 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
     @Volatile var relayBound = false; private set
     @Volatile var relayPeerBound = false; private set
     @Volatile var relayRefused = 0; private set
-    @Volatile private var answerReceived = false
 
     fun setRelay(entries: List<RdptControl.Candidate>, token: ByteArray, username: String, password: String) {
-        require(relays.isEmpty() && thread.state == Thread.State.NEW)
-        require(entries.isNotEmpty() && token.size == 16 && username.isNotEmpty() && password.isNotEmpty())
-        relayToken = token.copyOf(); relayUser = username; relayPass = password
-        relays = entries.take(RdptRelay.MAX_RELAYS).map { c -> RelayEndpoint(InetSocketAddress(InetAddress.getByName(c.ip), c.port)) }
+        setRelay(entries.first(), token, username, password)
     }
-    fun negotiated() { answerReceived = true }
+
+    fun setRelay(entry: RdptControl.Candidate, token: ByteArray, username: String, password: String) {
+        require(relay == null && thread.state == Thread.State.NEW)
+        require(token.size == 16 && username.isNotEmpty() && password.isNotEmpty())
+        relayToken = token.copyOf()
+        relayUser = username
+        relayPass = password
+        relay = InetSocketAddress(InetAddress.getByName(entry.ip), entry.port)
+    }
+
+    fun negotiated(answer: RdptControl.Answer = RdptControl.Answer(rfi = false)) {
+        check(capabilities == null)
+        require((!answer.idle || answer.decack) && (!answer.swrs || answer.swfec))
+        receiver.setNegotiated(answer)
+        fec.setSwrsEnabled(answer.swrs)
+        capabilities = answer
+    }
+
     val relayed: Boolean get() = peer != null
     fun pathKind(): String = peer?.let { if (it.address is java.net.Inet4Address) "relay4" else "relay6" } ?: "-"
 
-    private fun sendBinds(now: Long) {
-        if (relays.isEmpty() || relayRefused != 0 || now < nextBindMs) return
-        val selected = peer
-        for (endpoint in relays) {
-            val to = endpoint.address
-            if (selected != null && selected != to) continue
-            val p = RdptRelay.bind(RdptRelay.CLIENT, relayToken, ++bindNonce, relayUser, relayPass)
-            sendDatagram(p, to)
-        }
-        nextBindMs = now + if (selected != null) 5000 else 200
+    private fun sendBind(now: Long) {
+        val to = relay ?: return
+        if (relayRefused != 0 || now < nextBindMs) return
+        sendDatagram(RdptRelay.bind(RdptRelay.CLIENT, relayToken, ++bindNonce, relayUser, relayPass), to)
+        nextBindMs = now + if (peer == null) 200 else 5000
     }
-    private fun onRelayReply(p: ByteArray, n: Int, endpoint: RelayEndpoint) {
+
+    private fun onRelayReply(p: ByteArray, n: Int) {
         val r = RdptRelay.reply(p, n) ?: return
         if (!r.token.contentEquals(relayToken) || r.role != RdptRelay.CLIENT) return
         if (r.type == RdptRelay.REFUSED) { relayRefused = if (r.value != 0) r.value else 255; return }
-        endpoint.bound = true
-        endpoint.paired = r.value != 0
-        val selected = peer
-        relayBound = if (selected != null) endpoint.bound else relays.any { it.bound }
-        relayPeerBound = if (selected != null) endpoint.paired else relays.any { it.paired }
+        relayBound = true
+        relayPeerBound = r.value != 0
     }
+
+    fun idleControl(text: String): Boolean = synchronized(idleState) {
+        val now = nowMs()
+        if (capabilities?.idle != true || !idleState.control(text, now)) return false
+        updateIdle(now)
+        true
+    }
+
+    fun presented(frameId: Long) = synchronized(idleState) {
+        if (capabilities?.decack != true) return
+        val frame = frameId and 0xFFFFFFFFL
+        receiver.setDecodedFrame(frame)
+        if (capabilities?.idle == true) {
+            val now = nowMs()
+            idleState.presented(frame, now)
+            updateIdle(now)
+        }
+    }
+
+    fun invalidatePresentation() = synchronized(idleState) {
+        receiver.setDecodedFrame(null)
+        idleState.invalidatePresentation()
+        updateIdle(nowMs())
+        lastFeedbackMs = null
+    }
+
+    // Control, renderer callbacks and feedback share the idle lock. A LIVE that
+    // has already been processed cannot be followed by a stale idle ACK.
+    private fun updateIdle(now: Long) {
+        idleState.update(now, keyWanted.get() || receiver.recoveryPending())
+        val activeIdle = idleState.suppressWatchdogs()
+        receiver.setIdleEpoch(if (activeIdle) idleState.epoch() else null)
+        if (idle == activeIdle) return
+        if (!activeIdle) events.resumed()
+        idle = activeIdle
+        lastFeedbackMs = null
+    }
+
     private fun nowMs() = System.nanoTime() / 1_000_000
     private fun nowUs() = System.nanoTime() / 1_000
-    private fun sendDatagram(p: ByteArray, to: InetSocketAddress) {
-        try { socket.send(DatagramPacket(p, p.size, to)) }
-        catch (e: java.io.IOException) { if (running) events.suspect(heardAgoMs()) }
+    private fun sendDatagram(p: ByteArray, to: InetSocketAddress): Boolean = try {
+        socket.send(DatagramPacket(p, p.size, to))
+        true
+    } catch (e: java.io.IOException) {
+        if (running) events.suspect(heardAgoMs())
+        false
     }
     private fun send(plain: ByteArray, to: InetSocketAddress) =
         sendDatagram(crypto.seal(RdptCrypto.TO_HOST, ++counter, plain, priority = 0), to)
@@ -117,107 +169,176 @@ internal class RdptLink(key: ByteArray, private val session: Long, private val e
         val buffer = ByteArray(2048)
         val packet = DatagramPacket(buffer, buffer.size)
         var nextPing = 0L
-        var nextFeedback = 0L
         var pingSeq = 0L
+        var timeout = 1000
         while (running) {
-            try {
-                packet.setData(buffer, 0, buffer.size)
-                socket.receive(packet)
-                handle(buffer, packet.length, packet.socketAddress as InetSocketAddress)
-            } catch (_: SocketTimeoutException) {
-            } catch (e: java.io.IOException) {
-                if (!running) break
-                if (!silentReported) { silentReported = true; events.silent() }
-            }
             val now = nowMs()
-            sendBinds(now)
+            sendBind(now)
             val target = peer
-            if (answerReceived && now >= nextPing) {
-                for (endpoint in relays) if (endpoint.bound && endpoint.paired && relayRefused == 0 &&
-                    (target == null || target == endpoint.address)) {
-                    send(RdptWire.encodePing(RdptWire.PING, 0, pingSeq++, nowUs()), endpoint.address)
+            val endpoint = relay
+            if (capabilities != null && endpoint != null && relayBound && relayPeerBound && relayRefused == 0 && now >= nextPing) {
+                val seq = pingSeq++ and 0xFFFFFFFFL
+                val epoch = idleState.epoch()
+                val sent = nowUs()
+                if (send(RdptWire.encodePing(RdptWire.PING, 0, seq, sent), endpoint)) {
+                    pendingPings[(seq % pendingPings.size).toInt()] = Ping(seq, sent, epoch)
                 }
-                nextPing = now + if (target == null) 50 else 250
+                nextPing = now + when {
+                    target == null -> 50L
+                    idle -> 1000L
+                    else -> 250L
+                }
             }
-            if (target != null && now >= nextFeedback) {
-                for (f in receiver.poll(nowUs())) events.frame(f)
-                if (keyWanted) { keyWanted = false; receiver.requireKey() }
-                val fb = receiver.feedback(nowUs()).copy(delayMs = delay.value())
-                lostPackets += fb.lost
-                send(RdptWire.encodeFeedback(fb), target)
-                recovered = receiver.recoveredShards; dropped = receiver.droppedFrames
-                nextFeedback = now + if (fb.nacks.isNotEmpty()) 10 else 40
-            }
+            val feedbackWait = if (target != null && streaming && relayRefused == 0) feedback(target, now) else 40L
             if (streaming && lastHeardMs > 0) {
                 val quiet = now - lastHeardMs
-                if (quiet <= RdptPolicy.SUSPECT_MS) suspectReported = false
+                if (idle || quiet <= RdptPolicy.SUSPECT_MS) suspectReported = false
                 else if (!suspectReported) { suspectReported = true; events.suspect(quiet) }
                 val hardLimit = if (active) RdptPolicy.HARD_MS else RdptPolicy.SUSPECT_MS
                 if (quiet > hardLimit && !silentReported) { silentReported = true; events.silent() }
             }
+            val wait = minOf(feedbackWait, if (nextPing > now) nextPing - now else 40L).coerceIn(1, 1000).toInt()
+            try {
+                if (timeout != wait) {
+                    socket.soTimeout = wait
+                    timeout = wait
+                }
+                packet.setData(buffer, 0, buffer.size)
+                socket.receive(packet)
+                handle(buffer, packet.length, packet.socketAddress as InetSocketAddress)
+            } catch (_: SocketTimeoutException) {
+                // No packet arrived before the next feedback or probe deadline.
+            } catch (e: java.io.IOException) {
+                if (running && !silentReported) events.silent()
+                break
+            }
         }
     }
+
+    private fun feedback(target: InetSocketAddress, now: Long): Long {
+        if (keyWanted.getAndSet(false)) receiver.requireKey()
+        val pending = receiver.recoveryPending()
+        if (pending) for (frame in receiver.poll(nowUs())) events.frame(frame)
+        synchronized(idleState) {
+            if (idleState.mode() != RdptIdleState.Mode.LIVE) updateIdle(nowMs())
+            val repairing = receiver.keyNeeded || receiver.recoveryNeeded || (nacking && pending)
+            val interval = when {
+                repairing -> 10L
+                idle -> 1000L
+                else -> 40L
+            }
+            val remaining = lastFeedbackMs?.let { interval - (now - it) } ?: 0L
+            if (remaining > 0) return remaining
+            val fb = receiver.feedback(nowUs()).copy(delayMs = delay.value())
+            nacking = fb.nacks.isNotEmpty()
+            lostPackets += fb.lost
+            send(RdptWire.encodeFeedback(fb), target)
+            recovered = receiver.recoveredShards
+            dropped = receiver.droppedFrames
+            lastFeedbackMs = now
+            return if (nacking) 10L else interval
+        }
+    }
+
+    private fun verifyPong(plain: ByteArray, from: InetSocketAddress): Boolean {
+        val seq = RdptWire.get(plain, 8, 4)
+        val index = (seq % pendingPings.size).toInt()
+        val probe = pendingPings[index] ?: return false
+        if (probe.seq != seq || (probe.sentUs and 0xFFFFFFFFL) != RdptWire.get(plain, 12, 4)) return false
+        pendingPings[index] = null
+        val now = nowUs()
+        val rtt = (now - probe.sentUs) / 1000.0
+        if (rtt < 0 || rtt > (if (peer == null) 750.0 else 3000.0)) return false
+        rttMs = if (rttMs <= 0) maxOf(rtt, 0.001) else rttMs + 0.2 * (rtt - rttMs)
+        receiver.rttMs = rttMs
+        if (peer == null) {
+            peer = from
+            nextBindMs = now / 1000 + 5000
+            events.locked(pathKind())
+        }
+        synchronized(idleState) {
+            if (idleState.authenticatedLiveness(probe.idleEpoch, now / 1000)) updateIdle(now / 1000)
+        }
+        return true
+    }
+
     private fun handle(p: ByteArray, n: Int, from: InetSocketAddress) {
-        val endpoint = relays.firstOrNull { it.address == from } ?: return
-        val selected = peer
-        if (selected != null && selected != from) return
-        if (RdptRelay.isControl(p, n)) { onRelayReply(p, n, endpoint); return }
-        if (!answerReceived || !endpoint.bound || !endpoint.paired || relayRefused != 0) return
+        if (from != relay) return
+        if (RdptRelay.isControl(p, n)) { onRelayReply(p, n); return }
+        val caps = capabilities ?: return
+        if (!relayBound || !relayPeerBound || relayRefused != 0) return
         if (n < RdptCrypto.OVERHEAD || (p[0].toInt() and 0xFF) != RdptCrypto.MAGIC ||
             ((p[1].toInt() and 0xFF) and 0x03) != RdptCrypto.TO_CLIENT ||
             ((p[1].toInt() and 0xFF) and 0x3C) != 0) return
         val opened = crypto.open(p, n) ?: return
         if (!replay.check(opened.counter)) return
-        val plain = opened.plain
-        val pktType = RdptWire.type(plain, plain.size) ?: return
-        val shard = when (pktType) {
-            RdptWire.PING, RdptWire.PONG -> { if (plain.size != RdptWire.COMMON_SIZE + 4) return; null }
-            RdptWire.SHARD -> RdptWire.decodeShard(plain, plain.size)?.takeIf { it.session == session } ?: return
-            RdptWire.WINDOW_PARITY -> RdptWire.decodeWindowParity(plain, plain.size)?.takeIf { it.session == session } ?: return
-            else -> return
-        }
         replay.accept(opened.counter)
-        when (pktType) {
-            RdptWire.PING -> if (plain.size == RdptWire.COMMON_SIZE + 4) { plain[3] = RdptWire.PONG.toByte(); send(plain, from) }
-            RdptWire.PONG -> if (plain.size == RdptWire.COMMON_SIZE + 4) {
-                val rtt = ((nowUs() - RdptWire.get(plain, 12, 4)) and 0xFFFFFFFFL) / 1000.0
-                val maxRtt = if (peer == null) 750.0 else 3000.0
-                if (rtt > maxRtt) return
-                if (peer == null) {
-                    peer = from
-                    relayBound = endpoint.bound
-                    relayPeerBound = endpoint.paired
-                    events.locked(pathKind())
+        val plain = opened.plain
+        val type = RdptWire.type(plain) ?: return
+        val packetSession = RdptWire.get(plain, 4, 4)
+        if (type == RdptWire.PING || type == RdptWire.PONG) {
+            if (packetSession != 0L) return
+            if (type == RdptWire.PING) {
+                plain[3] = RdptWire.PONG.toByte()
+                if (!send(plain, from)) return
+            } else if (!verifyPong(plain, from)) return
+        } else {
+            if (peer == null || packetSession != session) return
+            when (type) {
+                RdptWire.SHARD -> {
+                    val header = RdptWire.decodeShard(plain, idle = caps.idle) ?: return
+                    processShard(plain, header, caps)
                 }
-                rttMs = if (rttMs <= 0) maxOf(rtt, 0.001) else rttMs + 0.2 * (rtt - rttMs)
-                receiver.rttMs = rttMs
-            }
-            RdptWire.SHARD -> {
-                if (peer == null) return
-                val h = shard as RdptWire.ShardHeader
-                val arrivalUs = nowUs()
-                if (lastShardArrivalUs != 0L) {
-                    val interval = (arrivalUs - lastShardArrivalUs) / 1000.0
-                    val delta = kotlin.math.abs(interval - meanShardIntervalMs)
-                    meanShardIntervalMs += 0.1 * (interval - meanShardIntervalMs)
-                    jitterEwmaMs += 0.1 * (delta - jitterEwmaMs)
-                    receiver.jitterMs = jitterEwmaMs.toInt().coerceIn(0, 1000)
-                } else meanShardIntervalMs = 1.0
-                lastShardArrivalUs = arrivalUs
-                delay.arrival(nowMs(), h.captureMs)
-                queueMs = delay.value(); receiver.setQueueDelay(queueMs)
-                for (f in receiver.onPacket(nowUs(), plain, plain.size)) events.frame(f)
-                if (swfecEnabled) for (recoveredShard in fec.onShard(plain)) {
-                    fecRecovered++
-                    for (f in receiver.onPacket(nowUs(), recoveredShard, recoveredShard.size, countLoss = false)) events.frame(f)
+                RdptWire.BUNDLE -> {
+                    if (!caps.pack) return
+                    val bundle = RdptWire.decodeBundle(plain, idle = caps.idle) ?: return
+                    for (shard in bundle.shards) {
+                        val header = RdptWire.decodeShard(shard, idle = caps.idle) ?: return
+                        processShard(shard, header, caps)
+                    }
                 }
-            }
-            RdptWire.WINDOW_PARITY -> if (peer != null && swfecEnabled) for (recoveredShard in fec.onParity(plain)) {
-                fecRecovered++
-                for (f in receiver.onPacket(nowUs(), recoveredShard, recoveredShard.size, countLoss = false)) events.frame(f)
+                RdptWire.WINDOW_PARITY -> {
+                    if (!caps.swfec) return
+                    val parity = RdptWire.decodeWindowParity(plain, swrs = caps.swrs) ?: return
+                    processRecovered(fec.onValidatedParity(parity, caps.idle), caps)
+                }
+                else -> return
             }
         }
-        packets++; bytes += n + 48
+        packets++
+        bytes += n + 48
         lastHeardMs = nowMs()
+    }
+
+    private fun processShard(plain: ByteArray, h: RdptWire.ShardHeader, caps: RdptControl.Answer) {
+        val arrival = nowMs()
+        if (lastShardArrivalMs != 0L) {
+            val transit = (arrival - lastShardArrivalMs) - (h.captureMs - lastCaptureMs).toInt()
+            jitterEwmaMs += (kotlin.math.abs(transit) - jitterEwmaMs) / 16.0
+            receiver.jitterMs = jitterEwmaMs.toInt()
+        }
+        lastShardArrivalMs = arrival
+        lastCaptureMs = h.captureMs
+        delay.arrival(arrival, h.captureMs)
+        queueMs = delay.value()
+        receiver.setQueueDelay(queueMs)
+        dispatch(plain, h, caps, recovered = false)
+        if (caps.swfec) processRecovered(fec.onShard(plain, idle = caps.idle), caps)
+    }
+
+    private fun processRecovered(packets: List<ByteArray>, caps: RdptControl.Answer) {
+        for (packet in packets) {
+            val h = RdptWire.decodeShard(packet, idle = caps.idle) ?: continue
+            fecRecovered++
+            dispatch(packet, h, caps, recovered = true)
+        }
+    }
+
+    private fun dispatch(plain: ByteArray, h: RdptWire.ShardHeader, caps: RdptControl.Answer, recovered: Boolean) {
+        if (caps.idle) synchronized(idleState) {
+            idleState.observe(h.frame)
+            if (idle && !idleState.isIdle()) updateIdle(nowMs())
+        }
+        for (frame in receiver.onPacket(nowUs(), plain, countLoss = !recovered)) events.frame(frame)
     }
 }

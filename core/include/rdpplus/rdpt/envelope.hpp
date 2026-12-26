@@ -12,6 +12,9 @@ namespace rdpplus::rdpt {
 // The counter never repeats for one key and direction, and the receiver rejects replays.
 constexpr uint8_t envelope_magic = 0xD7;
 constexpr size_t envelope_header = 10, envelope_tag = 16, envelope_overhead = envelope_header + envelope_tag;
+constexpr size_t max_udp_payload = 1232;
+constexpr size_t max_plaintext = max_udp_payload - envelope_overhead;
+static_assert(envelope_overhead == 26 && max_plaintext == 1206);
 constexpr uint8_t to_client = 1, to_host = 2;
 
 struct EnvelopeHeader { uint8_t direction; uint64_t counter; uint8_t priority = 0; };
@@ -28,7 +31,7 @@ inline std::array<uint8_t, 12> envelope_nonce(uint8_t direction, uint64_t counte
   return n;
 }
 inline std::optional<EnvelopeHeader> decode_envelope_head(const uint8_t* p, size_t n) {
-  if (n < envelope_overhead) return std::nullopt;
+  if (!p || n < envelope_overhead || n > max_udp_payload) return std::nullopt;
   const uint8_t direction = p[1] & 3;
   if (p[0] != envelope_magic || (p[1] & 0x3c) != 0 || (direction != to_client && direction != to_host)) return std::nullopt;
   uint64_t c = 0;
@@ -50,7 +53,7 @@ class ReplayWindow {
     if (!any_) { any_ = true; top_ = c; bits_.fill(0); set(c); return; }
     if (c > top_) {
       if (c - top_ >= size) bits_.fill(0);
-      else for (uint64_t i = top_ + 1; i <= c; ++i) clear(i);
+      else for (uint64_t i = top_; i < c; ++i) clear(i + 1);
       top_ = c;
     }
     set(c);
@@ -89,6 +92,8 @@ class Aead {
   Aead& operator=(const Aead&) = delete;
   bool ok() const { return key_ != nullptr; }
   std::vector<uint8_t> seal(uint8_t direction, uint64_t counter, const uint8_t* p, size_t n, uint8_t priority = 0) {
+    if (!p || !n || n > max_plaintext || priority > 3 ||
+        (direction != to_client && direction != to_host)) return {};
     std::vector<uint8_t> out(envelope_overhead + n);
     auto head = envelope_head(direction, counter, priority);
     std::memcpy(out.data(), head.data(), head.size());

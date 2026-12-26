@@ -25,6 +25,7 @@ inline void encode_parity(const std::vector<const uint8_t*>& data, size_t len, i
 // `shards[index]` is null when that shard did not arrive (size up to max_shards). On success
 // every data shard 0..k-1 is in `data` (`len` bytes each). Fails only with fewer than k shards.
 inline bool recover(int k, size_t len, const std::vector<const uint8_t*>& shards, std::vector<std::vector<uint8_t>>& data) {
+  if (k <= 0 || k > max_shards || !len || shards.size() > size_t(max_shards)) return false;
   data.assign(size_t(k), {});
   std::vector<int> missing;
   for (int i = 0; i < k; ++i) {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -8,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"golang.org/x/crypto/bcrypt"
 	"math/big"
 	"net"
 	"net/http"
@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 type accountRecord struct {
@@ -31,13 +33,48 @@ type loginRecord struct {
 type deviceRecord struct {
 	ID, Name, Owner, Secret string
 	Revision                int64
+	GrantRevision           int64 `json:"grantRevision,omitempty"`
 	LastSeen                int64
+	HostCredentialHash      string `json:"hostCredentialHash,omitempty"`
+	HostEnabled             bool   `json:"hostEnabled,omitempty"`
 }
+
+func (d *deviceRecord) rotateGrants() {
+	d.GrantRevision++
+	// Legacy publishers learn that they must rebind via Revision. An
+	// enrolled host instead renews its revoked room with the same enrollment.
+	if !d.HostEnabled {
+		d.Revision++
+	}
+}
+
 type devicePresence struct {
+	instance                         *publicRoom
 	Box, GuestBox, Salt, Proof, Room string
 	Until, CodeUntil                 int64
 	Used                             bool
 }
+
+// An expired room ID can be registered again. Presence and tickets must
+// belong to the published instance, not a later use of its name.
+func (p *devicePresence) liveRoom(h *publicHub, d *deviceRecord, now int64) *publicRoom {
+	if p == nil || d == nil || p.Until <= now {
+		return nil
+	}
+	room := h.lookup(p.Room)
+	if room == nil || (p.instance != nil && p.instance != room) {
+		return nil
+	}
+	if room.authVersion >= 2 {
+		if !d.HostEnabled || room.device != d.ID || room.revision != d.Revision {
+			return nil
+		}
+	} else if d.HostEnabled {
+		return nil
+	}
+	return room
+}
+
 type grantRecord struct {
 	ID, Device, Label, Secret, Key string
 	Expires                        int64
@@ -59,9 +96,71 @@ type registry struct {
 	disk       registryDisk
 	online     map[string]*devicePresence
 	grantBoxes map[string]string
+	grantBytes int
 	limits     map[string]attemptWindow
 	path       string
+	admissions map[string]*admissionRecord
 }
+
+// Leave headroom under MemoryMax=256M for the registry, SDP, TURN and UDP
+// buffers. Count actual retained ciphertext, including replacement deltas.
+const maxGrantBoxBytes = 16 << 20
+
+func (r *registry) dropGrantBoxLocked(id string) {
+	r.grantBytes -= len(r.grantBoxes[id])
+	delete(r.grantBoxes, id)
+}
+
+func (r *registry) sweepGrantBoxesLocked(now int64) {
+	for id := range r.grantBoxes {
+		g := r.disk.Grants[id]
+		if g == nil || g.Expires <= now || r.online[g.Device] == nil || r.online[g.Device].Until <= now {
+			r.dropGrantBoxLocked(id)
+		}
+	}
+}
+
+func (r *registry) publishBoxesLocked(device string, boxes map[string]string, rotate bool, now int64) bool {
+	// Preflight the whole publication before replacing any working payload.
+	total := r.grantBytes
+	if rotate {
+		for id := range r.grantBoxes {
+			if g := r.disk.Grants[id]; g != nil && g.Device == device {
+				total -= len(r.grantBoxes[id])
+			}
+		}
+	}
+	for id, box := range boxes {
+		if g := r.disk.Grants[id]; g != nil && g.Device == device && g.Expires > now && len(box) <= 8192 {
+			total += len(box)
+			if !rotate {
+				total -= len(r.grantBoxes[id])
+			}
+		} else {
+			delete(boxes, id)
+		}
+	}
+	if total > maxGrantBoxBytes {
+		return false
+	}
+	if rotate {
+		r.clearDeviceBoxesLocked(device)
+	}
+	for id, box := range boxes {
+		r.grantBoxes[id] = box
+	}
+	r.grantBytes = total
+	return true
+}
+
+func (r *registry) clearDeviceBoxesLocked(device string) {
+	for id := range r.grantBoxes {
+		if g := r.disk.Grants[id]; g != nil && g.Device == device {
+			r.dropGrantBoxLocked(id)
+		}
+	}
+}
+
 type registryRequest struct {
 	Action      string            `json:"action"`
 	Username    string            `json:"username"`
@@ -83,10 +182,12 @@ type registryRequest struct {
 	Remember    bool              `json:"remember"`
 	GrantBoxes  map[string]string `json:"grantBoxes"`
 	Recent      *viewerRecent     `json:"recent,omitempty"`
+	SessionID   string            `json:"sessionId,omitempty"`
+	AuthVersion int               `json:"authVersion,omitempty"`
 }
 
 func loadRegistry(path string) (*registry, error) {
-	r := &registry{path: path, online: map[string]*devicePresence{}, grantBoxes: map[string]string{}, limits: map[string]attemptWindow{}, disk: registryDisk{Accounts: map[string]accountRecord{}, Logins: map[string]loginRecord{}, Devices: map[string]*deviceRecord{}, Grants: map[string]*grantRecord{}}}
+	r := &registry{path: path, online: map[string]*devicePresence{}, grantBoxes: map[string]string{}, limits: map[string]attemptWindow{}, admissions: map[string]*admissionRecord{}, disk: registryDisk{Accounts: map[string]accountRecord{}, Logins: map[string]loginRecord{}, Devices: map[string]*deviceRecord{}, Grants: map[string]*grantRecord{}}}
 	b, e := os.ReadFile(path)
 	if e != nil && !os.IsNotExist(e) {
 		return nil, e
@@ -160,6 +261,41 @@ func digits(n int) string {
 	}
 	return fmt.Sprintf("%0*d", n, v)
 }
+
+// Rate-limit and snapshot before bcrypt. The handler compares the snapshot
+// again under the commit lock, before taking any rollback state.
+func (r *registry) authenticate(in registryRequest, ip string) (string, accountRecord, int, string) {
+	name := strings.ToLower(strings.TrimSpace(in.Username))
+	r.mu.Lock()
+	limited := r.limited("auth:"+ip, 10)
+	a, exists := r.disk.Accounts[name]
+	a.Password = bytes.Clone(a.Password)
+	full := len(r.disk.Accounts) >= 1000
+	r.mu.Unlock()
+	if limited {
+		return name, a, 429, "尝试过于频繁，请稍后重试"
+	}
+	if !usernamePattern.MatchString(name) || len(in.Password) != 64 {
+		return name, a, 400, "账号或密码格式不正确"
+	}
+	if in.Action == "register" {
+		if exists {
+			return name, a, 409, "账号已存在"
+		}
+		if full || len(in.Salt) != 64 {
+			return name, a, 400, "无法注册"
+		}
+		hash, err := bcrypt.GenerateFromPassword([]byte(in.Password), 12)
+		if err != nil {
+			return name, a, 500, "注册失败"
+		}
+		a = accountRecord{Salt: in.Salt, Password: hash}
+	} else if !exists || bcrypt.CompareHashAndPassword(a.Password, []byte(in.Password)) != nil {
+		return name, a, 401, "账号或密码不正确"
+	}
+	return name, a, 0, ""
+}
+
 func (r *registry) handler(h *publicHub) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
 		if q.Method != "POST" || q.URL.Path != "/v2/action" {
@@ -171,25 +307,53 @@ func (r *registry) handler(h *publicHub) http.Handler {
 			http.Error(w, "请求格式不正确", 400)
 			return
 		}
-		token := strings.TrimPrefix(q.Header.Get("Authorization"), "Bearer ")
-		ip, _, _ := net.SplitHostPort(q.RemoteAddr)
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		w.Header().Set("Cache-Control", "no-store")
-		// Roll back durable mutations if the atomic file replacement fails.
-		var before registryDisk
-		switch in.Action {
-		case "register", "login", "logout", "bind", "resolve", "grant-connect", "revoke", "revoke-all", "grant-revoke", "delete-device", "rename-device":
-			b, _ := json.Marshal(r.disk)
-			json.Unmarshal(b, &before)
+		if r.handleUnattendedAction(h, w, q, in) {
+			return
 		}
-		fail := func(code int, text string) { http.Error(w, text, code) }
-		reply := func(v any) { w.Header().Set("Content-Type", "application/json"); json.NewEncoder(w).Encode(v) }
-		persist := func() bool {
+		token, bearer := strings.CutPrefix(q.Header.Get("Authorization"), "Bearer ")
+		if !bearer {
+			token = ""
+		}
+		hostAuth := (in.Action == "publish" || in.Action == "device-state") && in.AuthVersion == 2 && r.verifyHostCredential(in.Device, token, in.Revision)
+		ip, _, _ := net.SplitHostPort(q.RemoteAddr)
+		w.Header().Set("Cache-Control", "no-store")
+		var name string
+		var account accountRecord
+		if in.Action == "register" || in.Action == "login" {
+			var status int
+			var message string
+			name, account, status, message = r.authenticate(in, ip)
+			if status != 0 {
+				http.Error(w, message, status)
+				return
+			}
+		}
+
+		// Only immutable values and newly built response objects leave this
+		// critical section. No encoder or peer write holds the registry lock.
+		var result any
+		var issued string
+		var status int
+		var message string
+		fail := func(code int, text string) { status, message = code, text }
+		reply := func(v any) { result = v }
+		r.mu.Lock()
+		defer func() {
+			if status != 0 && issued != "" {
+				delete(r.admissions, tokenHash(issued))
+			}
+			r.mu.Unlock()
+			if status != 0 {
+				http.Error(w, message, status)
+			} else if result != nil {
+				writeRegistryJSON(w, result)
+			}
+		}()
+		// Keep rollback local to the records being changed. Cloning the
+		// entire store on every request can exceed the service memory limit.
+		persist := func(rollback func()) bool {
 			if e := r.save(); e != nil {
-				if before.Accounts != nil {
-					r.disk = before
-				}
+				rollback()
 				fail(500, "保存失败，请重试")
 				return false
 			}
@@ -211,49 +375,51 @@ func (r *registry) handler(h *publicHub) http.Handler {
 			}
 			reply(map[string]string{"salt": a.Salt})
 		case "register", "login":
-			if r.limited("auth:"+ip, 10) {
-				fail(429, "尝试过于频繁，请稍后重试")
-				return
-			}
-			name := strings.ToLower(strings.TrimSpace(in.Username))
-			if !usernamePattern.MatchString(name) || len(in.Password) != 64 {
-				fail(400, "账号或密码格式不正确")
-				return
-			}
-			a, exists := r.disk.Accounts[name]
+			current, exists := r.disk.Accounts[name]
 			if in.Action == "register" {
 				if exists {
 					fail(409, "账号已存在")
 					return
 				}
-				if len(r.disk.Accounts) >= 1000 || len(in.Salt) != 64 {
+				if len(r.disk.Accounts) >= 1000 {
 					fail(400, "无法注册")
 					return
 				}
-				hash, e := bcrypt.GenerateFromPassword([]byte(in.Password), 12)
-				if e != nil {
-					fail(500, "注册失败")
-					return
-				}
-				a = accountRecord{Salt: in.Salt, Password: hash}
-				r.disk.Accounts[name] = a
-			} else if !exists || bcrypt.CompareHashAndPassword(a.Password, []byte(in.Password)) != nil {
+				r.disk.Accounts[name] = account
+			} else if !exists || current.Salt != account.Salt || !bytes.Equal(current.Password, account.Password) {
 				fail(401, "账号或密码不正确")
 				return
 			}
+			expired := map[string]loginRecord{}
 			for k, v := range r.disk.Logins {
-				if v.Expires < now {
+				if v.Expires <= now {
+					expired[k] = v
 					delete(r.disk.Logins, k)
 				}
 			}
 			session := secret()
 			r.disk.Logins[tokenHash(session)] = loginRecord{User: name, Expires: now + 30*86400}
-			if persist() {
+			if persist(func() {
+				delete(r.disk.Logins, tokenHash(session))
+				for k, v := range expired {
+					r.disk.Logins[k] = v
+				}
+				if in.Action == "register" {
+					delete(r.disk.Accounts, name)
+				}
+			}) {
 				reply(map[string]string{"token": session, "username": name})
 			}
 		case "logout":
-			delete(r.disk.Logins, tokenHash(token))
-			if persist() {
+			id := tokenHash(token)
+			login, exists := r.disk.Logins[id]
+			delete(r.disk.Logins, id)
+			if persist(func() {
+				if exists {
+					r.disk.Logins[id] = login
+				}
+			}) {
+				r.sweepAdmissionsLocked(h, time.Now())
 				reply(map[string]bool{"ok": true})
 			}
 		case "bind":
@@ -275,9 +441,10 @@ func (r *registry) handler(h *publicHub) http.Handler {
 					fail(403, "设备已绑定其他账号")
 					return
 				}
+				before := *d
 				d.Owner = user
 				d.Name = in.Name
-				if persist() {
+				if persist(func() { *d = before }) {
 					reply(map[string]any{"device": d.ID, "deviceToken": in.DeviceToken, "revision": d.Revision})
 				}
 				return
@@ -292,12 +459,12 @@ func (r *registry) handler(h *publicHub) http.Handler {
 			}
 			key := secret()
 			r.disk.Devices[id] = &deviceRecord{ID: id, Name: in.Name, Owner: user, Secret: tokenHash(key)}
-			if persist() {
+			if persist(func() { delete(r.disk.Devices, id) }) {
 				reply(map[string]any{"device": id, "deviceToken": key, "revision": 0})
 			}
 		case "publish", "device-state":
 			d := r.disk.Devices[in.Device]
-			if d == nil || !equalSecret(d.Secret, tokenHash(token)) {
+			if d == nil || token == "" || (!equalSecret(d.Secret, tokenHash(token)) && !(hostAuth && r.hostRegistrationCurrentLocked(in.Device, in.Revision))) {
 				fail(403, "设备授权已失效")
 				return
 			}
@@ -310,37 +477,53 @@ func (r *registry) handler(h *publicHub) http.Handler {
 					fail(400, "设备状态不正确")
 					return
 				}
-				if h.lookup(in.Room) == nil {
+				room := h.lookup(in.Room)
+				if room == nil {
 					fail(409, "共享会话已失效")
+					return
+				}
+				// Neither a legacy room nor another device's room may become
+				// the published presence for a protected host.
+				if room.authVersion >= 2 {
+					if in.AuthVersion != 2 || room.device != d.ID || room.revision != d.Revision || !d.HostEnabled || in.Box == "" {
+						fail(403, "无人值守授权不匹配")
+						return
+					}
+				} else if d.HostEnabled || in.AuthVersion >= 2 {
+					fail(403, "需要受保护的共享会话")
 					return
 				}
 				used := false
 				// Client wall clocks may be ahead or behind. The server owns the
 				// ten-minute lifetime; publishing the same proof must never renew it.
 				codeUntil := now + 600
-				if old := r.online[d.ID]; old == nil || old.Room != in.Room {
-					for id, g := range r.disk.Grants {
-						if g.Device == d.ID {
-							delete(r.grantBoxes, id)
+				old := r.online[d.ID]
+				rotate := old == nil || old.instance != room
+				if !r.publishBoxesLocked(d.ID, in.GrantBoxes, rotate, now) {
+					fail(http.StatusServiceUnavailable, "授权存储容量不足，请稍后重试")
+					return
+				}
+				if rotate && old != nil {
+					r.revokeAdmissionsLocked(d.ID)
+					if old.instance != nil && old.instance.device == d.ID {
+						h.mu.Lock()
+						if h.rooms[old.Room] == old.instance {
+							h.revokeRoomLocked(old.Room)
 						}
+						h.mu.Unlock()
 					}
 				}
-				if old := r.online[d.ID]; old != nil && old.Proof == in.Proof && old.Salt == in.Salt {
+				if old != nil && old.Proof == in.Proof && old.Salt == in.Salt {
 					used = old.Used
 					codeUntil = old.CodeUntil
 				}
-				r.online[d.ID] = &devicePresence{Box: in.Box, GuestBox: in.GuestBox, Salt: in.Salt, Proof: in.Proof, Room: in.Room, Until: now + 30, CodeUntil: codeUntil, Used: used}
+				r.online[d.ID] = &devicePresence{instance: room, Box: in.Box, GuestBox: in.GuestBox, Salt: in.Salt, Proof: in.Proof, Room: in.Room, Until: now + 30, CodeUntil: codeUntil, Used: used}
 				// Last online is presentation-only and persists additively. Write at
 				// most every five minutes so heartbeats do not rewrite the store.
 				previousSeen := d.LastSeen
 				d.LastSeen = now
 				if previousSeen == 0 || now-previousSeen > 300 {
 					_ = r.save()
-				}
-				for id, box := range in.GrantBoxes {
-					if g := r.disk.Grants[id]; g != nil && g.Device == d.ID && len(box) <= 8192 {
-						r.grantBoxes[id] = box
-					}
 				}
 			}
 			grants := []map[string]string{}
@@ -363,12 +546,13 @@ func (r *registry) handler(h *publicHub) http.Handler {
 			for _, d := range r.disk.Devices {
 				if d.Owner == user {
 					p := r.online[d.ID]
-					online := p != nil && p.Until > now && h.lookup(p.Room) != nil
+					room := p.liveRoom(h, d, now)
+					online := room != nil
 					box := ""
-					if online {
+					if online && room.authVersion < 2 && !d.HostEnabled {
 						box = p.Box
 					}
-					devices = append(devices, map[string]any{"id": d.ID, "name": d.Name, "online": online, "box": box, "lastSeen": lastSeenOf(d, r.online[d.ID])})
+					devices = append(devices, map[string]any{"id": d.ID, "name": d.Name, "online": online, "box": box, "revision": d.Revision, "lastSeen": lastSeenOf(d, r.online[d.ID])})
 				}
 			}
 			reply(map[string]any{"devices": devices})
@@ -386,15 +570,24 @@ func (r *registry) handler(h *publicHub) http.Handler {
 				fail(403, "没有管理权限")
 				return
 			}
+			removed := map[string]*grantRecord{}
 			for id, g := range r.disk.Grants {
 				if g.Device == d.ID {
+					removed[id] = g
 					delete(r.disk.Grants, id)
-					delete(r.grantBoxes, id)
 				}
 			}
 			delete(r.disk.Devices, d.ID)
-			if !persist() {
+			if !persist(func() {
+				r.disk.Devices[d.ID] = d
+				for id, g := range removed {
+					r.disk.Grants[id] = g
+				}
+			}) {
 				return
+			}
+			for id := range removed {
+				r.dropGrantBoxLocked(id)
 			}
 			r.invalidateDevice(h, d.ID)
 			reply(map[string]any{"ok": true, "deleted": d.ID})
@@ -417,8 +610,9 @@ func (r *registry) handler(h *publicHub) http.Handler {
 				fail(403, "没有管理权限")
 				return
 			}
+			previous := d.Name
 			d.Name = name
-			if persist() {
+			if persist(func() { d.Name = previous }) {
 				reply(map[string]any{"ok": true, "device": d.ID, "name": d.Name})
 			}
 		case "resolve":
@@ -428,7 +622,8 @@ func (r *registry) handler(h *publicHub) http.Handler {
 			}
 			d := r.disk.Devices[in.Device]
 			p := r.online[in.Device]
-			if d == nil || p == nil || p.Until <= now || h.lookup(p.Room) == nil {
+			room := p.liveRoom(h, d, now)
+			if room == nil {
 				fail(404, "设备当前不在线")
 				return
 			}
@@ -436,12 +631,22 @@ func (r *registry) handler(h *publicHub) http.Handler {
 				fail(401, "验证码不正确或已失效")
 				return
 			}
-			out := map[string]any{"box": p.GuestBox, "salt": p.Salt, "name": d.Name}
+			out := map[string]any{"box": p.GuestBox, "salt": p.Salt, "name": d.Name, "revision": d.Revision}
+			if room.authVersion >= 2 {
+				ticket, expires, issueErr := r.issueAdmissionLocked(d.ID, p.Room, d.Revision, "guest", ip)
+				if issueErr != nil {
+					fail(500, "无法创建连接准入")
+					return
+				}
+				issued = ticket
+				out["accessTicket"], out["expiresAt"], out["ice"] = ticket, expires, h.iceConfigFor(p.Room, "client", true)
+			}
 			if in.Remember {
 				count := 0
+				expired := map[string]*grantRecord{}
 				for id, g := range r.disk.Grants {
 					if g.Expires <= now {
-						delete(r.disk.Grants, id)
+						expired[id] = g
 						continue
 					}
 					if g.Device == d.ID {
@@ -468,8 +673,19 @@ func (r *registry) handler(h *publicHub) http.Handler {
 				out["grant"] = id
 				out["grantToken"] = auth
 				out["grantKey"] = key
-				if !persist() {
+				for k := range expired {
+					delete(r.disk.Grants, k)
+				}
+				if !persist(func() {
+					delete(r.disk.Grants, id)
+					for k, g := range expired {
+						r.disk.Grants[k] = g
+					}
+				}) {
 					return
+				}
+				for k := range expired {
+					r.dropGrantBoxLocked(k)
 				}
 			}
 			p.Used = true
@@ -486,7 +702,7 @@ func (r *registry) handler(h *publicHub) http.Handler {
 				return
 			}
 			p := r.online[g.Device]
-			online := p != nil && p.Until > now && h.lookup(p.Room) != nil
+			online := p.liveRoom(h, d, now) != nil
 			reply(map[string]any{"id": d.ID, "name": d.Name, "online": online, "expires": g.Expires, "lastConnected": g.LastConnected})
 		case "grant-connect":
 			g := r.disk.Grants[in.Grant]
@@ -495,11 +711,18 @@ func (r *registry) handler(h *publicHub) http.Handler {
 				return
 			}
 			if g.Expires <= now {
+				r.dropGrantBoxLocked(g.ID)
 				fail(410, "授权已过期，请重新输入验证码连接")
 				return
 			}
+			d := r.disk.Devices[g.Device]
+			if d == nil {
+				fail(404, "设备不存在")
+				return
+			}
 			p := r.online[g.Device]
-			if p == nil || p.Until <= now || h.lookup(p.Room) == nil {
+			room := p.liveRoom(h, d, now)
+			if room == nil {
 				fail(404, "设备当前不在线")
 				return
 			}
@@ -508,9 +731,20 @@ func (r *registry) handler(h *publicHub) http.Handler {
 				fail(409, "设备正在更新授权，请稍后重试")
 				return
 			}
+			out := map[string]any{"box": box, "name": r.disk.Devices[g.Device].Name, "revision": d.Revision}
+			if room.authVersion >= 2 {
+				ticket, expires, issueErr := r.issueAdmissionLocked(d.ID, p.Room, d.Revision, "grant", g.ID)
+				if issueErr != nil {
+					fail(500, "无法创建连接准入")
+					return
+				}
+				issued = ticket
+				out["accessTicket"], out["expiresAt"], out["ice"] = ticket, expires, h.iceConfigFor(p.Room, "client", true)
+			}
+			previous := g.LastConnected
 			g.LastConnected = now
-			if persist() {
-				reply(map[string]string{"box": box, "name": r.disk.Devices[g.Device].Name})
+			if persist(func() { g.LastConnected = previous }) {
+				reply(out)
 			}
 		case "grant-revoke":
 			// The capability belongs to one saved authorization. A login, device ID,
@@ -521,13 +755,14 @@ func (r *registry) handler(h *publicHub) http.Handler {
 				return
 			}
 			d := r.disk.Devices[g.Device]
-			delete(r.disk.Grants, g.ID)
-			d.Revision++
-			if !persist() {
+			if d == nil {
+				fail(404, "设备不存在")
 				return
 			}
-			delete(r.grantBoxes, g.ID)
-			r.invalidateDevice(h, d.ID)
+			if err := r.revokeGrantsLocked(h, d, g.ID); err != nil {
+				fail(500, "保存失败，请重试")
+				return
+			}
 			reply(map[string]bool{"ok": true})
 		case "grants", "revoke", "revoke-all":
 			d := r.disk.Devices[in.Device]
@@ -550,21 +785,14 @@ func (r *registry) handler(h *publicHub) http.Handler {
 				fail(404, "授权不存在")
 				return
 			}
-			removed := []string{}
-			for id, grant := range r.disk.Grants {
-				if grant.Device == d.ID && (in.Action == "revoke-all" || id == in.Grant) {
-					delete(r.disk.Grants, id)
-					removed = append(removed, id)
-				}
+			target := in.Grant
+			if in.Action == "revoke-all" {
+				target = ""
 			}
-			d.Revision++
-			if !persist() {
+			if err := r.revokeGrantsLocked(h, d, target); err != nil {
+				fail(500, "保存失败，请重试")
 				return
 			}
-			for _, id := range removed {
-				delete(r.grantBoxes, id)
-			}
-			r.invalidateDevice(h, d.ID)
 			reply(map[string]bool{"ok": true})
 		default:
 			fail(404, "未知操作")
@@ -572,14 +800,48 @@ func (r *registry) handler(h *publicHub) http.Handler {
 	})
 }
 
-// Called under registry.mu, after durable revocation. The existing revision
-// protocol makes the host rotate its room and drop the active session.
+// An empty target revokes all saved grants for this device.
+func (r *registry) revokeGrantsLocked(h *publicHub, d *deviceRecord, target string) error {
+	before := *d
+	removed := map[string]*grantRecord{}
+	for id, g := range r.disk.Grants {
+		if g.Device == d.ID && (target == "" || target == id) {
+			removed[id] = g
+			delete(r.disk.Grants, id)
+		}
+	}
+	d.rotateGrants()
+	if err := r.save(); err != nil {
+		*d = before
+		for id, g := range removed {
+			r.disk.Grants[id] = g
+		}
+		return err
+	}
+	for id := range removed {
+		r.dropGrantBoxLocked(id)
+	}
+	r.invalidateDevice(h, d.ID)
+	return nil
+}
+
+// Called under registry.mu, after durable revocation.
 func (r *registry) invalidateDevice(h *publicHub, id string) {
+	r.revokeAdmissionsLocked(id)
+	r.clearDeviceBoxesLocked(id)
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	if p := r.online[id]; p != nil {
-		h.mu.Lock()
-		delete(h.rooms, p.Room)
-		h.mu.Unlock()
+		if p.instance == nil || p.instance == h.rooms[p.Room] {
+			h.revokeRoomLocked(p.Room)
+		}
 		delete(r.online, id)
+	}
+	// Include hosts between registration and their first heartbeat.
+	for roomID, room := range h.rooms {
+		if room.device == id {
+			h.revokeRoomLocked(roomID)
+		}
 	}
 }
 

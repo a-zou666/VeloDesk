@@ -1,4 +1,5 @@
 #pragma once
+#include "desktop_activity.hpp"
 // Media Foundation H.264 encoder for RDPT when NVENC is unavailable: prefers hardware MFTs (Intel QSV / AMD AMF)
 // and falls back cleanly to CPU-bounded CMSH264EncoderMFT software encoding.
 #include <mfapi.h>
@@ -12,6 +13,7 @@
 #include <d3d10.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
+#include <wrl/implements.h>
 #include "nvenc_encoder.hpp"
 #include "rtc_base/time_utils.h"
 #include <algorithm>
@@ -52,6 +54,9 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   ~MfH264Encoder() override { Release(); }
 
   bool is_software() const { return !hardware_; }
+  bool device_removed() const {
+    return device_lost_ || (d3d_dev_ && d3d_device_lost(d3d_dev_->GetDeviceRemovedReason()));
+  }
   bool fell_back_to_software() const { return fell_back_to_software_; }
   void set_publish_network_stats(bool enabled) { publish_network_stats_ = enabled; }
   const char* encoder_mode_label() const { return hardware_ ? "mf_hw" : "mf_sw"; }
@@ -165,12 +170,19 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     fell_back_to_software_ = false;
     const char* pref = std::getenv("RDPPLUS_RDPT_ENCODER");
     const bool force_sw = force_software_ || (pref && std::string(pref) == "software");
-    if (!force_sw && init_hardware()) {
-      return 0;
+    device_lost_ = false;
+    if (!force_sw) {
+      if (init_hardware()) return 0;
+      // A present MFT that rejects our types or configuration is an error.
+      // Do not silently conceal it by switching encoders.
+      if (device_removed() || !no_hardware_mft_) {
+        std::cerr << "RDPT_ENCODER hardware_init_failed device_removed=" << device_removed() << '\n';
+        return WEBRTC_VIDEO_CODEC_ERROR;
+      }
     }
     reset_transform_state();
     if (init_software()) {
-      fell_back_to_software_ = !force_sw && hardware_available();
+      fell_back_to_software_ = !force_sw;
       return 0;
     }
     Release();
@@ -210,19 +222,23 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
 
     if (progress_.stalled(webrtc::TimeMicros())) {
       std::cout << "RDPT_ENCODER output_stalled hardware=" << hardware_ << '\n';
-      return hardware_ ? WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE : WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
+      return WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
     }
     if (is_async_) {
       const int32_t rc = wait_for_async_input(50);
       if (rc != WEBRTC_VIDEO_CODEC_OK) return rc;
     }
 
-    if (pending_key_ && FAILED(set_u32(CODECAPI_AVEncVideoForceKeyFrame, 1))) {
-      return hardware_ ? WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE : WEBRTC_VIDEO_CODEC_ERROR;
+    Microsoft::WRL::ComPtr<IMFSample> sample;
+    if (dxgi_mgr_) {
+      const auto rc = build_dxgi_sample(i420.get(), sample);
+      if (rc != WEBRTC_VIDEO_CODEC_OK) return rc;
+    } else {
+      sample = build_input_sample(i420.get());
+      if (!sample) return WEBRTC_VIDEO_CODEC_ERROR;
     }
-
-    Microsoft::WRL::ComPtr<IMFSample> sample = build_input_sample(i420.get());
-    if (!sample) return WEBRTC_VIDEO_CODEC_ERROR;
+    if (pending_key_ && failed(set_u32(CODECAPI_AVEncVideoForceKeyFrame, 1)))
+      return WEBRTC_VIDEO_CODEC_ERROR;
 
     const LONGLONG dur = 10000000LL / LONGLONG(std::max(1u, init_fps_));
     if (sample_time_ > std::numeric_limits<LONGLONG>::max() - dur) {
@@ -234,22 +250,21 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     sample->SetSampleTime(ts);
     sample->SetSampleDuration(dur);
 
-    pending_meta_.push_back({ts, {frame.rtp_timestamp(), frame.timestamp_us() / 1000, frame.ntp_time_ms(), frame.rotation()}});
-    while (pending_meta_.size() > 128) pending_meta_.pop_front();
+    pending_meta_.push_back({ts, {frame.rtp_timestamp(), frame.timestamp_us() / 1000, frame.ntp_time_ms(), frame.rotation(), webrtc::TimeMicros(), input_submission_}});
+    if (pending_meta_.size() > 128) return WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
 
-    if (FAILED(transform_->ProcessInput(in_id_, sample.Get(), 0))) {
+    const auto input_hr = transform_->ProcessInput(in_id_, sample.Get(), 0);
+    if (failed(input_hr)) {
       if (!pending_meta_.empty() && pending_meta_.back().first == ts) pending_meta_.pop_back();
-      return hardware_ ? WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE : WEBRTC_VIDEO_CODEC_ERROR;
+      return input_hr == MF_E_NOTACCEPTING ? WEBRTC_VIDEO_CODEC_NO_OUTPUT : WEBRTC_VIDEO_CODEC_ERROR;
     }
     pending_key_ = false;
     first_ = false;
     if (is_async_) {
       if (need_input_ > 0) --need_input_;
-      wait_for_async_output(3);
+      if (!wait_for_async_output(3)) return WEBRTC_VIDEO_CODEC_ERROR;
     }
-    const int32_t rc = drain_output();
-    if (rc != WEBRTC_VIDEO_CODEC_OK && hardware_) return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
-    return rc;
+    return drain_output();
   }
 
   void SetRates(const RateControlParameters& rates) override {
@@ -292,17 +307,47 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     return info;
   }
 
+  void set_submission(rdpt_host_detail::FrameSubmission frame) { input_submission_ = frame; }
+  const auto& output_submission() const { return output_submission_; }
+  bool awaiting_output() const { return !pending_meta_.empty(); }
   bool is_async() const { return is_async_; }
   int32_t poll() {
     if (!transform_ || !callback_) return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
-    if (paused_ || !is_async_) return WEBRTC_VIDEO_CODEC_OK;
-    wait_for_async_output(0);
+    if (paused_) return WEBRTC_VIDEO_CODEC_OK;
+    // A static screen may have no further Encode calls to detect a stalled MFT.
+    if (!pending_meta_.empty() && webrtc::TimeMicros() - pending_meta_.front().second.submitted_us > 1000000) {
+      std::cerr << "RDPT_ENCODER stalled_output generation=" << pending_meta_.front().second.submission.generation << '\n';
+      return WEBRTC_VIDEO_CODEC_ENCODER_FAILURE;
+    }
+    if (!is_async_) return WEBRTC_VIDEO_CODEC_OK;
     return drain_output();
   }
 
  private:
+  bool failed(HRESULT hr) {
+    if (d3d_device_lost(hr)) device_lost_ = true;
+    return FAILED(hr);
+  }
+
+  // SetAllocator holds this object until the last MFT reference is released.
+  // The callback owns only its own texture, never the encoder or a slot index
+  // that a replacement transform might already have reused.
+  class InputSlot final : public Microsoft::WRL::RuntimeClass<
+      Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IMFAsyncCallback> {
+   public:
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    std::atomic<bool> busy{false};
+    HRESULT STDMETHODCALLTYPE GetParameters(DWORD*, DWORD*) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Invoke(IMFAsyncResult*) override {
+      busy.store(false, std::memory_order_release);
+      return S_OK;
+    }
+  };
+
+  bool device_lost_ = false, no_hardware_mft_ = false;
   bool max_qp_update_disabled_ = false;
-  struct FrameMeta { uint32_t rtp_ts; int64_t capture_ms; int64_t ntp_ms; webrtc::VideoRotation rotation; };
+  struct FrameMeta { uint32_t rtp_ts; int64_t capture_ms; int64_t ntp_ms; webrtc::VideoRotation rotation; int64_t submitted_us; rdpt_host_detail::FrameSubmission submission; };
+  rdpt_host_detail::FrameSubmission input_submission_{}, output_submission_{};
 
   void apply_rate_config(uint32_t scaled_bps, uint32_t target_bps) {
     set_u32(CODECAPI_AVEncCommonMaxBitRate,
@@ -333,7 +378,6 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     dxgi_mgr_.Reset();
     d3d_staging_.Reset();
     for (auto& tex : d3d_tex_pool_) tex.Reset();
-    d3d_tex_idx_ = 0;
     d3d_ctx_.Reset();
     d3d_dev_.Reset();
     out_info_ = {};
@@ -353,11 +397,18 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     keyframes_gate_.reset();
   }
 
+  void set_gop_size() {
+    if (FAILED(set_u32(CODECAPI_AVEncMPVGOPSize, 60000)))
+      if (FAILED(set_u32(CODECAPI_AVEncMPVGOPSize, 3600)))
+        set_u32(CODECAPI_AVEncMPVGOPSize, 300);
+  }
+
   bool configure_common_types_and_start() {
     transform_.As(&codec_api_);
     set_bool(CODECAPI_AVLowLatencyMode, true);
     set_bool(CODECAPI_AVEncCommonLowLatency, true);
     set_u32(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
+    set_gop_size();
 
     const std::array<DWORD, 3> hardware_profiles{eAVEncH264VProfile_High, eAVEncH264VProfile_Main, eAVEncH264VProfile_Base};
     const std::array<DWORD, 1> software_profiles{eAVEncH264VProfile_Base};
@@ -435,17 +486,17 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     set_bool(CODECAPI_AVEncCommonLowLatency, true);
     if (FAILED(set_u32(CODECAPI_AVEncCommonMeanBitRate, applied_mft_bps_))) return false;
     set_u32(CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-    set_u32(CODECAPI_AVEncMPVGOPSize, 300);
+    set_gop_size();
     set_u32(CODECAPI_AVEncVideoMaxQP, 40);
 
-    if (FAILED(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)) ||
-        FAILED(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))) {
+    if (failed(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)) ||
+        failed(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))) {
       return false;
     }
     if (FAILED(transform_->GetOutputStreamInfo(out_id_, &out_info_))) {
       return false;
     }
-    if (is_async_) pump_events();
+    if (is_async_ && !pump_events()) return false;
     paused_ = false;
     first_ = true;
     sample_time_ = 0;
@@ -466,7 +517,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     Microsoft::WRL::ComPtr<IDXGIAdapter1> chosen;
     for (UINT i = 0;; ++i) {
       Microsoft::WRL::ComPtr<IDXGIAdapter1> ad;
-      if (factory->EnumAdapters1(i, &ad) == DXGI_ERROR_NOT_FOUND) break;
+      if (failed(factory->EnumAdapters1(i, &ad))) break;
       DXGI_ADAPTER_DESC1 d{};
       if (FAILED(ad->GetDesc1(&d)) || (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) continue;
       if (have_luid) {
@@ -480,7 +531,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
       }
     }
     if (!chosen) return false;
-    if (FAILED(D3D11CreateDevice(chosen.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+    if (failed(D3D11CreateDevice(chosen.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
                                  D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                                  nullptr, 0, D3D11_SDK_VERSION, &d3d_dev_, nullptr, &d3d_ctx_))) {
       return false;
@@ -488,11 +539,11 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     Microsoft::WRL::ComPtr<ID3D10Multithread> multi;
     if (SUCCEEDED(d3d_dev_.As(&multi))) multi->SetMultithreadProtected(TRUE);
     UINT reset_token = 0;
-    if (FAILED(MFCreateDXGIDeviceManager(&reset_token, &dxgi_mgr_)) ||
-        FAILED(dxgi_mgr_->ResetDevice(d3d_dev_.Get(), reset_token))) {
+    if (failed(MFCreateDXGIDeviceManager(&reset_token, &dxgi_mgr_)) ||
+        failed(dxgi_mgr_->ResetDevice(d3d_dev_.Get(), reset_token))) {
       return false;
     }
-    if (FAILED(transform_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(dxgi_mgr_.Get())))) {
+    if (failed(transform_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(dxgi_mgr_.Get())))) {
       dxgi_mgr_.Reset();
       d3d_ctx_.Reset();
       d3d_dev_.Reset();
@@ -504,11 +555,12 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     sd.Usage = D3D11_USAGE_STAGING;
     sd.BindFlags = 0;
     sd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    bool textures_ok = SUCCEEDED(d3d_dev_->CreateTexture2D(&sd, nullptr, &d3d_staging_));
+    bool textures_ok = !failed(d3d_dev_->CreateTexture2D(&sd, nullptr, &d3d_staging_));
     for (size_t i = 0; textures_ok && i < kD3dPoolSize; ++i) {
-      textures_ok = SUCCEEDED(d3d_dev_->CreateTexture2D(&td, nullptr, &d3d_tex_pool_[i]));
+      auto& slot = d3d_tex_pool_[i];
+      slot = Microsoft::WRL::Make<InputSlot>();
+      textures_ok = slot && !failed(d3d_dev_->CreateTexture2D(&td, nullptr, &slot->texture));
     }
-    d3d_tex_idx_ = 0;
     if (!textures_ok) {
       for (auto& tex : d3d_tex_pool_) tex.Reset();
       d3d_staging_.Reset();
@@ -536,7 +588,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
 
   bool try_activate_hardware(IMFActivate* act) {
     reset_transform_state();
-    if (!act || FAILED(act->ActivateObject(IID_PPV_ARGS(&transform_)))) return false;
+    if (!act || failed(act->ActivateObject(IID_PPV_ARGS(&transform_)))) return false;
     activate_ = act;
     Microsoft::WRL::ComPtr<IMFAttributes> attrs;
     UINT32 d3d_aware = 0;
@@ -558,12 +610,13 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     }
     hardware_ = true;
     bool started = configure_common_types_and_start();
-    if (!started && d3d_aware) {
+    if (!started && d3d_aware && !device_removed()) {
       if (setup_d3d11_manager(act)) {
         started = configure_common_types_and_start();
       }
     }
-    if (!started) {
+    if (!started || device_removed()) {
+      device_lost_ = device_removed();
       reset_transform_state();
       return false;
     }
@@ -579,10 +632,12 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     IMFActivate** activates = nullptr;
     UINT32 count = 0;
     const UINT32 flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
-    if (FAILED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, &out_reg, &activates, &count))) return false;
+    no_hardware_mft_ = false;
+    if (failed(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, nullptr, &out_reg, &activates, &count))) return false;
+    no_hardware_mft_ = count == 0;
     bool ok = false;
     for (UINT32 i = 0; i < count; ++i) {
-      if (!ok && activates[i]) {
+      if (!ok && !device_lost_ && activates[i]) {
         ok = try_activate_hardware(activates[i]);
       }
       if (activates[i]) activates[i]->Release();
@@ -614,29 +669,39 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     return true;
   }
 
+  int32_t build_dxgi_sample(webrtc::I420BufferInterface* i420, Microsoft::WRL::ComPtr<IMFSample>& sample) {
+    // Only the encode thread claims slots. Only the MF callback releases them.
+    const auto available = std::find_if(d3d_tex_pool_.begin(), d3d_tex_pool_.end(),
+        [](const auto& slot) { return slot && !slot->busy.load(std::memory_order_acquire); });
+    if (available == d3d_tex_pool_.end()) return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
+    const auto& slot = *available;
+    const DWORD w = codec_.width, h = codec_.height;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (failed(d3d_ctx_->Map(d3d_staging_.Get(), 0, D3D11_MAP_WRITE, 0, &mapped)))
+      return WEBRTC_VIDEO_CODEC_ERROR;
+    auto* dst = static_cast<uint8_t*>(mapped.pData);
+    const int cvt = libyuv::I420ToNV12(i420->DataY(), i420->StrideY(), i420->DataU(), i420->StrideU(),
+                                       i420->DataV(), i420->StrideV(), dst, int(mapped.RowPitch),
+                                       dst + size_t(mapped.RowPitch) * h, int(mapped.RowPitch), int(w), int(h));
+    d3d_ctx_->Unmap(d3d_staging_.Get(), 0);
+    if (cvt != 0) return WEBRTC_VIDEO_CODEC_ERROR;
+    d3d_ctx_->CopyResource(slot->texture.Get(), d3d_staging_.Get());
+    d3d_ctx_->Flush();
+    Microsoft::WRL::ComPtr<IMFMediaBuffer> buffer;
+    Microsoft::WRL::ComPtr<IMFTrackedSample> tracked;
+    if (device_removed() ||
+        failed(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), slot->texture.Get(), 0, FALSE, &buffer)) ||
+        failed(buffer->SetCurrentLength(w * h * 3 / 2)) ||
+        failed(MFCreateTrackedSample(&tracked)) || failed(tracked.As(&sample)) ||
+        failed(sample->AddBuffer(buffer.Get())) || failed(tracked->SetAllocator(slot.Get(), nullptr)))
+      return WEBRTC_VIDEO_CODEC_ERROR;
+    // Both tracked and sample are still strong references at this point.
+    slot->busy.store(true, std::memory_order_release);
+    return WEBRTC_VIDEO_CODEC_OK;
+  }
+
   Microsoft::WRL::ComPtr<IMFSample> build_input_sample(webrtc::I420BufferInterface* i420) {
     const DWORD w = codec_.width, h = codec_.height;
-    if (dxgi_mgr_ && d3d_tex_pool_[0] && d3d_staging_ && d3d_ctx_) {
-      auto& tex = d3d_tex_pool_[d3d_tex_idx_++ % kD3dPoolSize];
-      D3D11_MAPPED_SUBRESOURCE mapped{};
-      if (SUCCEEDED(d3d_ctx_->Map(d3d_staging_.Get(), 0, D3D11_MAP_WRITE, 0, &mapped))) {
-        uint8_t* dst = static_cast<uint8_t*>(mapped.pData);
-        const int cvt = libyuv::I420ToNV12(i420->DataY(), i420->StrideY(), i420->DataU(), i420->StrideU(),
-                                           i420->DataV(), i420->StrideV(), dst, int(mapped.RowPitch),
-                                           dst + size_t(mapped.RowPitch) * h, int(mapped.RowPitch), int(w), int(h));
-        d3d_ctx_->Unmap(d3d_staging_.Get(), 0);
-        if (cvt == 0) {
-          d3d_ctx_->CopyResource(tex.Get(), d3d_staging_.Get());
-          d3d_ctx_->Flush();
-          Microsoft::WRL::ComPtr<IMFMediaBuffer> dxgi_buf;
-          if (SUCCEEDED(MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), tex.Get(), 0, FALSE, &dxgi_buf))) {
-            dxgi_buf->SetCurrentLength(w * h * 3 / 2);
-            Microsoft::WRL::ComPtr<IMFSample> s;
-            if (SUCCEEDED(MFCreateSample(&s)) && SUCCEEDED(s->AddBuffer(dxgi_buf.Get()))) return s;
-          }
-        }
-      }
-    }
     const DWORD nv12_bytes = w * h * 3 / 2;
     Microsoft::WRL::ComPtr<IMFMediaBuffer> buf;
     if (FAILED(MFCreateMemoryBuffer(nv12_bytes, &buf))) return nullptr;
@@ -652,14 +717,17 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     return sample;
   }
 
-  void pump_events() {
-    if (!event_gen_) return;
+  bool pump_events() {
+    if (!event_gen_) return true;
     for (;;) {
       Microsoft::WRL::ComPtr<IMFMediaEvent> ev;
       const HRESULT hr = event_gen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev);
-      if (FAILED(hr) || !ev) break;
+      if (hr == MF_E_NO_EVENTS_AVAILABLE) return true;
+      if (failed(hr) || !ev) return false;
       MediaEventType type = MEUnknown;
-      ev->GetType(&type);
+      HRESULT status = S_OK;
+      if (failed(ev->GetStatus(&status)) || failed(status) || failed(ev->GetType(&type)) ||
+          type == MEError) return false;
       if (type == METransformNeedInput) ++need_input_;
       else if (type == METransformHaveOutput) ++have_output_;
     }
@@ -668,20 +736,22 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   int32_t wait_for_async_input(int max_ms) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_ms);
     for (;;) {
-      pump_events();
-      if (have_output_ > 0 && drain_output() != WEBRTC_VIDEO_CODEC_OK) return WEBRTC_VIDEO_CODEC_FALLBACK_SOFTWARE;
+      if (!pump_events()) return WEBRTC_VIDEO_CODEC_ERROR;
+      if (have_output_ > 0) {
+        const auto rc = drain_output();
+        if (rc != WEBRTC_VIDEO_CODEC_OK) return rc;
+      }
       if (need_input_ > 0) return WEBRTC_VIDEO_CODEC_OK;
       if (std::chrono::steady_clock::now() >= deadline) return WEBRTC_VIDEO_CODEC_NO_OUTPUT;
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
   }
 
-  void wait_for_async_output(int max_ms) {
+  bool wait_for_async_output(int max_ms) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_ms);
     for (;;) {
-      pump_events();
-      if (have_output_ > 0) return;
-      if (std::chrono::steady_clock::now() >= deadline) return;
+      if (!pump_events()) return false;
+      if (have_output_ > 0 || std::chrono::steady_clock::now() >= deadline) return true;
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
   }
@@ -694,6 +764,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     v.ulVal = value;
     const HRESULT hr = codec_api_->SetValue(&prop, &v);
     VariantClear(&v);
+    if (d3d_device_lost(hr)) device_lost_ = true;
     return hr;
   }
 
@@ -705,13 +776,14 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
     v.boolVal = value ? VARIANT_TRUE : VARIANT_FALSE;
     const HRESULT hr = codec_api_->SetValue(&prop, &v);
     VariantClear(&v);
+    if (d3d_device_lost(hr)) device_lost_ = true;
     return hr;
   }
 
   int32_t drain_output() {
     for (;;) {
       if (is_async_) {
-        pump_events();
+        if (!pump_events()) return WEBRTC_VIDEO_CODEC_ERROR;
         if (have_output_ <= 0) return WEBRTC_VIDEO_CODEC_OK;
       }
       MFT_OUTPUT_DATA_BUFFER out{};
@@ -738,7 +810,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
         continue;
       }
       if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return WEBRTC_VIDEO_CODEC_OK;
-      if (FAILED(hr)) return WEBRTC_VIDEO_CODEC_ERROR;
+      if (failed(hr)) return WEBRTC_VIDEO_CODEC_ERROR;
 
       Microsoft::WRL::ComPtr<IMFSample> sample;
       if (mft_provides) sample.Attach(out.pSample);
@@ -774,7 +846,8 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
       FrameMeta meta{};
       LONGLONG out_ts = -1;
       bool matched = false;
-      if (SUCCEEDED(sample->GetSampleTime(&out_ts))) {
+      const bool timestamped = SUCCEEDED(sample->GetSampleTime(&out_ts));
+      if (timestamped) {
         for (auto it = pending_meta_.begin(); it != pending_meta_.end(); ++it) {
           if (it->first == out_ts) {
             meta = it->second;
@@ -784,7 +857,13 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
           }
         }
       }
-      if (!matched && !pending_meta_.empty()) {
+      // Low-latency mode disables B pictures. FIFO is safe only if this
+      // transform omitted the timestamp, never for an unknown explicit PTS.
+      if (!matched && (timestamped || pending_meta_.empty())) {
+        std::cerr << "RDPT_ENCODER unmatched_output timestamp=" << out_ts << '\n';
+        return WEBRTC_VIDEO_CODEC_ERROR;
+      }
+      if (!matched) {
         meta = pending_meta_.front().second;
         pending_meta_.pop_front();
       }
@@ -804,6 +883,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
       info.codecType = webrtc::kVideoCodecH264;
       info.codecSpecific.H264.packetization_mode = webrtc::H264PacketizationMode::NonInterleaved;
       info.codecSpecific.H264.idr_frame = idr;
+      output_submission_ = meta.submission;
       if (callback_->OnEncodedImage(encoded, &info).error != webrtc::EncodedImageCallback::Result::OK) {
         return WEBRTC_VIDEO_CODEC_ERROR;
       }
@@ -874,8 +954,7 @@ class MfH264Encoder final : public webrtc::VideoEncoder {
   Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> dxgi_mgr_;
   Microsoft::WRL::ComPtr<ID3D11Device> d3d_dev_;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> d3d_ctx_;
-  std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>, kD3dPoolSize> d3d_tex_pool_;
-  size_t d3d_tex_idx_ = 0;
+  std::array<Microsoft::WRL::ComPtr<InputSlot>, kD3dPoolSize> d3d_tex_pool_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> d3d_staging_;
   MFT_OUTPUT_STREAM_INFO out_info_{};
   DWORD in_id_ = 0, out_id_ = 0;

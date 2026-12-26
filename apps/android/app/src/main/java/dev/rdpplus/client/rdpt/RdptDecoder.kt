@@ -8,6 +8,7 @@ import android.view.Surface
 import org.webrtc.EglBase
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoFrame
+import java.util.concurrent.locks.LockSupport
 
 /**
  * Hardware H.264 decoding of RDPT frames into a WebRTC texture, so they reach the same
@@ -27,6 +28,7 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
         private set
     private var errors = 0
     private var lastRenderMs = 0L
+    private var pendingOutput: Long? = null
     @Volatile var decoded = 0L; private set
     @Volatile var name = "-"; private set
     private val decodeGate = RdptDecodeGate()
@@ -38,6 +40,7 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
     }
     fun submit(frame: RdptReceiver.Frame) {
         if (!decodeGate.offer(frame)) wantKey()
+        LockSupport.unpark(thread)
     }
     @Synchronized fun lockCodec(codecType: Int) {
         require(codecType in 0..1) { "Unsupported RDPT codec: $codecType" }
@@ -46,20 +49,28 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
         decodeGate.lockCodec(codecType)
         lockedCodec = codecType
     }
-    fun close() {
+    fun close(releaseWorker: java.util.concurrent.Executor) {
         running = false
+        LockSupport.unpark(thread)
         // The decode thread owns MediaCodec, Surface and SurfaceTextureHelper and
         // releases them in its finally block. Never wait for vendor codec teardown
         // on the caller (normally Android's main thread).
+        releaseWorker.execute { thread.join() }
     }
     private fun loop() {
         val info = MediaCodec.BufferInfo()
         try {
             while (running) {
-                val frame = try { decodeGate.poll() } catch (_: InterruptedException) { null }
+                val frame = decodeGate.poll()
                 try {
-                    drain(info)
-                    if (frame != null) feed(frame, info)
+                    // The last static input may be the last packet for minutes.
+                    // Drain it independently, then park until a new frame arrives.
+                    if (pendingOutput != null) drain(info)
+                    when {
+                        frame != null -> feed(frame)
+                        pendingOutput != null -> LockSupport.parkNanos(1_000_000L)
+                        else -> LockSupport.park()
+                    }
                 } catch (e: Exception) {
                     decodeGate.discontinuity(requireIdr = true); release(); wantKey()
                     if (++errors >= 3) { running = false; failed("decoder_${e.javaClass.simpleName}") }
@@ -72,7 +83,7 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
             }
         }
     }
-    private fun feed(frame: RdptReceiver.Frame, info: MediaCodec.BufferInfo) {
+    private fun feed(frame: RdptReceiver.Frame) {
         val header = RdptWire.decodeVideoHeader(frame.data) ?: return inputLost()
         val expectedCodec = if (lockedCodec >= 0) lockedCodec else videoCodec
         if (expectedCodec >= 0 && header.codec != expectedCodec) return inputLost()
@@ -82,15 +93,10 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
         }
         if (header.key && (codec == null || header.width != width || header.height != height || header.codec != videoCodec)) configure(header.width, header.height, header.codec)
         val c = codec ?: return inputLost()
-        var index = c.dequeueInputBuffer(20_000)
-        if (index < 0) {
-            val retryMs = if (frame.key || frame.recovery) 120L else 60L
-            val until = android.os.SystemClock.elapsedRealtime() + retryMs
-            while (index < 0 && running && android.os.SystemClock.elapsedRealtime() < until) {
-                drain(info)
-                index = c.dequeueInputBuffer(10_000)
-            }
-        }
+        // Never block the decode worker behind a vendor input queue. A transient
+        // lack of input capacity leaves the current surface texture intact and
+        // lets the next key/recovery frame repair the stream.
+        val index = c.dequeueInputBuffer(0)
         if (index < 0) return inputLost()
         val buffer = c.getInputBuffer(index)
         val n = frame.data.size - RdptWire.VIDEO_HEADER_SIZE
@@ -99,8 +105,9 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
             return inputLost()
         }
         buffer.clear(); buffer.put(frame.data, RdptWire.VIDEO_HEADER_SIZE, n)
-        c.queueInputBuffer(index, 0, n, System.nanoTime() / 1000,
+        c.queueInputBuffer(index, 0, n, frame.id,
             if (frame.key && Build.VERSION.SDK_INT >= 21) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+        pendingOutput = frame.id
         decodeGate.submitted(frame.key, recovery = frame.recovery)
     }
     private fun inputLost() {
@@ -124,9 +131,9 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
                     decoded++; errors = 0
                 }
                 prevIdx = index
+                if (info.presentationTimeUs == pendingOutput) pendingOutput = null
             }
             if (prevIdx >= 0) {
-                val nowMs = android.os.SystemClock.elapsedRealtime()
                 c.releaseOutputBuffer(prevIdx, true)
                 lastRenderMs = android.os.SystemClock.elapsedRealtime()
                 decoded++; errors = 0
@@ -171,6 +178,7 @@ internal class RdptDecoder(egl: EglBase.Context, private val output: (VideoFrame
     private fun release() {
         val c = codec ?: return
         codec = null
+        pendingOutput = null
         try { c.stop() } catch (_: Exception) {}
         try { c.release() } catch (_: Exception) {}
     }

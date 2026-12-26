@@ -12,8 +12,8 @@ impl Operations {
 pub fn key(action:&str,target:&str)->String {
     match action {
         "login"|"register"|"logout"=>"account".into(),
-        "share"|"stop"|"rotate-code"=>"share".into(),
-        "saved"|"owned"|"revoke"|"grant-revoke"|"forget"|"delete-device"|"rename-device"=>format!("{action}:{target}"),
+        "share"|"stop"|"unattended-set"|"rotate-code"=>"share".into(),
+        "saved"|"owner-connect"|"revoke"|"grant-revoke"|"forget"|"delete-device"|"rename-device"=>format!("{action}:{target}"),
         other=>other.to_owned(),
     }
 }

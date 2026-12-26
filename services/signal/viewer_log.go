@@ -29,7 +29,7 @@ const (
 var diagLogMu sync.Mutex
 
 // Mirror state transitions and the compatible transport choice made before the
-// first frame. Periodic samples are kept in the viewer's local log.
+// first frame. Periodic samples require an explicit opt-in.
 func diagnosticEvent(line string) bool {
 	for _, field := range strings.Fields(line) {
 		switch field {
@@ -237,6 +237,24 @@ func appendViewerLog(dir string, lines []string, now time.Time) error {
 	if len(lines) > viewerLogLines {
 		lines = lines[len(lines)-viewerLogLines:]
 	}
+	samples := diagnosticSamplesEnabled()
+	var b strings.Builder
+	for _, line := range lines {
+		if !samples && routineDiagnosticSample(line) {
+			continue
+		}
+		line = scrubViewerLine(line)
+		if line == "" {
+			continue
+		}
+		if len(line) < 12 || line[2] != ':' || line[5] != ':' || line[8] != '.' {
+			line = now.Format("15:04:05.000") + " " + line
+		}
+		b.WriteString(line + "\n")
+	}
+	if b.Len() == 0 {
+		return nil
+	}
 	directory := filepath.Join(dir, "viewer-logs")
 	if e := os.MkdirAll(directory, 0700); e != nil {
 		return e
@@ -251,17 +269,6 @@ func appendViewerLog(dir string, lines []string, now time.Time) error {
 		return nil
 	} else if e != nil {
 		created = true
-	}
-	var b strings.Builder
-	for _, line := range lines {
-		line = scrubViewerLine(line)
-		if line == "" {
-			continue
-		}
-		if len(line) < 12 || line[2] != ':' || line[5] != ':' || line[8] != '.' {
-			line = now.Format("15:04:05.000") + " " + line
-		}
-		b.WriteString(line + "\n")
 	}
 	f, e := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if e != nil {

@@ -1,5 +1,18 @@
 package dev.rdpplus.client.rdpt
 
+import dev.rdpplus.client.AutoReconnect
+import dev.rdpplus.client.DeviceServiceException
+import dev.rdpplus.client.DiagnosticDestination
+import dev.rdpplus.client.DiagnosticSpool
+import dev.rdpplus.client.DiagnosticUploadQueue
+import dev.rdpplus.client.ManualDiagnosticUpload
+import dev.rdpplus.client.Pairing
+import dev.rdpplus.client.SessionTeardown
+import dev.rdpplus.client.SignalHttpException
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Test
 import java.net.DatagramPacket
@@ -98,6 +111,7 @@ class RdptRelayTest {
         @Volatile var running = true
         @Volatile var replyToProbes = true
         @Volatile var pongAgeUs = 0L
+        @Volatile var beforePong: (() -> Unit)? = null
         val thread = Thread {
             var nonce = 0L; var next = 0L
             val b = ByteArray(2048)
@@ -116,6 +130,7 @@ class RdptRelayTest {
                 if (p.socketAddress != relay || !replyToProbes || RdptRelay.isControl(b, p.length)) continue
                 val plain = crypto.open(b, p.length)?.plain ?: continue
                 if (RdptWire.type(plain, plain.size) == RdptWire.PING) {
+                    beforePong?.invoke()
                     plain[3] = RdptWire.PONG.toByte()
                     val echoed = RdptWire.get(plain, 12, 4) - pongAgeUs
                     for (i in 0 until 4) plain[12 + i] = (echoed ushr (8 * i)).toByte()
@@ -138,24 +153,29 @@ class RdptRelayTest {
         val token = ByteArray(16) { (0x40 + it).toByte() }
         TestRelay("pw").use { relay ->
             val relayAddr = InetSocketAddress(InetAddress.getByName("127.0.0.1"), relay.port)
+            val delivered = CountDownLatch(1)
             val lockedPaths = java.util.Collections.synchronizedList(mutableListOf<String>())
             val link = RdptLink(key, 7, object : RdptLink.Events {
                 override fun locked(path: String) { lockedPaths.add(path) }
-                override fun frame(frame: RdptReceiver.Frame) {}
+                override fun frame(frame: RdptReceiver.Frame) { delivered.countDown() }
                 override fun silent() {}
             })
             link.setRelay(listOf(RdptControl.Candidate("127.0.0.1", relay.port)), token, "u:r:client", "pw")
             link.start()
-            FakeHost(key, relayAddr, token).use { _ ->
+            FakeHost(key, relayAddr, token).use { host ->
                 // Authenticated relay traffic cannot select a path until the answer arrives.
                 Thread.sleep(300)
                 assertNull("unnegotiated relay traffic must not lock the path", link.peer)
-                link.negotiated()
+                link.negotiated(RdptControl.Answer(rfi = false, idle = true, decack = true))
                 assertTrue(waitFor(3000) { link.peer != null })
                 assertEquals("relay4", link.pathKind())
                 assertEquals(listOf("relay4"), lockedPaths.toList())
                 assertTrue(link.relayed && link.relayBound)
                 assertTrue(waitFor(1000) { relay.forwarded > 0 })
+                host.sendMediaFrame(relayAddr, 7, 42)
+                assertTrue(delivered.await(2, TimeUnit.SECONDS))
+                link.presented(42)
+                verifyIdleEpochAndSurface(link, host)
             }
             link.close()
         }
@@ -241,7 +261,63 @@ class RdptRelayTest {
         }
     }
 
-    @Test fun firstUnpairedAddressDoesNotBlockASecondWorkingRelayAddress() {
+    private fun verifyIdleEpochAndSurface(link: RdptLink, host: FakeHost) {
+        // Deliver IDLE between the client's probe and its authenticated echo.
+        val requested = CountDownLatch(1)
+        val resumed = java.util.concurrent.atomic.AtomicBoolean()
+        host.beforePong = {
+            host.beforePong = null
+            host.replyToProbes = false
+            resumed.set(link.idleControl("rdpt-idle 1 42"))
+            requested.countDown()
+        }
+        assertTrue(requested.await(2, TimeUnit.SECONDS))
+        assertTrue(resumed.get())
+        assertFalse("a probe sent before IDLE cannot confirm the new epoch", waitFor(400) { link.idle })
+        host.replyToProbes = true
+        assertTrue(waitFor(2000) { link.idle })
+        link.invalidatePresentation()
+        assertFalse(link.idle)
+        assertTrue(link.idleControl("rdpt-idle 1 42"))
+        assertFalse("renewal cannot restore a destroyed surface", waitFor(1200) { link.idle })
+        link.presented(42)
+        assertTrue(waitFor(2000) { link.idle })
+    }
+
+    private fun firstShard(id: Long, size: Long, keyFrame: Boolean): ByteArray {
+        val layout = checkNotNull(RdptWire.layout(size))
+        val header = RdptWire.ShardHeader(7, id, id, size, 0, 0, layout.ks.size,
+            layout.ks.first(), 0, if (keyFrame) RdptWire.SHARD_KEY else 0, layout.shardLen)
+        return RdptWire.encodeShard(header, ByteArray(layout.shardLen))
+    }
+
+    @Test fun sparseFramesExhaustBothBudgetsAndForceAReplacementKey() {
+        val maximum = 255L * RdptWire.MAX_SHARD_PAYLOAD * RdptWire.MAX_DATA_SHARDS_PER_BLOCK
+        for (size in listOf(maximum, 2200L)) {
+            val receiver = RdptReceiver(7).apply { rfiEnabled = true }
+            assertEquals(0L, receiver.onPacket(0, firstShard(0, 1, true)).single().id)
+            val limit = minOf(RdptReceiver.MAX_PENDING_FRAMES.toLong(), RdptReceiver.MAX_PENDING_BYTES / size)
+            assertTrue(limit > 0)
+            for (id in 1L..limit) assertTrue(receiver.onPacket(id, firstShard(id, size, false)).isEmpty())
+            assertEquals(0L, receiver.droppedFrames)
+            val nacks = receiver.feedback(50_000).nacks
+            assertEquals(1, nacks.first().have)
+            if (size == maximum) {
+                assertEquals(RdptWire.MAX_NACKS, nacks.size)
+                assertTrue(nacks.drop(1).all { it.have == 0 })
+            }
+            assertTrue(receiver.onPacket(51_000, firstShard(limit + 1, size, false)).isEmpty())
+            val feedback = receiver.feedback(52_000)
+            assertTrue(receiver.droppedFrames > 0)
+            assertTrue(feedback.keyRequest)
+            assertFalse(feedback.refInvalid)
+            assertEquals(limit + 2, receiver.onPacket(53_000, firstShard(limit + 2, 1, true)).single().id)
+            assertFalse(receiver.recoveryPending())
+            assertFalse(receiver.feedback(54_000).keyRequest)
+        }
+    }
+
+    @Test fun onlyFirstConfiguredRelayCanBindAndLock() {
         val key = ByteArray(32) { (it * 11).toByte() }
         val token = ByteArray(16) { (0x70 + it).toByte() }
         TestRelay("pw").use { first -> TestRelay("pw").use { second ->
@@ -257,20 +333,126 @@ class RdptRelayTest {
                 link.setRelay(listOf(RdptControl.Candidate("127.0.0.1", first.port), RdptControl.Candidate("127.0.0.1", second.port)), token, "u:r:client", "pw")
                 link.start()
                 link.negotiated()
-                assertTrue(waitFor(1000) { first.clientBinds > 0 && second.clientBinds > 0 && link.relayBound })
+                assertTrue(waitFor(1000) { first.clientBinds > 0 && link.relayBound })
+                assertEquals(0, second.clientBinds)
                 assertNull(link.peer)
                 FakeHost(key, secondAddress, token).use {
-                    assertTrue(waitFor(2000) { link.peer == secondAddress })
-                    Thread.sleep(100)
                     val firstBinds = first.clientBinds
+                    assertTrue(waitFor(1500) { first.clientBinds >= firstBinds + 2 })
+                    assertEquals(0, second.clientBinds)
+                    assertNull(link.peer)
+                    assertEquals(0, locks.get())
                     FakeHost(key, firstAddress, token).use {
-                        Thread.sleep(400)
-                        assertEquals(secondAddress, link.peer)
+                        assertTrue(waitFor(2000) { link.peer == firstAddress && locks.get() == 1 })
+                        val bound = first.clientBinds
+                        assertTrue("the selected relay must receive keepalive binds",
+                            waitFor(6500) { first.clientBinds > bound })
+                        assertEquals(firstAddress, link.peer)
                         assertEquals(1, locks.get())
-                        assertEquals("only the selected endpoint gets keepalive binds", firstBinds, first.clientBinds)
+                        assertEquals(0, second.clientBinds)
                     }
                 }
             } finally { link.close() }
         } }
+    }
+}
+
+/** Session boundaries exercised without a physical Android device. */
+class RelaySessionLifecycleTest {
+    @Test fun authorizationFailureStopsRetriesBeforeMessageFormatting() {
+        val retry = AutoReconnect().apply { connected(0) }
+        for (error in listOf(DeviceServiceException(403, ""), SignalHttpException(403))) {
+            assertNull(retry.failed(1, "request failed", AutoReconnect.terminalFailure(error)))
+        }
+        assertEquals(0, retry.attempt)
+        assertNotNull(retry.failed(2, "request failed", AutoReconnect.terminalFailure(SignalHttpException(503))))
+    }
+
+    @Test fun answerWaitFitsEvenTheLastShortRead() {
+        for (timeout in 1..Pairing.REQUEST_TIMEOUT_MS) {
+            val seconds = Pairing.answerWaitSeconds(timeout)
+            assertTrue(seconds >= 0 && seconds * 1000 < timeout)
+        }
+        assertEquals(2, Pairing.answerWaitSeconds(3000))
+        assertEquals(0, Pairing.answerWaitSeconds(1000))
+    }
+
+    @Test fun timedOutWaitDoesNotReleaseDependenciesOrCancelDisposal() {
+        val worker = Executors.newSingleThreadExecutor()
+        val allowDispose = CountDownLatch(1)
+        val released = CountDownLatch(1)
+        val order = java.util.Collections.synchronizedList(mutableListOf<String>())
+        try {
+            worker.execute { order.add("capture") }
+            assertFalse(SessionTeardown.releasePeer(worker, { order.add("close") }, {
+                allowDispose.await()
+                order.add("dispose")
+            }, timeoutMs = 50, afterDispose = {
+                order.add("factory")
+                released.countDown()
+            }))
+            assertEquals(1L, released.count)
+            allowDispose.countDown()
+            assertTrue(released.await(2, TimeUnit.SECONDS))
+            assertEquals(listOf("capture", "close", "dispose", "factory"), order.toList())
+        } finally {
+            allowDispose.countDown()
+            worker.shutdownNow()
+        }
+    }
+
+    @get:org.junit.Rule val temporary = org.junit.rules.TemporaryFolder()
+
+    @Test fun stalledManualUploadReservesOnlyItsOwnDestinationAndDoesNotBlockNewSessions() {
+        val root = temporary.newFolder()
+        val server = "https://one.example.test:8443"
+        val pin = "a".repeat(64)
+        val destination = DiagnosticDestination(server, pin)
+        assertTrue(destination.matches("$server/", pin.uppercase()))
+        val otherServer = "https://two.example.test:8443"
+        assertFalse(destination.matches(otherServer, pin))
+        assertFalse(destination.matches(server, "b".repeat(64)))
+        val directory = destination.directory(root)
+        val foreign = DiagnosticDestination(otherServer, pin).directory(root)
+        val device = UUID.randomUUID().toString()
+        fun queue(folder: java.io.File, line: String): java.io.File {
+            val id = UUID.randomUUID().toString()
+            val file = folder.resolve("$id.queue")
+            DiagnosticUploadQueue(device, "Android", id, storage = file).offer(line, 0)
+            return file
+        }
+        val local = queue(directory, "NET local=1")
+        val other = queue(foreign, "NET foreign=1")
+        val unscoped = queue(root.resolve("diagnostic-outbox"), "NET unscoped=1")
+        DiagnosticUploadQueue.awaitPersistence()
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val worker = Executors.newFixedThreadPool(2)
+        try {
+            val upload = worker.submit<Boolean> {
+                ManualDiagnosticUpload.uploadDirectory(directory, server, pin, null, null,
+                    UUID.randomUUID().toString(), device, "Android", null) { json, _, _, _ ->
+                    assertTrue(json.contains("local=1"))
+                    assertFalse(json.contains("foreign=1") || json.contains("unscoped=1"))
+                    entered.countDown()
+                    assertTrue(resume.await(4, TimeUnit.SECONDS))
+                    200 to """{"acceptedThrough":1}"""
+                }.ok
+            }
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            val fresh = worker.submit<Boolean> {
+                val current = DiagnosticSpool.current(directory, device, "Android") { fail(it) }
+                try { DiagnosticSpool.restore(directory, current) { fail(it) } == listOf(current) }
+                finally { DiagnosticSpool.release(current) }
+            }
+            assertTrue(fresh.get(1, TimeUnit.SECONDS))
+            resume.countDown()
+            assertTrue(upload.get(2, TimeUnit.SECONDS))
+            assertFalse(local.exists())
+            assertTrue(other.exists() && unscoped.exists())
+        } finally {
+            resume.countDown()
+            worker.shutdownNow()
+        }
     }
 }

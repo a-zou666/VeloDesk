@@ -73,6 +73,89 @@ unsafe extern "system" {
     fn GetSystemMetrics(index: i32) -> i32;
     fn IsZoomed(hwnd: HWND) -> i32;
     fn ReleaseCapture() -> i32;
+    #[link_name = "CreateIconIndirect"]
+    fn CreateIconIndirectRaw(info: *const RawIconInfo) -> isize;
+    #[link_name = "DestroyIcon"]
+    fn DestroyIconRaw(icon: isize) -> i32;
+    #[link_name = "SetCursor"]
+    fn SetCursorRaw(cursor: isize) -> isize;
+    #[link_name = "GetForegroundWindow"]
+    fn GetForegroundWindowRaw() -> isize;
+    #[link_name = "GetClassNameW"]
+    fn GetClassNameWRaw(hwnd: isize, class_name: *mut u16, max_count: i32) -> i32;
+    #[link_name = "GetWindowThreadProcessId"]
+    fn GetWindowThreadProcessIdRaw(hwnd: isize, process_id: *mut u32) -> u32;
+}
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    #[link_name = "CreateDIBSection"]
+    fn CreateDIBSectionRaw(
+        hdc: isize,
+        info: *const RawBitmapInfo,
+        usage: u32,
+        bits: *mut *mut std::ffi::c_void,
+        section: isize,
+        offset: u32,
+    ) -> isize;
+    #[link_name = "CreateBitmap"]
+    fn CreateBitmapRaw(
+        width: i32,
+        height: i32,
+        planes: u32,
+        bits_per_pixel: u32,
+        bits: *const std::ffi::c_void,
+    ) -> isize;
+    #[link_name = "DeleteObject"]
+    fn DeleteObjectRaw(object: isize) -> i32;
+}
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    #[link_name = "OpenProcess"]
+    fn OpenProcessRaw(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
+    #[link_name = "QueryFullProcessImageNameW"]
+    fn QueryFullProcessImageNameWRaw(
+        process: isize,
+        flags: u32,
+        buffer: *mut u16,
+        size: *mut u32,
+    ) -> i32;
+    #[link_name = "CloseHandle"]
+    fn CloseHandleRaw(handle: isize) -> i32;
+}
+#[link(name = "ole32")]
+unsafe extern "system" {
+    #[link_name = "RoInitialize"]
+    fn RoInitializeRaw(init_type: u32) -> i32;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawBitmapInfoHeader {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bit_count: u16,
+    compression: u32,
+    image_size: u32,
+    x_pels_per_meter: i32,
+    y_pels_per_meter: i32,
+    colors_used: u32,
+    colors_important: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RawBitmapInfo {
+    header: RawBitmapInfoHeader,
+    colors: [u32; 3],
+}
+#[repr(C)]
+struct RawIconInfo {
+    icon: i32,
+    x_hotspot: u32,
+    y_hotspot: u32,
+    mask: isize,
+    color: isize,
 }
 
 pub fn enable_per_monitor_dpi() {
@@ -132,8 +215,236 @@ pub fn set_ime_enabled(hwnd: HWND, enabled: bool) {
 }
 pub fn touch_keyboard(hwnd: HWND) -> windows::core::Result<windows::UI::ViewManagement::InputPane> {
     use windows::{UI::ViewManagement::InputPane, Win32::System::WinRT::IInputPaneInterop};
+    const RO_INIT_MULTITHREADED: u32 = 1;
+    const RPC_E_CHANGED_MODE: u32 = 0x8001_0106;
+    let hr = unsafe { RoInitializeRaw(RO_INIT_MULTITHREADED) } as u32;
+    if hr != 0 && hr != RPC_E_CHANGED_MODE {
+        return Err(windows::core::Error::from_hresult(windows::core::HRESULT(hr as i32)));
+    }
     let interop = windows::core::factory::<InputPane, IInputPaneInterop>()?;
     unsafe { interop.GetForWindow(hwnd) }
+}
+pub fn is_touch_keyboard_focus_window() -> bool {
+    let hwnd = unsafe { GetForegroundWindowRaw() };
+    if hwnd == 0 {
+        return false;
+    }
+    let mut class_name = [0u16; 128];
+    let class_len = unsafe { GetClassNameWRaw(hwnd, class_name.as_mut_ptr(), class_name.len() as i32) };
+    let class_name = String::from_utf16_lossy(&class_name[..class_len.max(0) as usize]);
+    let class_match = matches!(
+        class_name.as_str(),
+        "IPTip_Main_Window" | "ApplicationFrameWindow" | "TextInputHost" | "Windows.UI.Core.CoreWindow"
+    ) || class_name.contains("InputHost");
+    let mut process_id = 0u32;
+    let process_match = if unsafe { GetWindowThreadProcessIdRaw(hwnd, &mut process_id) } != 0 {
+        let process = unsafe { OpenProcessRaw(0x1000, 0, process_id) };
+        if process == 0 {
+            false
+        } else {
+            let mut path = [0u16; 512];
+            let mut path_len = path.len() as u32;
+            let ok = unsafe { QueryFullProcessImageNameWRaw(process, 0, path.as_mut_ptr(), &mut path_len) } != 0;
+            unsafe { CloseHandleRaw(process); }
+            if ok {
+                let path = String::from_utf16_lossy(&path[..path_len as usize]);
+                matches!(
+                    path.rsplit(['\\', '/']).next(),
+                    Some(name) if name.eq_ignore_ascii_case("TextInputHost.exe") || name.eq_ignore_ascii_case("TabTip.exe")
+                )
+            } else {
+                false
+            }
+        }
+    } else {
+        false
+    };
+    class_match || process_match
+}
+
+struct HCursorKey {
+    width: u32,
+    height: u32,
+    hot_x: u32,
+    hot_y: u32,
+    scale_bits: u64,
+    bgra: Vec<u8>,
+}
+impl PartialEq for HCursorKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.hot_x == other.hot_x
+            && self.hot_y == other.hot_y
+            && self.scale_bits == other.scale_bits
+            && self.bgra == other.bgra
+    }
+}
+impl Eq for HCursorKey {}
+struct HCursorEntry {
+    key: HCursorKey,
+    handle: isize,
+}
+struct HCursorCache {
+    entries: std::collections::VecDeque<HCursorEntry>,
+}
+impl Drop for HCursorCache {
+    fn drop(&mut self) {
+        for entry in self.entries.drain(..) {
+            unsafe { DestroyIconRaw(entry.handle); }
+        }
+    }
+}
+static HCURSOR_CACHE: std::sync::OnceLock<std::sync::Mutex<HCursorCache>> = std::sync::OnceLock::new();
+fn hcursor_cache() -> &'static std::sync::Mutex<HCursorCache> {
+    HCURSOR_CACHE.get_or_init(|| std::sync::Mutex::new(HCursorCache { entries: std::collections::VecDeque::new() }))
+}
+fn premultiplied_pixel(bgra: &[u8]) -> [u8; 4] {
+    let alpha = bgra[3] as u32;
+    if alpha == 0 {
+        return [0, 0, 0, 0];
+    }
+    let straight = bgra[..3].iter().any(|&channel| channel as u32 > alpha);
+    if straight {
+        [
+            ((bgra[0] as u32 * alpha + 127) / 255) as u8,
+            ((bgra[1] as u32 * alpha + 127) / 255) as u8,
+            ((bgra[2] as u32 * alpha + 127) / 255) as u8,
+            bgra[3],
+        ]
+    } else {
+        [bgra[0], bgra[1], bgra[2], bgra[3]]
+    }
+}
+fn build_hcursor(
+    width: u32,
+    height: u32,
+    hot_x: u32,
+    hot_y: u32,
+    bgra: &[u8],
+    target_scale: f64,
+) -> Option<isize> {
+    if width == 0 || height == 0 || width > 256 || height > 256 || bgra.len() != (width * height * 4) as usize {
+        return None;
+    }
+    let target_scale = target_scale.clamp(0.25, 8.0);
+    let scaled_width = ((width as f64 * target_scale).round() as u32).clamp(1, 256);
+    let scaled_height = ((height as f64 * target_scale).round() as u32).clamp(1, 256);
+    let scaled_hot_x = ((hot_x as f64 * target_scale).round() as u32).min(scaled_width - 1);
+    let scaled_hot_y = ((hot_y as f64 * target_scale).round() as u32).min(scaled_height - 1);
+    let mut pixels = vec![0u8; (scaled_width * scaled_height * 4) as usize];
+    for y in 0..scaled_height {
+        let source_y = ((y as f64 / target_scale).floor() as u32).min(height - 1);
+        for x in 0..scaled_width {
+            let source_x = ((x as f64 / target_scale).floor() as u32).min(width - 1);
+            let source = &bgra[((source_y * width + source_x) * 4) as usize..][..4];
+            let destination = ((y * scaled_width + x) * 4) as usize;
+            pixels[destination..destination + 4].copy_from_slice(&premultiplied_pixel(source));
+        }
+    }
+    let info = RawBitmapInfo {
+        header: RawBitmapInfoHeader {
+            size: std::mem::size_of::<RawBitmapInfoHeader>() as u32,
+            width: scaled_width as i32,
+            height: -(scaled_height as i32),
+            planes: 1,
+            bit_count: 32,
+            compression: 0,
+            image_size: 0,
+            x_pels_per_meter: 0,
+            y_pels_per_meter: 0,
+            colors_used: 0,
+            colors_important: 0,
+        },
+        colors: [0; 3],
+    };
+    let mut bits = std::ptr::null_mut();
+    let color = unsafe { CreateDIBSectionRaw(0, &info, 0, &mut bits, 0, 0) };
+    if color == 0 || bits.is_null() {
+        return None;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), pixels.len()); }
+    let mask = unsafe { CreateBitmapRaw(scaled_width as i32, scaled_height as i32, 1, 1, std::ptr::null()) };
+    if mask == 0 {
+        unsafe { DeleteObjectRaw(color); }
+        return None;
+    }
+    let icon_info = RawIconInfo {
+        icon: 0,
+        x_hotspot: scaled_hot_x,
+        y_hotspot: scaled_hot_y,
+        mask,
+        color,
+    };
+    let cursor = unsafe { CreateIconIndirectRaw(&icon_info) };
+    unsafe {
+        DeleteObjectRaw(color);
+        DeleteObjectRaw(mask);
+    }
+    (cursor != 0).then_some(cursor)
+}
+pub fn create_hcursor_from_premultiplied_bgra(
+    width: u32,
+    height: u32,
+    hot_x: u32,
+    hot_y: u32,
+    bgra: &[u8],
+    target_scale: f64,
+) -> Option<isize> {
+    let key = HCursorKey {
+        width,
+        height,
+        hot_x,
+        hot_y,
+        scale_bits: target_scale.to_bits(),
+        bgra: bgra.to_vec(),
+    };
+    if let Ok(mut cache) = hcursor_cache().lock() {
+        if let Some(index) = cache.entries.iter().position(|entry| entry.key == key) {
+            let entry = cache.entries.remove(index).expect("cursor cache entry");
+            let handle = entry.handle;
+            cache.entries.push_front(entry);
+            return Some(handle);
+        }
+    }
+    let handle = build_hcursor(width, height, hot_x, hot_y, bgra, target_scale)?;
+    let Ok(mut cache) = hcursor_cache().lock() else {
+        unsafe { DestroyIconRaw(handle); }
+        return None;
+    };
+    if let Some(index) = cache.entries.iter().position(|entry| entry.key == key) {
+        let entry = cache.entries.remove(index).expect("cursor cache entry");
+        unsafe { DestroyIconRaw(handle); }
+        let handle = entry.handle;
+        cache.entries.push_front(entry);
+        return Some(handle);
+    }
+    cache.entries.push_front(HCursorEntry { key, handle });
+    while cache.entries.len() > 64 {
+        if let Some(entry) = cache.entries.pop_back() {
+            unsafe { DestroyIconRaw(entry.handle); }
+        }
+    }
+    Some(handle)
+}
+static WINDOW_CUSTOM_CURSORS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<isize, isize>>> = std::sync::OnceLock::new();
+fn window_custom_cursors() -> &'static std::sync::Mutex<std::collections::HashMap<isize, isize>> {
+    WINDOW_CUSTOM_CURSORS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+pub fn set_window_custom_cursor(hwnd: HWND, cursor: Option<isize>) {
+    let key = hwnd.0 as isize;
+    if let Ok(mut cursors) = window_custom_cursors().lock() {
+        match cursor.filter(|handle| *handle != 0) {
+            Some(handle) => { cursors.insert(key, handle); }
+            None => { cursors.remove(&key); }
+        }
+    }
+    if let Some(handle) = cursor.filter(|handle| *handle != 0) {
+        unsafe { SetCursorRaw(handle); }
+    }
+}
+fn window_custom_cursor(hwnd: HWND) -> Option<isize> {
+    window_custom_cursors().lock().ok()?.get(&(hwnd.0 as isize)).copied()
 }
 pub const FLAG_POINTER_CANCEL: u8 = 1 << 0;
 pub const FLAG_APP_DEACTIVATE: u8 = 1 << 1;
@@ -188,6 +499,7 @@ unsafe extern "system" fn pointer_cancel_wndproc(
     const WM_POINTERCAPTURECHANGED_MSG: u32 = 0x024C;
     const WM_CANCELMODE_MSG: u32 = 0x001F;
     const WM_ACTIVATEAPP_MSG: u32 = 0x001C;
+    const WM_SETCURSOR_MSG: u32 = 0x0020;
     const WM_NCCALCSIZE_MSG: u32 = 0x0083;
     const WM_NCHITTEST_MSG: u32 = 0x0084;
     const WM_NCDESTROY_MSG: u32 = 0x0082;
@@ -195,6 +507,17 @@ unsafe extern "system" fn pointer_cancel_wndproc(
     const POINTER_FLAG_CANCELED: u32 = 0x0000_8000;
 
     let key = hwnd.0 as isize;
+    if msg == WM_SETCURSOR_MSG && (lparam.0 as u16) == 1 {
+        if let Some(cursor) = window_custom_cursor(hwnd) {
+            unsafe { SetCursorRaw(cursor); }
+            return windows::Win32::Foundation::LRESULT(1);
+        }
+    }
+    if msg == WM_NCDESTROY_MSG {
+        if let Ok(mut cursors) = window_custom_cursors().lock() {
+            cursors.remove(&key);
+        }
+    }
     if msg == WM_NCCALCSIZE_MSG || msg == WM_NCHITTEST_MSG {
         let custom_frame = cancel_hooks()
             .lock()
@@ -912,7 +1235,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rdpplus-prefs-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("native-window.json");
-        std::fs::write(&path, b"{\"placement\":{\"width\":9   ").unwrap();
+        std::fs::write(&path, b"{\"placement\":{\"width\":9\0\0\0").unwrap();
         let p = load(&path);
         assert!(p.placement.is_none() && p.admin);
         assert!(!path.exists() && dir.join("native-window.json.bad").exists());

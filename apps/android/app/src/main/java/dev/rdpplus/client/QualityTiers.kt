@@ -3,14 +3,15 @@ package dev.rdpplus.client
 internal object QualityTiers {
     const val DEFAULT = GeneratedQualityTiers.DEFAULT
 
-    val values = GeneratedQualityTiers.values
+    /** Only expose presets that this viewer can request in RemoteSession.connect. */
+    val supportedValues = setOf("saver", "balanced", "smooth", "clear", "clear60", "fast", "ultra", "clear120")
+    private val selectable = GeneratedQualityTiers.values.indices.filter { GeneratedQualityTiers.values[it] in supportedValues }
+    val values = selectable.map { GeneratedQualityTiers.values[it] }.toTypedArray()
     // A selected tier is the host's requested ceiling. RDPT can encode below it
     // when the path is congested, so avoid presenting this preference as the
     // resolution or frame rate currently being delivered.
-    val dashboardLabels = GeneratedQualityTiers.labels.map { "画质上限 · $it" }.toTypedArray()
+    val dashboardLabels = selectable.map { "画质上限 · ${GeneratedQualityTiers.labels[it]}" }.toTypedArray()
     val sessionLabels = dashboardLabels
-    /** Values the host understands, including retired tiers it maps onto current ones. */
-    val supportedValues = setOf("saver", "balanced", "smooth", "clear", "clear60", "fast", "ultra", "clear120")
     /** Tier order up to 0.3.29, when the dashboard stored a list position instead of a value. */
     private val oldOrder = arrayOf("smooth", "fast", "ultra", "clear120", "saver")
 

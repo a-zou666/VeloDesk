@@ -16,7 +16,8 @@ internal object RdptRelay {
     const val HOST = 1
     const val CLIENT = 2
     const val HEAD = 20
-    const val MAX_RELAYS = 2
+    /** RDPT has one deterministic relay line. */
+    const val MAX_RELAYS = 1
 
     data class Reply(val type: Int, val role: Int, val token: ByteArray, val value: Int)
 

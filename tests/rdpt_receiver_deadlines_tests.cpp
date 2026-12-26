@@ -283,6 +283,46 @@ void droppable_t1_skip_and_delivery_windows() {
   CHECK(second.has_delivery && second.delivered_bytes == 0 && second.delivery_window_ms >= 99);
 }
 
+void sustained_t1_backlog_preserves_every_base_reference() {
+  Receiver receiver(7, true);
+  CHECK(receive(receiver, 1000, shard(0, 100, 0, true)).size() == 1);
+  for (uint32_t i = 1; i <= 4000; i += 2) {
+    const int64_t t = 2000 + int64_t(i - 1) * 25000;
+    const auto enhancement = shard(i, 3300, 0, false, false, true);
+    CHECK(receive(receiver, t, enhancement).empty());
+    CHECK(receive(receiver, t + 16000, shard(i + 1, 100, 0, false)).empty());
+    CHECK(receiver.feedback(t + 19000).nacks.empty());
+    const auto base = receiver.poll(t + 47000);
+    CHECK(base.size() == 1 && base[0].id == i + 1 && !base[0].droppable);
+    CHECK(!receiver.key_needed() && !receiver.recovery_needed());
+    CHECK(receive(receiver, t + 48000, enhancement).empty());
+  }
+  CHECK(receiver.t1_dropped() == 2000);
+  // A missing T0 cannot be skipped as though it were T1.
+  CHECK(receive(receiver, 100010000, shard(4001, 2200, 0, false)).empty());
+  CHECK(receive(receiver, 100020000, shard(4002, 100, 0, false)).empty());
+  CHECK(receiver.poll(100060000).empty());
+  auto repaired = receive(receiver, 100070000, shard(4001, 2200, 1, false));
+  CHECK(repaired.size() == 2 && repaired[0].id == 4001 && repaired[1].id == 4002);
+}
+
+void unique_payload_across_wrap_and_synthetic_recovery() {
+  Receiver rx(7);
+  rx.set_delivery_enabled(true);
+  for (uint32_t i = 0; i < 32; ++i) {
+    auto packet = shard(i, 100, 0, i == 0);
+    CHECK(set_shard_sequence(packet, 0xfffffff0u + i));
+    const bool synthetic = i == 15 || i == 16;
+    CHECK(rx.on_packet(1000 + i * 1000, packet.data(), packet.size(), !synthetic).size() == 1);
+    if (!synthetic) CHECK(receive(rx, 1100 + i * 1000, packet).empty());
+  }
+  const Feedback f = rx.feedback(60000);
+  std::printf("WIRE unique_bytes=%u received=%u lost=%u runs=%u\n", f.delivered_bytes, f.received, f.lost, f.runs);
+  CHECK(f.has_delivery && f.delivered_bytes == 3000);
+  CHECK(f.received == 22 && f.lost == 2 && f.runs == 1);
+  CHECK(rx.feedback(100000).delivered_bytes == 0);
+}
+
 void jitter_adapts_stale_queue_threshold() {
   Receiver receiver(7);
   receiver.set_delivery_enabled(true);
@@ -328,5 +368,7 @@ int main() {
   droppable_t1_skip_and_delivery_windows();
   jitter_adapts_stale_queue_threshold();
   bounded_whole_frame_gap_recovers_before_full_deadline();
+  sustained_t1_backlog_preserves_every_base_reference();
+  unique_payload_across_wrap_and_synthetic_recovery();
   std::puts("rdpt_receiver_deadlines_tests passed");
 }

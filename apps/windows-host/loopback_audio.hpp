@@ -1,5 +1,6 @@
 #pragma once
 #include "api/audio/audio_device.h"
+#include "rtc_base/time_utils.h"
 #include "virtual_mic.hpp"
 #include <audioclient.h>
 #include <audioclientactivationparams.h>
@@ -8,11 +9,15 @@
 #include <propsys.h>
 #include <wrl/client.h>
 #include <wrl/implements.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
+#include <chrono>
 #include <condition_variable>
 #include <cmath>
-#include <deque>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <thread>
 #include <timeapi.h>
@@ -30,6 +35,7 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
     callback_=nullptr;
     callback_cv_.wait(lock,[this]{return recording_callbacks_in_flight_==0;});
     callback_=callback;
+    new_recording_callback_=true;
     return 0;
   }
   int32_t Init()override{initialized_=true;return 0;}
@@ -52,8 +58,18 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
   int32_t StartPlayout()override{if(playing_.exchange(true))return 0;if(!synthetic_)play_thread_=std::thread([this]{play_run();});return 0;}
   int32_t StopPlayout()override{playing_=false;if(play_thread_.joinable())play_thread_.join();return 0;}
   bool Playing()const override{return playing_;}
-  int32_t StartRecording()override{if(recording_.exchange(true))return 0;thread_=std::thread([this]{run();});return 0;}
-  int32_t StopRecording()override{recording_=false;if(thread_.joinable())thread_.join();return 0;}
+  int32_t StartRecording()override{
+    std::lock_guard lock(recording_mutex_);
+    if(recording_.exchange(true))return 0;
+    thread_=std::thread([this]{run();});
+    return 0;
+  }
+  int32_t StopRecording()override{
+    std::lock_guard lock(recording_mutex_);
+    recording_=false;
+    if(thread_.joinable())thread_.join();
+    return 0;
+  }
   bool Recording()const override{return recording_;}
   int32_t InitSpeaker()override{return 0;}
   bool SpeakerIsInitialized()const override{return true;}
@@ -116,6 +132,11 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
 
   // Captures all host audio except rdpplus-host.exe itself, pre-endpoint volume/mute (Win 10 2004+).
   static Microsoft::WRL::ComPtr<IAudioClient> open_process_loopback() {
+    return activate_process_loopback(nullptr);
+  }
+ private:
+  template<class T>using Com=Microsoft::WRL::ComPtr<T>;
+  static Com<IAudioClient> activate_process_loopback(const std::atomic<bool>* recording) {
 #ifdef VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK
     AUDIOCLIENT_ACTIVATION_PARAMS params{};
     params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
@@ -133,14 +154,20 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
     const HRESULT hr = ActivateAudioInterfaceAsync(
         VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient), &pv, handler.Get(), &op);
     if (FAILED(hr)) return {};
-    if (WaitForSingleObject(handler->done_, 3000) != WAIT_OBJECT_0 || FAILED(handler->hr_)) return {};
+    // A stop during activation should not have to join a three-second wait.
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    for (;;) {
+      if (recording && !recording->load()) return {};
+      const DWORD wait = WaitForSingleObject(handler->done_, recording ? 10 : 3000);
+      if (wait == WAIT_OBJECT_0) break;
+      if (wait != WAIT_TIMEOUT || std::chrono::steady_clock::now() >= limit) return {};
+    }
+    if (FAILED(handler->hr_)) return {};
     return handler->client_;
 #else
     return {};
 #endif
   }
- private:
-  template<class T>using Com=Microsoft::WRL::ComPtr<T>;
   static std::wstring device_friendly_name(IMMDevice* device){
     if(!device)return {};
     Com<IPropertyStore> props;
@@ -191,17 +218,107 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
     }
     return {};
   }
-  void deliver(const std::array<int16_t,960>& stereo){
+  // One ADM callback is 10 ms at 48 kHz, interleaved L/R before any downmix.
+  using CaptureFrame=std::array<int16_t,960>;
+  static int dtx_threshold(){
+    const auto setting=[](const char* name,int fallback,int maximum){
+      const char* value=std::getenv(name);
+      if(!value)return fallback;
+      const auto end=value+std::strlen(value);
+      int number=0;
+      const auto result=std::from_chars(value,end,number);
+      if(result.ec==std::errc{}&&result.ptr==end&&number>=0&&number<=maximum)return number;
+      std::cerr<<"LOOPBACK_AUDIO invalid_setting="<<name<<" default="<<fallback<<'\n';
+      return fallback;
+    };
+    if(!setting("RDPPLUS_AUDIO_DTX",1,1))return -1;
+    return setting("RDPPLUS_AUDIO_DTX_THRESHOLD",8,32767); // PCM16 peak, 0 = digital silence only.
+  }
+  struct SilenceGate {
+    static constexpr unsigned kHangoverFrames=500/10;
+    const int threshold;
+    unsigned quiet_frames=0;
+    bool half_packet=false;
+
+    void reset(){
+      quiet_frames=0;
+      half_packet=false;
+    }
+    bool quiet(const CaptureFrame& frame)const{
+      // Short-circuit on either channel, including a single -32768 sample.
+      return threshold>=0&&std::none_of(frame.begin(),frame.end(),[this](int sample){
+        return sample > threshold || sample < -threshold;
+      });
+    }
+    bool idle()const{
+      // Finish the usual 20 ms Opus packet before pausing. Never strand a
+      // 10 ms block in the encoder across a potentially long capture gap.
+      return quiet_frames>=kHangoverFrames&&!half_packet;
+    }
+    bool forward(bool silent){
+      if(!silent)quiet_frames=0;
+      else if(idle())return false;
+      else ++quiet_frames;
+      half_packet=!half_packet;
+      return true;
+    }
+  };
+
+  // Keep the existing 100 ms backlog limit without allocating deque blocks
+  // for every WASAPI packet, even when the endpoint sends only silence.
+  struct CaptureQueue {
+    static constexpr size_t kBlock=std::tuple_size_v<CaptureFrame>;
+    std::array<int16_t,10*kBlock> samples;
+    size_t size=0;
+    void clear(){size=0;}
+    void discard(size_t count){
+      size-=count;
+      if(size)std::memmove(samples.data(),samples.data()+count,size*sizeof(int16_t));
+    }
+    void append(const int16_t* pcm,size_t count){
+      if(size+count>samples.size()){
+        // On overflow keep the newest 20 ms, as in the original capture loop.
+        if(count>=2*kBlock){
+          if(pcm)pcm+=count-2*kBlock;
+          count=2*kBlock;
+          clear();
+        }else discard(size+count-2*kBlock);
+      }
+      if(pcm)std::copy_n(pcm,count,samples.data()+size);
+      else std::fill_n(samples.data()+size,count,0);
+      size+=count;
+    }
+    void read(CaptureFrame& out){
+      const size_t count=std::min(size,out.size());
+      std::copy_n(samples.data(),count,out.data());
+      std::fill(out.begin()+count,out.end(),0);
+      discard(count);
+    }
+  };
+  void deliver(const CaptureFrame& stereo,SilenceGate& gate){
+    const bool silent=gate.quiet(stereo);
     webrtc::AudioTransport* callback=nullptr;
     {
       std::lock_guard lock(callback_mutex_);
       callback=callback_;
       if(!callback)return;
+      if(new_recording_callback_){
+        gate.reset();
+        new_recording_callback_=false;
+      }
+      if(!gate.forward(silent))return;
       ++recording_callbacks_in_flight_;
     }
+    // Timestamp the first sample on WebRTC's clock. Never replay skipped
+    // blocks or change the ADM sample count to represent elapsed silence.
+    const int64_t capture_ns=webrtc::TimeNanos()-10000000;
     uint32_t level=0;
-    if(stereo_)callback->RecordedDataIsAvailable(stereo.data(),480,4,2,48000,10,0,0,false,level);
-    else{std::array<int16_t,480> mono;for(size_t i=0;i<480;++i)mono[i]=(int(stereo[i*2])+stereo[i*2+1])/2;callback->RecordedDataIsAvailable(mono.data(),480,2,1,48000,10,0,0,false,level);}
+    if(stereo_)callback->RecordedDataIsAvailable(stereo.data(),480,4,2,48000,10,0,0,false,level,capture_ns);
+    else{
+      std::array<int16_t,480> mono;
+      for(size_t i=0;i<480;++i)mono[i]=(int(stereo[i*2])+stereo[i*2+1])/2;
+      callback->RecordedDataIsAvailable(mono.data(),480,2,1,48000,10,0,0,false,level,capture_ns);
+    }
     {
       std::lock_guard lock(callback_mutex_);
       if(--recording_callbacks_in_flight_==0)callback_cv_.notify_all();
@@ -212,22 +329,27 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
     const HRESULT com=synthetic_?E_FAIL:CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     Com<IMMDeviceEnumerator> enumerator;Com<IAudioClient> client;Com<IAudioCaptureClient> capture;std::wstring endpoint;
     if(!synthetic_)CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,IID_PPV_ARGS(&enumerator));
-    std::deque<int16_t> pending;int check=0;uint64_t sample=0;auto deadline=std::chrono::steady_clock::now();
+    SilenceGate gate{synthetic_?-1:dtx_threshold()};
+    CaptureQueue pending;
+    int check=0;uint64_t sample=0;auto deadline=std::chrono::steady_clock::now();
     bool logged_skip=false,using_process_loopback=false,logged_process_loopback=false;
     while(recording_){
-      std::array<int16_t,960> frame{};
+      CaptureFrame frame;
       if(synthetic_){for(int i=0;i<480;++i){auto value=int16_t(std::sin(double(sample++)*6.283185307179586*440/48000)*6000);frame[i*2]=frame[i*2+1]=value;}}
       else{
         if(!using_process_loopback&&check++%100==0){
           if(!capture){
-            Com<IAudioClient> proc_client=open_process_loopback();
+            Com<IAudioClient> proc_client=activate_process_loopback(&recording_);
+            if(!recording_)break;
             if(proc_client){
               WAVEFORMATEX format{WAVE_FORMAT_PCM,2,48000,192000,4,16,0};
               const DWORD flags=AUDCLNT_STREAMFLAGS_LOOPBACK|AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM|AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
               HRESULT status=proc_client->Initialize(AUDCLNT_SHAREMODE_SHARED,flags,0,0,&format,nullptr);
               if(FAILED(status))status=proc_client->Initialize(AUDCLNT_SHAREMODE_SHARED,flags,1000000,0,&format,nullptr);
-              if(SUCCEEDED(status)&&SUCCEEDED(proc_client->GetService(IID_PPV_ARGS(&capture)))&&SUCCEEDED(proc_client->Start())){
+              Com<IAudioCaptureClient> proc_capture;
+              if(SUCCEEDED(status)&&SUCCEEDED(proc_client->GetService(IID_PPV_ARGS(&proc_capture)))&&SUCCEEDED(proc_client->Start())){
                 client=std::move(proc_client);
+                capture=std::move(proc_capture);
                 pending.clear();endpoint.clear();
                 using_process_loopback=true;
                 if(!logged_process_loopback){
@@ -255,17 +377,24 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
           }
         }
         if(capture){UINT32 count=0;HRESULT status=capture->GetNextPacketSize(&count);
-          while(SUCCEEDED(status)&&count){BYTE* bytes=nullptr;UINT32 frames=0;DWORD flags=0;
-            status=capture->GetBuffer(&bytes,&frames,&flags,nullptr,nullptr);if(FAILED(status))break;
-            if(frames<=48000){auto pcm=reinterpret_cast<int16_t*>(bytes);for(size_t i=0;i<size_t(frames)*2;++i)pending.push_back(flags&AUDCLNT_BUFFERFLAGS_SILENT?0:pcm[i]);}
-            capture->ReleaseBuffer(frames);status=capture->GetNextPacketSize(&count);
+          while(recording_&&SUCCEEDED(status)&&count){BYTE* bytes=nullptr;UINT32 frames=0;DWORD flags=0;
+            status=capture->GetBuffer(&bytes,&frames,&flags,nullptr,nullptr);
+            if(FAILED(status)||status==AUDCLNT_S_BUFFER_EMPTY||!frames)break;
+            const auto pcm=(flags&AUDCLNT_BUFFERFLAGS_SILENT)?nullptr:reinterpret_cast<const int16_t*>(bytes);
+            pending.append(pcm,size_t(frames)*2);
+            status=capture->ReleaseBuffer(frames);
+            if(FAILED(status))break;
+            status=capture->GetNextPacketSize(&count);
           }
           if(FAILED(status)){if(client)client->Stop();capture.Reset();client.Reset();pending.clear();using_process_loopback=false;check=0;}
         }
-        if(pending.size()>9600)while(pending.size()>1920)pending.pop_front();
-        for(size_t i=0;i<frame.size()&&!pending.empty();++i){frame[i]=pending.front();pending.pop_front();}
+        // A delayed WASAPI poll may return silence and an onset together.
+        // In DTX consume only the quiet prefix, never delay the first sound.
+        do{pending.read(frame);}while(pending.size&&gate.idle()&&gate.quiet(frame));
       }
-      deliver(frame);deadline+=std::chrono::milliseconds(10);auto now=std::chrono::steady_clock::now();if(deadline<now)deadline=now;std::this_thread::sleep_until(deadline);
+      if(!recording_)break;
+      deliver(frame,gate);
+      deadline+=std::chrono::milliseconds(10);auto now=std::chrono::steady_clock::now();if(deadline<now)deadline=now;std::this_thread::sleep_until(deadline);
     }
     if(client)client->Stop();capture.Reset();client.Reset();enumerator.Reset();if(SUCCEEDED(com))CoUninitialize();
   }
@@ -296,9 +425,11 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
   bool synthetic_,initialized_=false,play_initialized_=false,record_initialized_=false;
   std::atomic<bool> playing_{false},recording_{false},stereo_{true};
   std::thread thread_,play_thread_;
+  std::mutex recording_mutex_;
   std::mutex callback_registration_mutex_;
   std::mutex callback_mutex_;
   std::condition_variable callback_cv_;
   size_t recording_callbacks_in_flight_=0;
+  bool new_recording_callback_=false;
   webrtc::AudioTransport* callback_=nullptr;
 };

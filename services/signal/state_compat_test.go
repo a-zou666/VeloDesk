@@ -104,3 +104,28 @@ func TestReleaseStateReadWrite(t *testing.T) {
 	}
 	t.Logf("existing state read/write compatible: accounts=%d devices=%d grants=%d", len(r.disk.Accounts), len(r.disk.Devices), len(r.disk.Grants))
 }
+
+// A literal old record avoids inheriting new fields from the current Go type.
+func TestStateLegacyDeviceCannotAcquireUnattendedAuthority(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "accounts.json")
+	const legacy = `{"Accounts":{},"Logins":{},"Grants":{},"Devices":{"123456789":{"ID":"123456789","Name":"legacy","Owner":"owner","Secret":"old-hash","Revision":7}}}`
+	if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		r, err := loadRegistry(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := r.disk.Devices["123456789"]
+		if d == nil || d.Owner != "owner" || d.Secret != "old-hash" || d.Revision != 7 || d.HostEnabled || d.HostCredentialHash != "" {
+			t.Fatal("legacy authority or enrollment changed")
+		}
+		if r.verifyHostCredential(d.ID, "old-hash", 7) {
+			t.Fatal("legacy device secret became an unattended credential")
+		}
+		if err := r.save(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

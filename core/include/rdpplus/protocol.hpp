@@ -42,6 +42,7 @@ enum class CursorShape : uint8_t {
   appstarting = 10,
   no = 11,
   help = 12,
+  custom = 13,
 };
 inline constexpr size_t header_size = 24;
 inline constexpr size_t max_payload = 4096;

@@ -9,89 +9,167 @@ internal object RdptSlidingFec {
         h = h xor (h ushr 13)
         return ((h % 254L) + 1L).toInt()
     }
+    /** Cauchy SWRS coefficient used by the v3 negotiated window parity. */
+    fun cauchyCoefficient(row: Int, index: Int): Int {
+        require(row in 0..RdptWire.MAX_SWRS_ROW && index in 0 until RdptWire.MAX_DATA_SHARDS_PER_BLOCK)
+        return Gf256.inv((RdptWire.MAX_DATA_SHARDS_PER_BLOCK + row) xor index)
+    }
 }
 
-internal class SlidingFecDecoder(private val session: Long) {
-    private data class Equation(val base: Long, val count: Int, val seed: Long, val payload: ByteArray)
-    private val shards = LinkedHashMap<Long, ByteArray>()
-    private val equations = ArrayDeque<Equation>()
-    private var high = -1L
+internal class SlidingFecDecoder(private val session: Long, swrs: Boolean = false) {
+    private companion object {
+        const val HISTORY = 256
+        const val MAX_EQUATIONS = 48
+        const val TAIL_HEADER = RdptWire.SHARD_HEADER_SIZE - RdptWire.COMMON_SIZE
+    }
 
-    private fun unwrap(raw: Long): Long {
-        if (high < 0) return raw
-        val diff = (raw - (high and 0xFFFFFFFFL)).toInt()
-        val cand = high + diff
-        return if (cand < 0L) raw else cand
+    private class Equation(val header: RdptWire.WindowParityHeader) {
+        // One bit per column, including bit 63 of a full SWRS window.
+        var missing = -1L ushr (64 - header.windowLen)
     }
-    fun onShard(p: ByteArray, n: Int = p.size): List<ByteArray> {
-        val h = RdptWire.decodeShard(p, n)?.takeIf { it.session == session } ?: return emptyList()
-        val seq = unwrap(h.seq); if (seq > high) high = seq
-        shards[seq] = p.copyOfRange(12, n)
-        trim()
-        return solve()
+    private class Row(val coefficients: ByteArray, val rhs: ByteArray)
+    private val sequences = LongArray(HISTORY) { -1L }
+    private val tails = arrayOfNulls<ByteArray>(HISTORY)
+    private val equations = ArrayList<Equation>(MAX_EQUATIONS)
+    private var high = -1L
+    private var swrsEnabled = swrs
+
+    fun setSwrsEnabled(enabled: Boolean) {
+        if (enabled == swrsEnabled) return
+        sequences.fill(-1L)
+        tails.fill(null)
+        equations.clear()
+        high = -1L
+        swrsEnabled = enabled
     }
-    fun onParity(p: ByteArray, n: Int = p.size): List<ByteArray> {
-        val h = RdptWire.decodeWindowParity(p, n)?.takeIf { it.session == session } ?: return emptyList()
-        val base = unwrap(h.baseSeq)
-        if (base > high) high = base
-        equations.addLast(Equation(base, h.windowLen, h.seed, h.parity.copyOf()))
-        while (equations.size > 48) equations.removeFirst()
-        trim()
-        return solve()
+
+    private fun slot(seq: Long) = seq.toInt() and (HISTORY - 1)
+    private fun sequence(e: Equation, j: Int) = (e.header.baseSeq + j) and 0xFFFFFFFFL
+    private fun coefficient(e: Equation, j: Int) =
+        if (swrsEnabled) RdptSlidingFec.cauchyCoefficient(e.header.seed.toInt(), j)
+        else RdptSlidingFec.coefficient(e.header.seed, j)
+
+    // All active sequences must fit in one ring revolution, even across u32 wrap.
+    private fun admit(base: Long, count: Int): Boolean {
+        val end = (base + count - 1) and 0xFFFFFFFFL
+        if (high < 0 || (end - high).toInt() > 0) {
+            high = end
+            equations.removeAll { ((high - it.header.baseSeq) and 0xFFFFFFFFL) >= HISTORY }
+        }
+        return ((high - base) and 0xFFFFFFFFL) < HISTORY
     }
-    private fun trim() {
-        val floor = high - 255
-        shards.keys.removeAll { it < floor }
-        while (equations.isNotEmpty() && equations.first().base + equations.first().count <= floor) equations.removeFirst()
+
+    fun onShard(p: ByteArray, n: Int = p.size, idle: Boolean = false): List<ByteArray> {
+        val h = RdptWire.decodeShard(p, n, idle) ?: return emptyList()
+        if (h.session != session || !admit(h.seq, 1) || sequences[slot(h.seq)] == h.seq) return emptyList()
+        if (!remember(h.seq, p.copyOfRange(RdptWire.COMMON_SIZE, n))) return emptyList()
+        return solve(idle)
     }
-    private fun solve(): List<ByteArray> {
-        val recovered = ArrayList<ByteArray>()
-        var progress: Boolean
-        do {
-            progress = false
-            for (e in equations) {
-                val unknown = (0 until e.count).map { e.base + it }.filter { it !in shards }
-                if (unknown.isEmpty() || unknown.size > 6 || e.payload.isEmpty()) continue
-                val rows = ArrayList<IntArray>(); val rhs = ArrayList<ByteArray>()
-                for (q in equations) {
-                    val ids = (0 until q.count).map { q.base + it }
-                    val missing = ids.filter { it !in shards }
-                    if (missing.isEmpty() || missing.size > 6 || missing.any { it !in unknown }) continue
-                    val v = q.payload.copyOf()
-                    ids.forEachIndexed { j, id -> shards[id]?.let { s -> Gf256.mulAdd(v, s, minOf(v.size, s.size), RdptSlidingFec.coefficient(q.seed, j)) } }
-                    val coeff = IntArray(unknown.size)
-                    ids.forEachIndexed { j, id -> val at = unknown.indexOf(id); if (at >= 0) coeff[at] = RdptSlidingFec.coefficient(q.seed, j) }
-                    rows.add(coeff); rhs.add(v)
+
+    fun onParity(p: ByteArray, n: Int = p.size, idle: Boolean = false): List<ByteArray> {
+        val h = RdptWire.decodeWindowParity(p, n, swrsEnabled) ?: return emptyList()
+        return onValidatedParity(h, idle)
+    }
+
+    /** Takes ownership of the decoded parity bytes for elimination. */
+    fun onValidatedParity(h: RdptWire.WindowParityHeader, idle: Boolean): List<ByteArray> {
+        if (h.session != session || !admit(h.baseSeq, h.windowLen)) return emptyList()
+        val e = Equation(h)
+        for (j in 0 until h.windowLen) {
+            val seq = sequence(e, j)
+            val index = slot(seq)
+            if (sequences[index] == seq && !subtract(e, j, tails[index]!!)) return emptyList()
+        }
+        if (e.missing == 0L) return emptyList()
+        if (equations.size == MAX_EQUATIONS) equations.removeAt(0)
+        equations.add(e)
+        return solve(idle)
+    }
+
+    private fun subtract(e: Equation, j: Int, tail: ByteArray): Boolean {
+        if (tail.size > e.header.parity.size) return false
+        Gf256.mulAdd(e.header.parity, tail, tail.size, coefficient(e, j))
+        e.missing = e.missing and (1L shl j).inv()
+        return true
+    }
+
+    private fun remember(seq: Long, tail: ByteArray): Boolean {
+        sequences[slot(seq)] = seq
+        tails[slot(seq)] = tail
+        var changed = false
+        equations.removeAll { e ->
+            val j = (seq - e.header.baseSeq).toInt()
+            if (j !in 0 until e.header.windowLen || e.missing and (1L shl j) == 0L) return@removeAll false
+            changed = true
+            !subtract(e, j, tail) || e.missing == 0L
+        }
+        return changed
+    }
+
+    private fun solve(idle: Boolean): List<ByteArray> {
+        if (equations.isEmpty()) return emptyList()
+        val columns = IntArray(HISTORY) { -1 }
+        val unknown = LongArray(HISTORY)
+        var width = 0
+        val payload = equations.maxOf { it.header.payloadLen }
+        // Reduce overlapping equations together. Shorter tails are zero padded.
+        val rows = Array(equations.size) { i ->
+            val e = equations[i]
+            val row = Row(ByteArray(HISTORY), e.header.parity.copyOf(payload))
+            for (j in 0 until e.header.windowLen) {
+                if (e.missing and (1L shl j) == 0L) continue
+                val seq = sequence(e, j)
+                val index = slot(seq)
+                if (columns[index] < 0) {
+                    columns[index] = width
+                    unknown[width++] = seq
                 }
-                val rank = minOf(rows.size, unknown.size)
-                var pivot = 0
-                for (col in unknown.indices) {
-                    val r = (pivot until rows.size).firstOrNull { rows[it][col] != 0 } ?: continue
-                    val tr = rows[pivot]; rows[pivot] = rows[r]; rows[r] = tr
-                    val tb = rhs[pivot]; rhs[pivot] = rhs[r]; rhs[r] = tb
-                    val inv = Gf256.inv(rows[pivot][col])
-                    for (c in col until unknown.size) rows[pivot][c] = Gf256.mul(rows[pivot][c], inv)
-                    for (b in rhs[pivot].indices) rhs[pivot][b] = Gf256.mul(rhs[pivot][b].toInt() and 0xFF, inv).toByte()
-                    for (i in rows.indices) if (i != pivot && rows[i][col] != 0) { val f=rows[i][col]; for(c in col until unknown.size) rows[i][c] = rows[i][c] xor Gf256.mul(f,rows[pivot][c]); Gf256.mulAdd(rhs[i],rhs[pivot],minOf(rhs[i].size,rhs[pivot].size),f) }
-                    pivot++
-                }
-                for (i in rows.indices) {
-                    if (rows[i].count { it != 0 } != 1) continue
-                    val col = rows[i].indexOfFirst { it != 0 }
-                    if (rows[i][col] != 1) continue
-                    val tail = rhs[i]
-                    val len = if (tail.size >= 20) (tail[18].toInt() and 0xFF) or ((tail[19].toInt() and 0xFF) shl 8) else 0
-                    val trimmedTail = if (tail.size >= 20 && len > 0 && 20 + len <= tail.size) tail.copyOf(20 + len) else tail
-                    val datagram = ByteArray(12 + trimmedTail.size)
-                    datagram[0]=0x52; datagram[1]=0x54; datagram[2]=RdptWire.VERSION.toByte(); datagram[3]=RdptWire.SHARD.toByte()
-                    for (j in 0..3) { datagram[4+j]=(session ushr (8*j)).toByte(); datagram[8+j]=(unknown[col] ushr (8*j)).toByte() }
-                    trimmedTail.copyInto(datagram,12)
-                    if (RdptWire.decodeShard(datagram, datagram.size) != null) { shards[unknown[col]]=trimmedTail; recovered.add(datagram); progress=true }
-                }
-                if (progress) break
+                row.coefficients[columns[index]] = coefficient(e, j).toByte()
             }
-        } while (progress)
-        trim()
+            row
+        }
+        val pivots = IntArray(rows.size)
+        var rank = 0
+        for (col in 0 until width) {
+            if (rank == rows.size) break
+            val r = (rank until rows.size).firstOrNull { rows[it].coefficients[col] != 0.toByte() } ?: continue
+            val pivot = rows[r]
+            rows[r] = rows[rank]
+            rows[rank] = pivot
+            val inverse = Gf256.inv(pivot.coefficients[col].toInt() and 255)
+            fun normalize(bytes: ByteArray, range: IntRange) {
+                for (i in range) bytes[i] = Gf256.mul(bytes[i].toInt() and 255, inverse).toByte()
+            }
+            normalize(pivot.coefficients, col until width)
+            normalize(pivot.rhs, pivot.rhs.indices)
+            for (row in rows) {
+                if (row === pivot) continue
+                val factor = row.coefficients[col].toInt() and 255
+                if (factor == 0) continue
+                Gf256.mulAdd(row.coefficients, pivot.coefficients, width, factor)
+                Gf256.mulAdd(row.rhs, pivot.rhs, payload, factor)
+            }
+            pivots[rank++] = col
+        }
+
+        val recovered = ArrayList<ByteArray>()
+        for (r in 0 until rank) {
+            val col = pivots[r]
+            if ((col + 1 until width).any { rows[r].coefficients[it].toInt() != 0 }) continue
+            val tail = rows[r].rhs
+            if (tail.size <= TAIL_HEADER) continue
+            val len = RdptWire.get(tail, TAIL_HEADER - 2, 2).toInt()
+            val size = TAIL_HEADER + len
+            if (len == 0 || size > tail.size || (size until tail.size).any { tail[it].toInt() != 0 }) continue
+            val seq = unknown[col]
+            val out = java.io.ByteArrayOutputStream(RdptWire.COMMON_SIZE + size)
+            RdptWire.common(out, RdptWire.SHARD, session, seq)
+            out.write(tail, 0, size)
+            val packet = out.toByteArray()
+            if (RdptWire.decodeShard(packet, idle = idle) == null) continue
+            remember(seq, tail.copyOf(size))
+            recovered.add(packet)
+        }
         return recovered
     }
 }

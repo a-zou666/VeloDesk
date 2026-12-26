@@ -24,7 +24,7 @@ impl Phase {
     }
 }
 
-/// A route switch alone does not show the marker while video still arrives.
+/// A healthy picture needs no recovery marker.
 pub fn reconnect_visible(phase: Phase, video_frozen: bool) -> bool {
     matches!(phase, Phase::Connected | Phase::Reconnecting) && video_frozen
 }
@@ -67,31 +67,65 @@ impl InfoPanel {
     pub fn observe_metrics(&mut self, _rtt: f64, _path: &str) {}
 }
 
+/// A later LIVE transition wins over a delayed idle snapshot, including
+/// same-epoch transitions. Only a fresh media generation restarts the epoch.
+#[derive(Default)]
+pub struct IdleFence {
+    last: Option<(u64, u32, u64, bool)>,
+}
+impl IdleFence {
+    pub fn accept(&mut self, generation: u64, epoch: u32, revision: u64, idle: bool) -> bool {
+        if let Some((g, e, r, was_idle)) = self.last {
+            if generation < g || (generation == g && (epoch < e || revision < r ||
+                (epoch == e && !was_idle && idle && revision == r))) {
+                return false;
+            }
+        }
+        self.last = Some((generation, epoch, revision, idle));
+        true
+    }
+}
+
 /// Automatic recovery after the viewer core gives up on a session.
 ///
-/// When a previously working session reports a transient failure, rebuild it over the same
-/// authenticated handle with a short back-off. A session that never connected, a takeover by
-/// another device, an authorization error, or a failed compatibility resume is shown to the user.
-pub const RECONNECT_DELAYS_MS: [u64; 6] = [1000, 2000, 3000, 5000, 8000, 10000];
+/// Only transient failures enter the bounded retry series. A takeover or an
+/// authorization error ends the series even if the previous retry succeeded.
+pub const RECONNECT_DELAYS_MS: [u64; 6] = [0, 500, 1000, 2000, 4000, 8000];
 /// Connected this long without a failure: the next failure starts a fresh back-off series.
 pub const RECONNECT_STABLE: std::time::Duration = std::time::Duration::from_secs(30);
 /// A reconnect request that produced no state change at all within this time counts as failed.
 pub const RECONNECT_STUCK: std::time::Duration = std::time::Duration::from_secs(12);
 
 pub fn reconnect_allowed(reason: &str) -> bool {
-    // These failures cannot improve by immediately repeating the same session negotiation.
-    const TERMINAL: [&str; 15] = [
-        "接管", "验证", "凭证", "授权", "(401)", "(403)", "(404)", "(410)", "颜色转换", "诊断日志",
-        "不支持抗丢包线路", "拒绝了抗丢包线路", "屏蔽了 UDP", "无法创建 UDP 通道",
-        "兼容连接未能建立",
+    let lower = reason.to_ascii_lowercase();
+    // The loopback bridge wraps upstream errors in HTTP 400. Respect the
+    // underlying refusal even when the text also contains a transport error.
+    let terminal = [
+        "接管", "验证", "凭证", "授权", "撤销", "吊销", "失效", "登录", "拒绝", "用户断开", "用户主动", "手动断开", "接替",
+        "主动断开", "会话已关闭", "会话已结束", "权限", "认证", "过期", "禁止", "准入",
+        "takeover", "taken over", "revok", "revoc", "unauthor", "forbidden", "reject",
+        "auth", "denied", "expired", "user_request", "user_disconnect", "user disconnect", "user-disconnect", "disconnected by user",
+        "兼容连接未能建立", "屏蔽了 udp", "无法创建 udp 通道",
     ];
-    !TERMINAL.iter().any(|t| reason.contains(t))
+    if terminal.iter().any(|s| lower.contains(s)) {
+        return false;
+    }
+    for code in lower.split(|c: char| !c.is_ascii_digit()).filter_map(|v| v.parse::<u16>().ok()) {
+        if (400..500).contains(&code) && !matches!(code, 408 | 429) {
+            return false;
+        }
+    }
+    ["网络连接已断开", "网络中断", "网络不可用", "网络断开", "网络超时", "network error", "network failure", "transient failure", "network disconnected", "连接超时", "信令请求失败", "信令连接失败",
+     "信令请求超时", "恢复会话超时", "输入通道已关闭", "控制通道已关闭", "线路持续中断",
+     "重连无响应", "中转不通", "无法获取中继配置", "未能显示", "服务器异常", "本地请求发送失败",
+     "本地响应被截断", "timed out", "timeout", "connection reset", "connection lost",
+     "(408)", "(429)", "(500)", "(502)", "(503)", "(504)"]
+        .iter().any(|s| lower.contains(s))
 }
 
 #[derive(Default)]
 pub struct Reconnect {
     attempts: usize,
-    ever_connected: bool,
     stable_since: Option<std::time::Instant>,
     due: Option<std::time::Instant>,
     waiting_since: Option<std::time::Instant>,
@@ -103,7 +137,6 @@ impl Reconnect {
     }
     /// The picture is live again.
     pub fn connected(&mut self, now: std::time::Instant) {
-        self.ever_connected = true;
         self.waiting_since = None;
         self.due = None;
         if self.stable_since.is_none() {
@@ -125,7 +158,7 @@ impl Reconnect {
         }
         self.stable_since = None;
         self.waiting_since = None;
-        if !self.ever_connected || !reconnect_allowed(reason) || self.attempts >= RECONNECT_DELAYS_MS.len() {
+        if !reconnect_allowed(reason) || self.attempts >= RECONNECT_DELAYS_MS.len() {
             self.due = None;
             return None;
         }
@@ -153,7 +186,6 @@ impl Reconnect {
     /// The user pressed "reconnect": always allowed, with a fresh series.
     pub fn manual(&mut self, now: std::time::Instant) {
         self.attempts = 0;
-        self.ever_connected = true;
         self.due = None;
         self.waiting_since = Some(now);
     }
@@ -179,16 +211,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reconnect_backs_off_only_after_a_working_session() {
+    fn idle_fence_rejects_delayed_snapshots_across_live_and_resume() {
+        let mut f = IdleFence::default();
+        assert!(f.accept(1, 9, 3, true));
+        assert!(f.accept(1, 9, 4, false));
+        assert!(!f.accept(1, 9, 3, true));
+        assert!(!f.accept(1, 8, 5, true));
+        assert!(f.accept(2, 1, 1, true));
+        assert!(!f.accept(1, 10, 7, false));
+    }
+    #[test]
+    fn reconnect_starts_immediately_and_backs_off_once_per_failure() {
         let t0 = std::time::Instant::now();
         let mut r = Reconnect::new();
-        assert_eq!(r.failed(t0, "网络连接已断开"), None, "never connected: show the failure");
-        r.connected(t0);
+        assert_eq!(RECONNECT_DELAYS_MS[0], 0);
+        assert!(RECONNECT_DELAYS_MS[1..].iter().all(|d| *d > 0));
         let mut at = t0 + std::time::Duration::from_secs(1);
         for (i, ms) in RECONNECT_DELAYS_MS.iter().enumerate() {
             assert_eq!(r.failed(at, "网络连接已断开"), Some(std::time::Duration::from_millis(*ms)));
             assert_eq!(r.attempt(), i + 1);
-            assert!(!r.take_due(at));
+            if *ms != 0 { assert!(!r.take_due(at)); }
             at += std::time::Duration::from_millis(*ms);
             assert!(r.take_due(at));
             assert!(!r.take_due(at), "an attempt is sent once");
@@ -214,7 +256,11 @@ mod tests {
         let t0 = std::time::Instant::now();
         let mut r = Reconnect::new();
         r.connected(t0);
-        assert_eq!(r.failed(t0, "会话已被另一台设备接管"), None);
+        for reason in ["会话已被另一台设备接管", "信令请求失败：授权已撤销", "user_disconnect",
+                       "takeover", "信令请求失败：HTTP 403", "network timeout: revoked", "未知操作"] {
+            assert_eq!(r.failed(t0, reason), None);
+            assert!(!r.pending());
+        }
         assert_eq!(r.failed(t0, "连接失败 (404)，请确认电脑正在共享且没有其他连接"), None);
         assert_eq!(r.failed(t0, "抗丢包线路持续异常，兼容连接未能建立，请检查网络后手动重试。"), None);
         assert!(r.failed(t0, "信令请求失败：offer").is_some());

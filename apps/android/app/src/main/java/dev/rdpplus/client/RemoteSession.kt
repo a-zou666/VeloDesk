@@ -3,7 +3,9 @@ package dev.rdpplus.client
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.view.SurfaceHolder
 import org.webrtc.*
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import dev.rdpplus.client.rdpt.RdptControl
@@ -14,7 +16,7 @@ internal fun shouldExpireIceTimeout(graceExpired: Boolean, rdptHealthy: Boolean)
 
 class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
                     private val status: (String) -> Unit, private val receive: (Wire.Message) -> Unit,
-                    private val disconnected: (String) -> Unit, private val diagnostics: ConnectionDiagnostics,
+                    private val disconnected: (String, Boolean) -> Unit, private val diagnostics: ConnectionDiagnostics,
                     private val metrics: (String) -> Unit = {},
                     private val clipboardReceived: (String) -> Unit = {}, private val clipboardReady: () -> Unit = {},
                     private val reconnecting: (Boolean, String) -> Unit = { _, _ -> },
@@ -23,6 +25,8 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
     /** Physical screen size for the host, so the picture is encoded 1:1 for this screen. */
     private val displayLine = DisplayHint.line(context)
     private val io = Executors.newSingleThreadExecutor()
+    private val releaseWorker = Executors.newSingleThreadExecutor { task -> Thread(task, "session-release") }
+    private var cameraRelease = CompletableFuture.completedFuture<Void>(null)
     private val egl = EglBase.create()
     private val factory: PeerConnectionFactory
     private var peer: PeerConnection? = null
@@ -49,7 +53,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
             if(closed.get())return
             val now=android.os.SystemClock.elapsedRealtime()
             // The selected carrier stays fixed until this session closes.
-            markReconnecting(videoStallWatch.reconnecting(now))
+            markReconnecting(videoStallWatch.reconnecting(now, !presentationReady || rdpt?.isIdle() == true))
             main.postDelayed(this,100)
         }
     }
@@ -81,12 +85,14 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
     private fun connectionException(error: Exception) {
         if(closed.get()) return
         val now=android.os.SystemClock.elapsedRealtime()
-        if(failIfConnectionExpired(now)) return
+        val terminal = AutoReconnect.terminalFailure(error)
+        if (!terminal && failIfConnectionExpired(now)) return
         val stage=connectionClock.stage
         if(error is java.net.SocketTimeoutException) {
             diagnostics.event("CONNECT_TIMEOUT stage=${stage.code} elapsed_ms=${connectionClock.elapsed(now)} cause=http_request")
         }
-        connectionClock.stop();failure(ConnectionErrors.exception(error,stage))
+        connectionClock.stop()
+        failure(ConnectionErrors.exception(error, stage), terminal)
     }
     /** 3 s on fixed links, 15 s on cellular: a crowded cell stalls for seconds and then recovers. */
     private var iceGraceMs = 12_000L
@@ -210,59 +216,84 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         }
         return micEnabled
     }
+    private fun detachCamera() {
+        checkMainThread()
+        val cam = cameraUplink ?: return
+        if (cameraEnabled) {
+            try {
+                if (videoTransceiver?.sender?.setTrack(null, false) != true) diagnostics.event("UPLINK_CAM detach_failed")
+            } catch (error: RuntimeException) {
+                diagnostics.event("UPLINK_CAM detach_error=" + error.javaClass.simpleName)
+            }
+        }
+        cameraUplink = null
+        cameraEnabled = false
+        cameraRelease = CompletableFuture.runAsync(cam::stop, releaseWorker).whenComplete { _, error ->
+            if (error != null) diagnostics.event("UPLINK_CAM stop_error=" + (error.cause ?: error).javaClass.simpleName)
+        }
+    }
+
     fun setCameraEnabled(enabled: Boolean, front: Boolean = true): Boolean {
         checkMainThread()
         if (closed.get()) return false
+        if (enabled == cameraEnabled) return cameraEnabled
         if (enabled) {
             val tx = videoTransceiver ?: return false
-            val cam = cameraUplink ?: CameraUplink(appContext, egl.eglBaseContext, factory).also { cameraUplink = it }
-            val trk = cam.start(front) { err ->
-                main.post {
-                    if (!closed.get() && cameraEnabled) {
-                        diagnostics.event("UPLINK_CAM error=$err")
-                        setCameraEnabled(false)
-                        avChanged(micEnabled, false, "平板摄像头已断开")
+            if (!cameraRelease.isDone || cameraRelease.isCompletedExceptionally) return false
+            val cam = CameraUplink(appContext, egl.eglBaseContext, factory)
+            cameraUplink = cam
+            try {
+                val trk = cam.start(front) {
+                    main.post {
+                        if (!closed.get() && cameraUplink === cam && cameraEnabled) {
+                            diagnostics.event("UPLINK_CAM disconnected")
+                            setCameraEnabled(false)
+                            avChanged(micEnabled, false, "平板摄像头已断开")
+                        }
                     }
                 }
-            } ?: return false
-            if (!tx.sender.setTrack(trk, false)) {
-                cam.stop(); return false
+                if (trk == null || !tx.sender.setTrack(trk, false)) return false
+                cameraEnabled = true
+            } catch (error: Exception) {
+                diagnostics.event("UPLINK_CAM start_error=" + error.javaClass.simpleName)
+                return false
+            } finally {
+                if (!cameraEnabled) detachCamera()
             }
-            cameraEnabled = true
-            AvForegroundService.sync(appContext, micEnabled, cameraEnabled)
-            diagnostics.event("UPLINK_CAM on front=${cam.frontFacing}")
+            diagnostics.event("UPLINK_CAM on front=" + cam.frontFacing)
         } else {
-            try { videoTransceiver?.sender?.setTrack(null, false) } catch (_: Exception) {}
-            cameraUplink?.stop()
-            cameraEnabled = false
-            AvForegroundService.sync(appContext, micEnabled, cameraEnabled)
+            detachCamera()
             diagnostics.event("UPLINK_CAM off")
         }
+        AvForegroundService.sync(appContext, micEnabled, cameraEnabled)
         return cameraEnabled
     }
-    fun switchCamera(onSwitched: ((Boolean) -> Unit)? = null): Boolean = cameraUplink?.switchCamera(
-        onDone = { front ->
-            main.post {
-                if (!closed.get() && cameraEnabled) {
-                    diagnostics.event("UPLINK_CAM switch front=$front")
-                    onSwitched?.invoke(front)
+    fun switchCamera(onSwitched: ((Boolean) -> Unit)? = null): Boolean {
+        val cam = cameraUplink ?: return false
+        return cam.switchCamera(
+            onDone = { front ->
+                main.post {
+                    if (!closed.get() && cameraEnabled && cameraUplink === cam) {
+                        diagnostics.event("UPLINK_CAM switch front=$front")
+                        onSwitched?.invoke(front)
+                    }
                 }
-            }
-        },
-        onError = { err ->
-            main.post {
-                if (!closed.get() && cameraEnabled) {
-                    diagnostics.event("UPLINK_CAM switch_error=$err")
-                    if (err.contains("No camera", ignoreCase = true)) {
-                        avChanged(micEnabled, cameraEnabled, "没有可切换的其他摄像头")
-                    } else {
-                        setCameraEnabled(false)
-                        avChanged(micEnabled, false, "切换摄像头失败，已关闭上传")
+            },
+            onError = { err ->
+                main.post {
+                    if (!closed.get() && cameraEnabled && cameraUplink === cam) {
+                        diagnostics.event("UPLINK_CAM switch_error=$err")
+                        if (err.contains("No camera", ignoreCase = true)) {
+                            avChanged(micEnabled, cameraEnabled, "没有可切换的其他摄像头")
+                        } else {
+                            setCameraEnabled(false)
+                            avChanged(micEnabled, false, "切换摄像头失败，已关闭上传")
+                        }
                     }
                 }
             }
-        }
-    ) == true
+        )
+    }
     private var track: VideoTrack? = null
     private var quality = QualityTiers.DEFAULT
     private var cellular = false
@@ -294,7 +325,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
     }
     private val renderSink = VideoSink { frame ->
         if (!closed.get() && webrtcDesktopVideo && videoSelection.webrtcSelected) {
-            present(frame)
+            if (!present(frame)) return@VideoSink
             if (webrtcFallbackFrameSeen.compareAndSet(false, true)) main.post {
                 if (!closed.get()) {
                     main.removeCallbacks(rdptFallbackTimeout)
@@ -308,12 +339,63 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
     private companion object {
         const val RDPT_RECOVERING = "画面恢复中…"
     }
-    private fun present(frame: VideoFrame) {
-        if(closed.get())return
+    private val presentationLock = Any()
+    private var activityVisible = true
+    private var surfaceAvailable = false
+    @Volatile private var presentationReady = false
+    private var submission = 0L
+    private val surfaceEvents = object : SurfaceHolder.Callback {
+        override fun surfaceCreated(holder: SurfaceHolder) {
+            surfaceAvailable = true
+            updatePresentation()
+        }
+        override fun surfaceDestroyed(holder: SurfaceHolder) {
+            surfaceAvailable = false
+            updatePresentation()
+        }
+        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+    }
+
+    fun setViewerVisible(visible: Boolean) {
+        checkMainThread()
+        activityVisible = visible
+        updatePresentation()
+    }
+
+    private fun updatePresentation() = synchronized(presentationLock) {
+        val ready = !closed.get() && activityVisible && surfaceAvailable
+        if (presentationReady != ready) {
+            presentationReady = ready
+            submission++
+            rdpt?.setPresentationAvailable(ready)
+        }
+    }
+
+    private fun recordPresentation() {
         sinkFrames.incrementAndGet()
         videoStallWatch.frame(android.os.SystemClock.elapsedRealtime())
-        if(reconnectShown.get())main.post { if(!closed.get())markReconnecting(false) }
+        if (reconnectShown.get()) main.post { if (!closed.get()) markReconnecting(false) }
+    }
+
+    private fun present(frame: VideoFrame, rendered: (() -> Unit)? = null): Boolean = synchronized(presentationLock) {
+        if (closed.get() || !presentationReady || !renderer.holder.surface.isValid) return false
+        if (rendered != null) {
+            // RDPT uses a single SurfaceTextureHelper texture. Its next frame cannot
+            // arrive until the renderer releases this one. Supersede any listener
+            // left by a dropped submission, including callbacks from an old surface.
+            val id = ++submission
+            renderer.addFrameListener({
+                synchronized(presentationLock) {
+                    if (id == submission && !closed.get() && presentationReady && renderer.holder.surface.isValid) {
+                        recordPresentation()
+                        rendered()
+                    }
+                }
+            }, 0f) // Post-draw notification without allocating a bitmap or reading pixels.
+        }
         renderer.onFrame(frame)
+        if (rendered == null) recordPresentation()
+        true
     }
     private val statsTick = object: Runnable {
         override fun run() {
@@ -427,15 +509,18 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
             .setVideoEncoderFactory(DefaultVideoEncoderFactory(egl.eglBaseContext, true, true)).createPeerConnectionFactory()
         audioDevice.release()
         renderer.init(egl.eglBaseContext, null)
+        renderer.holder.addCallback(surfaceEvents)
+        surfaceAvailable = renderer.holder.surface.isValid
+        updatePresentation()
         renderer.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
         renderer.setEnableHardwareScaler(true)
         main.post(videoStallTick)
     }
     private fun report(text: String) { main.post { if (!closed.get()) status(text) } }
-    private fun failure(text: String) {
+    private fun failure(text: String, terminal: Boolean = false) {
         main.post { if (!closed.get()) {
             diagnostics.event("SESSION_FAILURE $text")
-            markReconnecting(false); disconnected(text)
+            markReconnecting(false); disconnected(text, terminal)
             diagnosticUploader?.flush()
         } }
     }
@@ -446,20 +531,22 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         override fun onSetFailure(error: String) = failure("协商失败：$error")
     }
     /** [cellular] asks the host for a lower ceiling (see quality.hpp); older hosts ignore the line. */
-    fun connect(link: String, quality: String = QualityTiers.DEFAULT, cellular: Boolean = false, startedAt: Long = android.os.SystemClock.elapsedRealtime(), reconnectAttempt: Int = 0) {
+    fun connect(link: String, quality: String = QualityTiers.DEFAULT, cellular: Boolean = false,
+                startedAt: Long = android.os.SystemClock.elapsedRealtime(), reconnectAttempt: Int = 0,
+                accessTicket: String = "", suppliedIce: Pairing.Ice? = null) {
         checkMainThread()
         check(peer == null)
         require(quality in QualityTiers.supportedValues);this.quality=quality;this.cellular=cellular;iceGraceMs=if(cellular)15_000L else 12_000L;iceGrace=ConnectionGrace(iceGraceMs)
         if (cellular) diagnostics.event("NETWORK_CAP cellular 4Mbps/60fps")
         connectionClock.begin(startedAt); main.post(connectionTick)
-        val client = Pairing(link,diagnostics)
+        val client = Pairing(link,diagnostics,accessTicket,suppliedIce)
         pairing = client
-        val diagnosticDirectory = java.io.File(java.io.File(appContext.filesDir, "diagnostic-outbox"), client.diagnosticScope())
+        val diagnosticDirectory = client.diagnosticDestination().directory(appContext.filesDir)
         val logFailure: (String) -> Unit = { message -> android.util.Log.w("VeloDeskDiagnostics", message); Unit }
         val diagnosticQueue = DiagnosticSpool.current(diagnosticDirectory, DiagnosticDevice.id(appContext), diagnostics.deviceLabel(), logFailure)
         val uploader = DiagnosticUploader(diagnosticQueue,
             send = { payload -> client.request("POST", "/v1/diag-log", payload, budgetMs = 3000L, contentType = "application/json") },
-            failure = logFailure, historyDirectory = diagnosticDirectory)
+            failure = logFailure, historyDirectory = diagnosticDirectory, routineUploads = false)
         diagnosticUploader = uploader
         detachDiagnosticUpload = diagnostics.observeUploads { line -> uploader.offer(line) }
         diagnostics.event("SESSION_OPEN reconnect_attempt=$reconnectAttempt ${diagnostics.uploadContext()}")
@@ -475,7 +562,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
     }
     /** All WebRTC media and data use the same server relay. */
     private fun configuration(ice: Pairing.Ice) = PeerConnection.RTCConfiguration(listOf(
-        PeerConnection.IceServer.builder(ice.urls).setUsername(ice.username).setPassword(ice.password).createIceServer()
+        PeerConnection.IceServer.builder(ice.urls.first()).setUsername(ice.username).setPassword(ice.password).createIceServer()
     )).apply {
         sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
         iceTransportsType = PeerConnection.IceTransportsType.RELAY
@@ -575,6 +662,10 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
                 }
             })
         }
+        // Do not wait for the host's capability bitmap before opening the RDPT
+        // SCTP stream. The stream setup and decoder infrastructure can overlap
+        // ICE authentication and the first-frame path.
+        createRdptChannel()
         peer!!.createOffer(observer { sdp -> if (sdp != null) peer?.setLocalDescription(observer {}, sdp) }, MediaConstraints())
         report("正在建立加密连接…")
         main.post(statsTick)
@@ -641,24 +732,37 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         diagnostics.event("END_REASON INPUT_CHANNEL_CLOSED"); failure("输入通道已关闭")
     }
     private fun checkMainThread() { check(Looper.myLooper() === Looper.getMainLooper()) { "WebRTC ownership must stay on main" } }
-    private fun disposePeer(pc: PeerConnection) {
-        // Detach the peer on main before calling here. Native close/dispose may wait for
-        // WebRTC worker threads, so it runs off main, but the caller must not release the
-        // factory before it returns: the audio device module lives in the factory and its
-        // playout thread would keep calling nativeGetPlayoutData on released native state.
-        val release = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "peer-release") }
-        try {
-            val finished = SessionTeardown.releasePeer(release,
-                close = { diagnostics.event("PEER_DISPOSE_BEGIN thread=${Thread.currentThread().name}"); pc.close() },
-                dispose = { pc.dispose(); diagnostics.event("PEER_DISPOSE_END thread=${Thread.currentThread().name}") })
-            if (!finished) diagnostics.event("PEER_DISPOSE_TIMEOUT ms=${SessionTeardown.PEER_TIMEOUT_MS}")
-        } finally { release.shutdown() }
+    private fun releaseNative(pc: PeerConnection?) {
+        // Camera stop and decoder shutdown already own earlier slots on this same worker.
+        val release = SessionTeardown.enqueue(releaseWorker,
+            close = { diagnostics.event("PEER_DISPOSE_BEGIN"); pc?.close() },
+            dispose = { pc?.dispose(); diagnostics.event("PEER_DISPOSE_END") },
+            afterDispose = {
+                renderer.release()
+                cameraRelease.join()
+                factory.dispose()
+                egl.release()
+            },
+            closeFailure = { diagnostics.event("PEER_CLOSE_ERROR type=" + it.javaClass.simpleName) })
+        release.whenComplete { _, error ->
+            if (error != null) {
+                val type = (error.cause ?: error).javaClass.simpleName
+                android.util.Log.e("VeloDesk", "NATIVE_RELEASE_ERROR type=$type")
+            }
+        }
+        main.postDelayed({
+            if (!release.isDone) diagnostics.event("PEER_DISPOSE_TIMEOUT ms=" + SessionTeardown.PEER_TIMEOUT_MS)
+        }, SessionTeardown.PEER_TIMEOUT_MS)
+        releaseWorker.shutdown()
     }
     private fun scheduleOfferProbe() {
         if (closed.get() || offerSent.get()) return
         main.removeCallbacks(offerProbe)
         val remaining = (OfferGate.DEADLINE_MS - (android.os.SystemClock.elapsedRealtime() - gatheringStarted)).coerceAtLeast(0)
-        main.postDelayed(offerProbe, minOf(OfferGate.QUIET_MS, remaining))
+        // The relay candidate callback is the completion signal. Once gathering
+        // is complete, submit on the next main-loop turn instead of waiting for
+        // an arbitrary quiet batch.
+        main.postDelayed(offerProbe, if (gatheringComplete) 0L else minOf(25L, remaining))
     }
     private fun submitOffer() {
         if (closed.get() || offerSent.get()) return
@@ -666,7 +770,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         val candidates = sdp.lineSequence().filter { it.startsWith("a=candidate:") }.toList()
         val relays = candidates.count { it.contains(" typ relay") }
         val now = android.os.SystemClock.elapsedRealtime()
-        when (OfferGate.decide(now - gatheringStarted, now - lastCandidateAt, gatheringComplete, relays)) {
+        when (OfferGate.decideRelayComplete(now - gatheringStarted, gatheringComplete, relays)) {
             OfferGate.Decision.WAIT -> { scheduleOfferProbe(); return }
             OfferGate.Decision.FAIL -> {
                 diagnostics.event("CANDIDATE_COLLECTION_TIMEOUT")
@@ -691,7 +795,17 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
                 while(!closed.get() && connectionClock.active()) {
                     if (closed.get()) return@execute
                     if(failIfConnectionExpired(android.os.SystemClock.elapsedRealtime())) return@execute
-                    val (result, answer) = client.request("GET", "/v1/answer?id=$body",budgetMs=connectionClock.remaining(android.os.SystemClock.elapsedRealtime()))
+                    val remaining = connectionClock.remaining(android.os.SystemClock.elapsedRealtime())
+                    val (result, answer) = try {
+                        client.request("GET", "/v1/answer?id=$body", budgetMs = remaining)
+                    } catch (timeout: java.net.SocketTimeoutException) {
+                        // Retry just the idempotent read. Do not repost the offer or restart the clock.
+                        diagnostics.event("ANSWER_POLL_TIMEOUT")
+                        continue
+                    }
+                    if (!connectionClock.active() || closed.get()) return@execute
+                    if (result != 200 && result != 204) throw SignalHttpException(result)
+                    if (failIfConnectionExpired(android.os.SystemClock.elapsedRealtime())) return@execute
                     if (result == 200) {
                         diagnostics.event("ANSWER_HTTP 200")
                         diagnostics.description("REMOTE_ANSWER", answer)
@@ -699,7 +813,8 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
                         main.post { if (!closed.get()) peer?.setRemoteDescription(observer {}, SessionDescription(SessionDescription.Type.ANSWER, answer)) }
                         return@execute
                     }
-                    if(result != 204) throw SignalHttpException(result); Thread.sleep(200)
+                    // No whole second of long-poll budget is left near the deadline.
+                    if (remaining < 3000L) Thread.sleep(minOf(100L, connectionClock.remaining(android.os.SystemClock.elapsedRealtime())))
                 }
             } catch (e: Exception) { diagnostics.event("SIGNAL_ERROR ${e.javaClass.simpleName}");connectionException(e) }
         }
@@ -708,13 +823,21 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
     fun enableRdptCapability() {
         if(closed.get()||rdptPermitted)return
         rdptPermitted=true
+        if (rdptChannel == null) createRdptChannel()
+        rdptChannel?.let { dc ->
+            if (open(dc)) startRdpt()
+        }
+    }
+    /** Create SCTP early so RDPT authentication and decoder setup overlap host capability delivery. */
+    private fun createRdptChannel() {
+        if (closed.get() || rdptChannel != null) return
         rdptChannel=peer?.createDataChannel(RdptControl.LABEL,DataChannel.Init())?.also { dc ->
             dc.registerObserver(object:DataChannel.Observer {
                 override fun onBufferedAmountChange(previousAmount:Long){}
                 override fun onStateChange(){main.post{ if(!closed.get()&&dc===rdptChannel) {
                     diagnostics.event("RDPT_CHANNEL_STATE ${dc.state()}")
                     when(dc.state()) {
-                        DataChannel.State.OPEN -> startRdpt()
+                        DataChannel.State.OPEN -> if (rdptPermitted) startRdpt()
                         DataChannel.State.CLOSED -> {
                             if (webrtcDesktopVideo) diagnostics.event("RDPT_CHANNEL_CLOSED media=webrtc")
                             else { val r=rdpt; if(r!=null)r.stop("channel_closed",false) else rdptGiveUp("channel_closed") }
@@ -738,10 +861,10 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
             })
             // The channel can turn OPEN before the observer is registered (the SCTP transport is already up),
             // and that state change is then never delivered: check once here, like the clipboard channel does.
-            main.post{ if(!closed.get()&&dc===rdptChannel){ diagnostics.event("RDPT_CHANNEL_CREATED ${dc.state()}"); if(open(dc))startRdpt() } }
+            main.post{ if(!closed.get()&&dc===rdptChannel){ diagnostics.event("RDPT_CHANNEL_CREATED ${dc.state()}"); if(rdptPermitted && open(dc))startRdpt() } }
             main.postDelayed(rdptOpenTimeout,10_000)
         }
-        if(rdptChannel==null){diagnostics.event("RDPT_CHANNEL_CREATE_FAILED");if(videoSelection.selectWebrtc())activateCompatibility()}
+        if(rdptChannel==null){diagnostics.event("RDPT_CHANNEL_CREATE_FAILED");if(rdptPermitted && videoSelection.selectWebrtc())activateCompatibility()}
     }
     /** Hosts without RDPT keep the original relay video track. */
     fun rdptUnsupported() {
@@ -764,14 +887,17 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         main.removeCallbacks(rdptOpenTimeout)
         if (!open(rdptChannel)) { rdptGiveUp("channel"); return }
         diagnostics.event("RDPT_BEGIN topology=relay")
-        rdpt = RdptVideo(egl.eglBaseContext, diagnostics, main,
+        rdpt = RdptVideo(egl.eglBaseContext, diagnostics, main, releaseWorker,
             send = ::sendRdptControl,
-            relay = ice?.let { i -> RdptVideo.Relay(i.rdptRelay.mapNotNull { dev.rdpplus.client.rdpt.RdptRelay.parseEntry(it) }, i.username, i.password) },
-            present = { frame ->
-                if (closed.get() || rdptGaveUp || !videoSelection.acceptRdptFrame()) false
-                else { present(frame); true }
+            relay = ice?.let { i ->
+                i.rdptRelay.firstOrNull()?.let { dev.rdpplus.client.rdpt.RdptRelay.parseEntry(it) }
+                    ?.let { RdptVideo.Relay(it, i.username, i.password) }
+            },
+            present = { frame, rendered ->
+                if (!closed.get() && !rdptGaveUp && videoSelection.acceptRdptFrame()) present(frame, rendered)
             },
             changed = ::rdptChanged)
+        rdpt?.setPresentationAvailable(presentationReady)
         rdpt?.begin()
     }
     /** A failure after RDPT has produced a frame ends this session without changing carriers. */
@@ -893,6 +1019,8 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
     fun close() {
         checkMainThread()
         if (!closed.compareAndSet(false, true)) return
+        renderer.holder.removeCallback(surfaceEvents)
+        updatePresentation()
         connectionClock.stop();main.removeCallbacks(connectionTick)
         main.removeCallbacks(offerProbe)
         main.removeCallbacks(statsTick)
@@ -906,8 +1034,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         try { localAudioSource?.dispose() } catch (_: Exception) {}
         localAudioTrack = null; localAudioSource = null; micEnabled = false
         updateCommunicationAudio(false)
-        try { videoTransceiver?.sender?.setTrack(null, false) } catch (_: Exception) {}
-        cameraUplink?.stop(); cameraUplink = null; cameraEnabled = false
+        detachCamera()
         AvForegroundService.sync(appContext, false, false)
         rdpt?.stop("close",false);rdpt=null
         rdptChannel?.unregisterObserver();rdptChannel?.close();rdptChannel?.dispose();rdptChannel=null
@@ -919,10 +1046,7 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         channel?.unregisterObserver(); channel?.close()
         channel?.dispose();channel=null
         val primary=peer;peer=null
-        // disposePeer waits for the native close/dispose, so the factory (and the audio
-        // device module it owns) is only released once the peer's streams have stopped.
-        if(primary != null)disposePeer(primary)
-        factory.dispose(); renderer.release(); egl.release()
+        releaseNative(primary)
         detachDiagnosticUpload?.invoke(); detachDiagnosticUpload = null
         val flushed = diagnosticUploader?.close(); diagnosticUploader = null
         // Keep room authentication alive while the final diagnostics batches are sent.

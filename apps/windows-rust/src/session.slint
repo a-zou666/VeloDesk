@@ -68,6 +68,7 @@ export component SessionWindow inherits Window {
     in property <image> video;
     in property <string> device-name;
     in property <string> status: "正在连接…";
+    in property <bool> idle: false;
     in property <string> path: "未取得";
     in property <string> duration: "00:00";
     in property <string> network: "正在测量";
@@ -106,6 +107,8 @@ export component SessionWindow inherits Window {
     in-out property <bool> clipboard: true;
     in property <[string]> quality-labels;
     in-out property <int> quality-index;
+    in property <bool> quality-pending;
+    in property <string> quality-error;
     in-out property <string> message-text;
     in-out property <bool> text-open;
     in-out property <bool> smooth-wheel: true;
@@ -147,7 +150,7 @@ export component SessionWindow inherits Window {
         if root.connected && root.status-open : Rectangle {
             background: #131b1aeb; border-width: 1px; border-color: #364744;
             x: 12px; y: 12px + (root.bar-height - root.pinned-bar-height) * 1px; height: 36px; width: min(820px, parent.width - 24px); border-radius: 10px;
-            Text { text: (root.view-only ? "正在查看 " : "正在控制 ") + root.device-name + " · 已加密 · " + root.path + " · " + root.duration + " · " + root.telemetry-smoothness + " · " + root.telemetry-rtt + " · " + root.telemetry-quality + " · " + root.telemetry-fps + " · " + root.telemetry-bandwidth; color: root.smoothness-level == 2 ? #f6b8ae : root.smoothness-level == 1 ? #f2c97d : #f4efe4; overflow: elide; vertical-alignment: center; x: 12px; width: parent.width - 24px; }
+            Text { text: (root.view-only ? "正在查看 " : "正在控制 ") + root.device-name + " · 已加密 · " + root.path + (root.idle ? " · 空闲保持" : "") + " · " + root.duration + " · " + root.telemetry-smoothness + " · " + root.telemetry-rtt + " · " + root.telemetry-quality + " · " + root.telemetry-fps + " · " + root.telemetry-bandwidth; color: root.smoothness-level == 2 ? #f6b8ae : root.smoothness-level == 1 ? #f2c97d : #f4efe4; overflow: elide; vertical-alignment: center; x: 12px; width: parent.width - 24px; }
         }
         if root.captured : Rectangle {
             background: #131b1ad9; border-width: 1px; border-color: #30413e; border-radius: 12px;
@@ -190,11 +193,11 @@ export component SessionWindow inherits Window {
     }
 
     in property <string> keyboard-error;
-    if root.connected && root.keyboard-error != "" : Rectangle {
+    if root.connected && (root.keyboard-error != "" || root.quality-error != "") : Rectangle {
         x: (parent.width - self.width) / 2; y: root.bar-height * 1px + 12px;
         width: min(580px, parent.width - 24px); height: 48px;
         background: #131b1af5; border-radius: 8px;
-        Text { text: root.keyboard-error; color: #ffcdab; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+        Text { text: root.quality-error != "" ? root.quality-error : root.keyboard-error; color: #ffcdab; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
     }
 
     // Translucent top-center pull-tab only when fullscreen bar is collapsed.
@@ -336,8 +339,8 @@ export component SessionWindow inherits Window {
                         alignment: center;
                         HudAction {
                             compact: !root.surface;
-                            text: "画质";
-                            enabled: root.connected && root.quality-labels.length > 1;
+                            text: root.quality-pending ? "切换中…" : "画质";
+                            enabled: root.connected && !root.quality-pending && root.quality-labels.length > 1;
                             primary: root.quality-open;
                             reason: "连接后可切换画质";
                             clicked => {

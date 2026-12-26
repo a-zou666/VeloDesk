@@ -22,7 +22,7 @@ internal class CameraUplink(
     var frontFacing = true; private set
 
     fun start(front: Boolean = true, onError: ((String) -> Unit)? = null): VideoTrack? {
-        stop()
+        check(capturer == null)
         val enumerator = Camera2Enumerator(context)
         val names = enumerator.deviceNames
         if (names.isEmpty()) return null
@@ -38,21 +38,15 @@ internal class CameraUplink(
             override fun onCameraClosed() {}
         }
         val cap = enumerator.createCapturer(chosen, events) ?: return null
-        val texHelper = SurfaceTextureHelper.create("RdptCam", egl)
-        val src = factory.createVideoSource(cap.isScreencast)
-        cap.initialize(texHelper, context.applicationContext, src.capturerObserver)
-        try {
-            cap.startCapture(1280, 720, 30)
-        } catch (e: Exception) {
-            try { cap.dispose() } catch (_: Exception) {}
-            try { src.dispose() } catch (_: Exception) {}
-            try { texHelper.dispose() } catch (_: Exception) {}
-            return null
-        }
-        val vt = factory.createVideoTrack("tablet-cam", src)
+        // Assign ownership as we go so even partial startup is released on the worker.
         capturer = cap
+        val texHelper = SurfaceTextureHelper.create("RdptCam", egl) ?: return null
         helper = texHelper
+        val src = factory.createVideoSource(cap.isScreencast)
         source = src
+        cap.initialize(texHelper, context.applicationContext, src.capturerObserver)
+        cap.startCapture(1280, 720, 30)
+        val vt = factory.createVideoTrack("tablet-cam", src)
         track = vt
         return vt
     }
@@ -71,15 +65,13 @@ internal class CameraUplink(
         return true
     }
 
+    /** Called once, after the sender is detached and ownership has moved off main. */
     fun stop() {
-        val cap = capturer; capturer = null
-        val t = track; track = null
-        val src = source; source = null
-        val h = helper; helper = null
-        try { cap?.stopCapture() } catch (_: Exception) {}
-        try { cap?.dispose() } catch (_: Exception) {}
-        try { t?.dispose() } catch (_: Exception) {}
-        try { src?.dispose() } catch (_: Exception) {}
-        try { h?.dispose() } catch (_: Exception) {}
+        check(android.os.Looper.myLooper() !== android.os.Looper.getMainLooper())
+        capturer?.stopCapture()
+        capturer?.dispose()
+        track?.dispose()
+        source?.dispose()
+        helper?.dispose()
     }
 }
