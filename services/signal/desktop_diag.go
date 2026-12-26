@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -8,10 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -361,20 +364,22 @@ func (d *desktopBridge) uploadDiagnosticsBounded(timeout time.Duration) (int, er
 }
 
 func uploadHostLogTail(contexts map[string]desktopDiagnosticRequest, remote *pinnedRemote, profilePath, sessionDir string) (int, error) {
-	if sessionDir == "" {
+	paths := []string{}
+	if sessionDir != "" {
+		paths = append(paths, filepath.Join(sessionDir, "rdpplus-host.exe.log"))
+	}
+	if runtime.GOOS == "windows" {
+		programData := os.Getenv("ProgramData")
+		if programData == "" {
+			programData = `C:\ProgramData`
+		}
+		systemPath := filepath.Join(programData, "VeloDesk", "Host", "session", "rdpplus-host.exe.log")
+		if len(paths) == 0 || !strings.EqualFold(paths[0], systemPath) {
+			paths = append(paths, systemPath)
+		}
+	}
+	if len(paths) == 0 {
 		return 0, nil
-	}
-	path := filepath.Join(sessionDir, "rdpplus-host.exe.log")
-	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	lines := strings.Split(strings.TrimRight(string(data), "\r\n"), "\n")
-	if len(lines) > 200 {
-		lines = lines[len(lines)-200:]
 	}
 	events := make([]hostDiagnosticEvent, 0, 60)
 	session, err := newDiagnosticUUID()
@@ -428,21 +433,71 @@ func uploadHostLogTail(contexts map[string]desktopDiagnosticRequest, remote *pin
 		events = events[:0]
 		return nil
 	}
-	for _, line := range lines {
-		clean, at, keep := hostDiagnosticLine(line, time.Now())
-		if !keep {
-			continue
-		}
-		seq++
-		events = append(events, hostDiagnosticEvent{Seq: seq, At: at.UTC().Format(time.RFC3339Nano), Line: clean})
-		if len(events) == 60 {
-			if err = flush(); err != nil {
-				return uploaded, err
+	for pathIndex, path := range paths {
+		file, openErr := os.Open(path)
+		if openErr != nil {
+			if os.IsNotExist(openErr) || pathIndex > 0 {
+				continue
 			}
+			return uploaded, openErr
+		}
+		openErr = scanCommittedHostLogRows(file, func(row []byte) error {
+			clean, at, keep := hostDiagnosticLine(string(row), time.Now())
+			if !keep {
+				return nil
+			}
+			seq++
+			events = append(events, hostDiagnosticEvent{Seq: seq, At: at.UTC().Format(time.RFC3339Nano), Line: clean})
+			if len(events) == 60 {
+				return flush()
+			}
+			return nil
+		})
+		closeErr := file.Close()
+		if openErr != nil {
+			return uploaded, openErr
+		}
+		if closeErr != nil {
+			return uploaded, closeErr
 		}
 	}
 	if err = flush(); err != nil {
 		return uploaded, err
 	}
 	return uploaded, nil
+}
+
+func scanCommittedHostLogRows(file *os.File, fn func([]byte) error) error {
+	reader := bufio.NewReaderSize(file, 32<<10)
+	var row []byte
+	tooLong := false
+	for {
+		part, err := reader.ReadSlice('\n')
+		if len(part) > 0 {
+			if !tooLong {
+				if len(row)+len(part) > diagRequestMax {
+					tooLong = true
+					row = nil
+				} else {
+					row = append(row, part...)
+				}
+			}
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !tooLong && len(row) > 1 {
+			if err := fn(row[:len(row)-1]); err != nil {
+				return err
+			}
+		}
+		row = nil
+		tooLong = false
+	}
 }

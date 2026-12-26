@@ -328,8 +328,7 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
    notify(RPV_CONNECTING,resume ? "正在重新连接" : "正在建立加密连接");
    primary=make_peer(); active_video=primary; sync_audio();
    create_channel(primary,"rdpplus-input-v1");
-   rdpt_channel_retry=false; rdpt_channel_created=true; rdpt_channel_at=now();
-   create_channel(primary,"rdpplus-rdpt-v1");
+   rdpt_channel_retry=false; rdpt_channel_created=false; rdpt_channel_at=0;
    offer(primary);
  }
  void start(){if(started)throw std::runtime_error("Session already started");started=true;begin_peer(false);}
@@ -344,18 +343,19 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
      if(d!=rdpt_channel)return;
      if(open(d))start_rdpt();
      else if(d->state()==webrtc::DataChannelInterface::kClosed) {
-       // Some hosts accept DCEP only after sending welcome. Re-open that
-       // same control channel once, on the same peer, before negotiation.
-       // Never replace an accepted answer or an established video session.
+        // Re-open the same control channel once if DCEP closes before it opens.
+        // The creation deadline is reset only for the replacement channel.
        post([this,id,d]{
          if(id!=primary || d!=rdpt_channel || state==RPV_FAILED)return;
          if(!rdpt_channel_retry && !rdpt_committed &&
              (!rdpt || rdpt->state()==RdptViewer::State::offered)) {
            if(rdpt) { rdpt->stop("early_channel_close", false); rdpt.reset(); }
            rdpt_channel=nullptr; rdpt_attempted=false; rdpt_channel_retry=true;
-           rdpt_channel_at=now();
-           event("RDPT_CHANNEL_WAIT_WELCOME");
-           if(welcomed)create_channel(primary,"rdpplus-rdpt-v1");
+           event("RDPT_CHANNEL_RETRY");
+           if(rdpt_channel_created) {
+              rdpt_channel_at=now();
+              create_channel(primary,"rdpplus-rdpt-v1");
+            }
          } else if(rdpt)stop_rdpt("channel_closed",false);
          else give_up_rdpt("channel_closed");
        });
@@ -416,8 +416,6 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
  if(!b.binary){std::string text(b.data.cdata<char>(),b.size());if(text=="session-takeover"){d->Send(webrtc::DataBuffer("session-takeover-ack"));fail("会话已被另一台设备接管");}return;}
  auto msg=rp::decode({b.data.data(),b.size()});if(!msg)return;
  if(msg->type==rp::Type::welcome){if(epoch&&epoch!=msg->epoch)throw std::runtime_error("Session epoch changed");epoch=msg->epoch;width.store(uint32_t(rp::get(msg->payload,0,4)),std::memory_order_relaxed);height.store(uint32_t(rp::get(msg->payload,4,4)),std::memory_order_relaxed);if(!welcomed){welcomed=true;
-     if(rdpt_channel_retry && !rdpt_channel)create_channel(primary,"rdpplus-rdpt-v1");
-     start_rdpt();
      if(state==RPV_FAILED)return;
      create_channel(primary,"rdpplus-clipboard-v1");
    }
@@ -428,6 +426,9 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
  if(msg->type!=rp::Type::welcome&&msg->sequence<=last_delivered)return;last_delivered=msg->sequence;
  if(msg->type==rp::Type::cursor){uint64_t applied=rp::get(msg->payload,0,8);last_applied=applied;auto it=input_times.find(applied);if(it!=input_times.end()){input_samples.push_back(double(now()-it->second));if(input_samples.size()>1024)input_samples.pop_front();input_times.erase(input_times.begin(),std::next(it));}auto capabilities=rp::get(msg->payload,18,2);if((capabilities&16)&&!view_only&&!pointer_created){pointer_created=true;create_channel(primary,"rdpplus-pointer-v1");}if((capabilities&4)&&(view_only||cursor_images_requested)&&!cursor_subscribed){
      cursor_subscribed=send(rp::Type::cursor_subscribe,{});
+   }if(welcomed){
+     if(!(capabilities&64)){event("RDPT_GIVE_UP reason=host_no_capability");fail("这台电脑的主机端版本过旧或不支持抗丢包线路，请升级主机端。");return;}
+     if(!rdpt_channel_created){rdpt_channel_created=true;rdpt_channel_at=now();create_channel(primary,"rdpplus-rdpt-v1");}
  }}
  if(msg->type==rp::Type::pong){auto stamp=rp::get(msg->payload,0,8);auto it=pings.find(stamp);if(it!=pings.end()){latest_rtt=double(now()-it->second);pings.erase(it);}}
  if(cb.on_wire_message){std::string raw(reinterpret_cast<const char*>(b.data.data()),b.size());cb.on_wire_message(cb.user,bytes(raw));}
@@ -532,7 +533,6 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
        event("QUALITY "+quality);
        retire_transport("reconnect");
      }
-     exchange_id.clear();
      begin_peer(true);
    }
  }

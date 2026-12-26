@@ -425,6 +425,33 @@ static void refinement_generation_test() {
   }
 }
 
+static void input_activity_grace_test() {
+  using namespace rdpt_host_detail;
+  DesktopActivity activity;
+  activity.wake(0, true);
+  FrameSubmission changed{FramePurpose::changed_content, activity.generation(), 4000000, 60};
+  activity.submitted(changed, 0);
+  activity.output(changed, 1, false);
+  CHECK(activity.next(120000, true, true) == std::nullopt);
+  CHECK(activity.idle());
+
+  // The first unchanged input gets one re-confirmation frame.
+  CHECK(activity.wake(200000, false));
+  CHECK(activity.next(200000, true, true) == FramePurpose::legacy_keepalive);
+  FrameSubmission confirm{FramePurpose::legacy_keepalive, activity.generation(), 4000000, 60};
+  activity.submitted(confirm, 200000);
+
+  // Repeated input does not move quiet_since_ or create another frame inside
+  // the bounded wake grace period, even when the desktop stays pixel-identical.
+  activity.wake(300000, false);
+  CHECK(activity.next(320000, true, true) == std::nullopt);
+  activity.wake(400000, false);
+  CHECK(activity.next(400000, true, true) == std::nullopt);
+  CHECK(activity.idle());
+  CHECK(activity.wake(800000, false));
+  CHECK(activity.next(800000, false, true) == FramePurpose::legacy_keepalive);
+}
+
 // A real decoder drives the feedback. Never substitute transport delivery for
 // a successfully decoded and presented reference.
 static void negotiated_idle(int seconds, int repetitions) {
@@ -600,12 +627,87 @@ static void negotiated_idle(int seconds, int repetitions) {
   CHECK(timeEndPeriod(1) == TIMERR_NOERROR);
 }
 
+static void windows_viewer_disables_idle() {
+  TestRelay relay("pw");
+  Source source;
+  std::mutex mutex;
+  std::deque<std::string> messages;
+  std::atomic<unsigned> shown{}, warnings{};
+  RdptViewer::Hooks hooks;
+  hooks.send = [&](const std::string& text) {
+    std::lock_guard lock(mutex);
+    messages.push_back(text);
+    return true;
+  };
+  hooks.frame = [&](const webrtc::VideoFrame& f) {
+    CHECK(f.width() == 1920 && f.height() == 1080);
+    ++shown;
+  };
+  hooks.event = [&](const std::string& text) {
+    if (text.find("SUSPECT") != text.npos || text.find("STALLED") != text.npos ||
+        text.find("FROZEN") != text.npos || text.find("RECONNECT") != text.npos) {
+      std::fprintf(stderr, "LEGACY_WARNING event=%s\n", text.c_str());
+      ++warnings;
+    }
+  };
+  const std::vector<Candidate> endpoint{{"127.0.0.1", relay.port()}};
+  RdptViewer viewer({endpoint, "100:room:client", "pw"}, hooks);
+  std::unique_ptr<RdptHost> host;
+  bool start = false, negotiated = false;
+  viewer.begin();
+  auto pump = [&] {
+    std::deque<std::string> q;
+    { std::lock_guard lock(mutex); q.swap(messages); }
+    for (const auto& m : q) {
+      if (control_kind(m) == "rdpt-offer") {
+        auto offer = decode_offer(m);
+        CHECK(!host && offer && !offer->idle && offer->decack && offer->swfec && offer->relays == endpoint);
+        relay.observe(*offer);
+        host = std::make_unique<RdptHost>(*offer, &source, 60, 12000000, 12000000,
+                                          RdptRelaySetup{endpoint, "100:room:host", "pw"});
+        host->set_lock_resolution(true);
+        CHECK(host->open());
+      } else if (m == "rdpt-start") start = true;
+    }
+    if (host) {
+      if (auto a = host->take_answer()) {
+        auto ans = decode_answer(*a);
+        CHECK(ans && !ans->idle && ans->decack && ans->swfec);
+        negotiated = true;
+        viewer.control(*a);
+      }
+      while (auto m = host->take_control()) viewer.control(*m);
+      if (start && host->locked()) { host->start(); start = false; }
+      CHECK(!host->failed() && !host->dead());
+    }
+    viewer.tick();
+    CHECK(!viewer.stopped());
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  };
+  const auto end = link_now_us() + 5000000LL;
+  while (!(host && host->streaming() && negotiated) && link_now_us() < end) pump();
+  CHECK(host && host->streaming() && negotiated);
+  auto still = webrtc::I420Buffer::Create(1920, 1080);
+  std::memset(still->MutableDataY(), 90, size_t(still->StrideY()) * 1080);
+  std::memset(still->MutableDataU(), 128, size_t(still->StrideU()) * 540);
+  std::memset(still->MutableDataV(), 128, size_t(still->StrideV()) * 540);
+  source.present(still);
+  const auto wait_end = link_now_us() + 2500000LL;
+  while (link_now_us() < wait_end) pump();
+  CHECK(shown.load() >= 1 && !viewer.suspect() && !warnings.load());
+  std::printf("WINDOWS_LEGACY_KEEPALIVE shown=%u warnings=%u viewer=%s\n",
+              shown.load(), warnings.load(), viewer.sample().c_str());
+  viewer.stop("test_end", false);
+  host->stop();
+}
+
 int main(int argc, char** argv) {
   struct TimerPeriodGuard {
     TimerPeriodGuard() { CHECK(timeBeginPeriod(1) == TIMERR_NOERROR); }
     ~TimerPeriodGuard() { CHECK(timeEndPeriod(1) == TIMERR_NOERROR); }
   } timer_period_guard;
   refinement_generation_test();
+  input_activity_grace_test();
   if (argc == 4 && std::string(argv[1]) == "--idle") {
     int seconds = std::stoi(argv[2]), n = std::stoi(argv[3]);
     CHECK(seconds >= 1 && n > 0);
@@ -625,7 +727,7 @@ int main(int argc, char** argv) {
     std::puts("Legacy keepalive checks passed");
     return 0;
   }
-  negotiated_idle(4, 2);
+  windows_viewer_disables_idle();
   TestRelay relay("pw");
   Offer offer;
   for (int i = 0; i < 32; ++i) offer.key[size_t(i)] = uint8_t(i * 7 + 1);

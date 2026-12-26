@@ -147,9 +147,10 @@ fn sync_rows<T:Clone+PartialEq+'static>(model:ModelRc<T>,desired:Vec<T>)->ModelR
 }
 fn sync_busy(u:&Workbench,ops:&refresh::Operations) {
     use slint::Model;
-    u.set_busy(ops.any());u.set_account_busy(ops.has("account"));u.set_server_busy(ops.has("configure"));u.set_share_busy(ops.has("share"));
+    let unattended_busy = ops.has("unattended-set");
+    u.set_busy(ops.any());u.set_account_busy(ops.has("account"));u.set_server_busy(ops.has("configure"));u.set_unattended_busy(unattended_busy);u.set_share_busy(ops.has("share") || unattended_busy);
     u.set_refresh_busy(ops.has("refresh"));u.set_prefs_busy(ops.has("prefs"));u.set_connect_busy(ops.has("resolve")||ops.has("pair")||ops.group("owner-connect"));u.set_qr_busy(ops.has("qr"));u.set_diagnostics_busy(ops.has("diagnostics"));u.set_upload_diagnostics_busy(ops.has("upload-diagnostics"));
-    u.set_confirm_busy(ops.group("revoke")||ops.group("grant-revoke")||ops.group("forget")||ops.group("delete-device")||ops.has("revoke-all")||ops.has("account")||ops.has("share"));u.set_revoke_all_busy(ops.has("revoke-all"));
+    u.set_confirm_busy(ops.group("revoke")||ops.group("grant-revoke")||ops.group("forget")||ops.group("delete-device")||ops.has("revoke-all")||ops.has("account")||ops.has("share")||unattended_busy);u.set_revoke_all_busy(ops.has("revoke-all"));
     for(model,kind)in [(u.get_saved(),"saved"),(u.get_devices(),"owner-connect"),(u.get_grants(),"revoke")] {
         if let Some(v)=model.as_any().downcast_ref::<VecModel<DeviceRow>>() { for i in 0..v.row_count() {let mut row=v.row_data(i).expect("row");let target=if kind=="owner-connect"{row.id.chars().filter(|c|c.is_ascii_digit()).collect::<String>()}else{row.grant.to_string()};let busy=ops.has(&refresh::key(kind,&target));if row.busy!=busy{row.busy=busy;v.set_row_data(i,row);}} }
     }
@@ -193,6 +194,8 @@ fn apply(ui: &Workbench, s: &state::Snapshot, ctx: &mut Context) -> Result<()> {
                 _ => "设备类型未记录",
             };
             format!("{kind} 正在控制本机 · 已加密连接")
+        } else if s.host.unattended_ready {
+            "无人值守已就绪".into()
         } else if t.sharing {
             "远程协助已开启，等待对方连接".into()
         } else {
@@ -886,7 +889,7 @@ fn run() -> Result<()> {
         };
         if !live {u.set_feedback("布局夹具：未发送到真实服务".into());return;}
         let actual=payload["action"].as_str().expect("action");let target=payload["device"].as_str().or_else(||payload["grant"].as_str()).unwrap_or("");
-        let operation=refresh::key(actual,target);if !command_ops.borrow_mut().start(&operation){return;}
+        let operation=if actual=="unattended-set"{"unattended-set".to_owned()}else{refresh::key(actual,target)};let conflicts=if actual=="unattended-set"{command_ops.borrow().has("share")}else{matches!(actual,"share"|"stop"|"rotate-code")&&command_ops.borrow().has("unattended-set")};if conflicts||!command_ops.borrow_mut().start(&operation){return;}
         u.set_action_label(match payload["action"].as_str(){Some("login")=>"登录中…",Some("register")=>"注册中…",Some("logout")=>"正在退出登录…",Some("configure")=>"正在保存服务器配置…",_=>"正在处理…"}.into());sync_busy(&u,&command_ops.borrow());
         let request = match connection_target(&payload, c.borrow().snapshot.as_ref()) {
             Some(target) => Request::Connect { payload, key: operation, target },

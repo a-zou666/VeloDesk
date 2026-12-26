@@ -1091,7 +1091,11 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
           (rate_state_now == "policer_cap" || (rate_changed && (target < applied_ * 0.75 || now - last_rate_update_us_ >= 250000)))) {
         webrtc::VideoBitrateAllocation allocation; allocation.SetBitrate(0, 0, target);
         encoder_->SetRates(webrtc::VideoEncoder::RateControlParameters(allocation, double(eff_fps)));
-        applied_ = target;
+        // NvEncoder can reject a reconfigure while retaining its previous
+        // configuration. Account the value that was actually retained so the
+        // next control decision retries from the real encoder state.
+        applied_ = nvenc_ ? nvenc_->applied_bitrate_bps() : target;
+        if (!applied_) applied_ = target;
         applied_fps_ = eff_fps;
         last_rate_update_us_ = now;
       }

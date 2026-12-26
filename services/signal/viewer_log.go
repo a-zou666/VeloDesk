@@ -1,7 +1,7 @@
 package main
 
 import (
-	"bytes"
+	"bufio"
 	"encoding/json"
 	"errors"
 	"io"
@@ -138,21 +138,11 @@ func appendDiagDataLocked(dir string, data []byte, now time.Time) error {
 	}
 	nextSize := oldSize + int64(len(data))
 	if nextSize > diagLogFileMax {
-		old, err := os.ReadFile(path)
-		if err != nil {
+		keep := min(3*diagLogFileMax/4, diagLogFileMax-len(data))
+		if err := pruneDiagLogs(directory, file, now.UTC(), int64(keep+len(data))); err != nil {
 			return err
 		}
-		cut := len(old) - min(3*diagLogFileMax/4, diagLogFileMax-len(data))
-		if i := bytes.IndexByte(old[cut:], '\n'); i >= 0 {
-			old = old[cut+i+1:]
-		} else {
-			old = nil
-		}
-		combined := append(old, data...)
-		if err := pruneDiagLogs(directory, file, now.UTC(), int64(len(combined))); err != nil {
-			return err
-		}
-		return writeDiagAtomic(path, combined)
+		return compactDiagLog(path, data, keep)
 	}
 	if err := pruneDiagLogs(directory, file, now.UTC(), nextSize); err != nil {
 		return err
@@ -180,6 +170,77 @@ func appendDiagDataLocked(dir string, data []byte, now time.Time) error {
 		return err
 	}
 	return nil
+}
+
+// compactDiagLog copies only the bounded tail of the old file. The previous
+// implementation materialized the whole 16 MiB file and a second combined
+// buffer before replacing it.
+func compactDiagLog(path string, data []byte, keep int) (result error) {
+	old, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer old.Close()
+	info, err := old.Stat()
+	if err != nil {
+		return err
+	}
+	cut := info.Size() - int64(keep)
+	if cut < 0 {
+		cut = 0
+	}
+	if _, err = old.Seek(cut, io.SeekStart); err != nil {
+		return err
+	}
+	tmp, err := os.OpenFile(path+".new", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if result != nil {
+			_ = os.Remove(path + ".new")
+		}
+	}()
+	reader := bufio.NewReaderSize(old, 32<<10)
+	copyTail := true
+	if cut > 0 {
+		for {
+			b, readErr := reader.ReadByte()
+			if readErr != nil {
+				if readErr == io.EOF {
+					copyTail = false
+					break
+				}
+				_ = tmp.Close()
+				return readErr
+			}
+			if b == '\n' {
+				break
+			}
+		}
+	}
+	if copyTail {
+		_, err = io.Copy(tmp, reader)
+	}
+	if err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err = tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err = tmp.Close(); err != nil {
+		return err
+	}
+	if err = old.Close(); err != nil {
+		return err
+	}
+	return replacePrivateFile(path+".new", path)
 }
 
 func readDiagLogTail(dir string, maxLines int, now time.Time) (string, error) {

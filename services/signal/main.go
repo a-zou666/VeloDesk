@@ -34,6 +34,17 @@ type exchange struct {
 	created           time.Time
 	protected         bool
 }
+
+// A reconnect ticket briefly protects the old exchange while the client is
+// gathering ICE for its replacement.  The host's cleanup request for the old
+// exchange must not win that race.  The reservation is cleared as soon as the
+// replacement offer commits, on an explicit client disconnect, or when the
+// replacement attempt fails.
+type reconnectReservation struct {
+	oldExchange string
+	ticketHash  string
+	expires     time.Time
+}
 type broker struct {
 	mu        sync.Mutex
 	token     string
@@ -42,6 +53,9 @@ type broker struct {
 	sealed    bool
 	notify    chan struct{}
 	closed    bool
+	room      string
+	relay     *rdptRelay
+	reconnect *reconnectReservation
 }
 
 func secret() string {
@@ -101,6 +115,57 @@ func (b *broker) hasExchange(id string, now time.Time) bool {
 	return !b.closed && b.active != nil && b.active.id == id
 }
 
+func (b *broker) expireReconnectLocked(now time.Time) {
+	if b.reconnect != nil && !now.Before(b.reconnect.expires) {
+		b.reconnect = nil
+	}
+}
+
+func (b *broker) reserveReconnect(oldExchange, ticketHash string, expires time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.expireReconnectLocked(time.Now())
+	if oldExchange == "" || ticketHash == "" || b.active == nil || b.active.id != oldExchange {
+		return
+	}
+	b.reconnect = &reconnectReservation{oldExchange: oldExchange, ticketHash: ticketHash, expires: expires}
+}
+
+func (b *broker) replacementReservedLocked(exchange, ticketHash string, now time.Time) bool {
+	b.expireReconnectLocked(now)
+	return b.reconnect != nil && b.reconnect.oldExchange == exchange && b.reconnect.ticketHash == ticketHash
+}
+
+func (b *broker) clearReconnectLocked(exchange string) {
+	if b.reconnect != nil && (exchange == "" || b.reconnect.oldExchange == exchange) {
+		b.reconnect = nil
+	}
+}
+
+func (b *broker) releaseReconnect(exchange string) {
+	b.mu.Lock()
+	b.clearReconnectLocked(exchange)
+	b.mu.Unlock()
+}
+
+func (b *broker) attachRelayRoom(room string) {
+	if room == "" {
+		return
+	}
+	b.mu.Lock()
+	if b.room == "" {
+		b.room = room
+		b.relay = defaultRdptRelay()
+	}
+	b.mu.Unlock()
+}
+
+func (b *broker) retireRelayLocked() {
+	if b.relay != nil && b.room != "" {
+		b.relay.revokeRoom(b.room)
+	}
+}
+
 func (b *broker) waitForSignal(r *http.Request, host bool) bool {
 	d := brokerWaitSeconds(r)
 	if d <= 0 || (r.Method != "GET" || (r.URL.Path != "/v1/pending" && r.URL.Path != "/v1/answer")) {
@@ -113,7 +178,8 @@ func (b *broker) waitForSignal(r *http.Request, host bool) bool {
 		b.expireLocked(time.Now())
 		// Only a live, matching, unanswered exchange can still produce
 		// this answer. Deletion and takeover are final for the old ID.
-		wait := host && r.URL.Path == "/v1/pending" && (b.active == nil || b.active.answer != "") ||
+		exclude := r.URL.Query().Get("exclude")
+		wait := host && r.URL.Path == "/v1/pending" && (b.active == nil || b.active.answer != "" || b.active.id == exclude) ||
 			!host && r.URL.Path == "/v1/answer" && b.active != nil && b.active.id == r.URL.Query().Get("id") && b.active.answer == ""
 		if !wait || b.closed {
 			b.mu.Unlock()
@@ -148,7 +214,13 @@ func (b *broker) offer(body string, admission *admissionRecord) (int, string) {
 	// The registry lock, when required, is already held. Never expose the
 	// offer to a pending host before binding its admission to this exchange.
 	if admission != nil {
+		if b.room == "" {
+			b.room, b.relay = admission.Room, defaultRdptRelay()
+		}
 		if admission.Parent != "" && (b.active == nil || b.active.id != admission.Parent) {
+			return 403, "Stale session"
+		}
+		if admission.Parent != "" && !b.replacementReservedLocked(admission.Parent, admission.ReservationHash, now) {
 			return 403, "Stale session"
 		}
 		if !admission.bind(next.id) {
@@ -156,6 +228,10 @@ func (b *broker) offer(body string, admission *admissionRecord) (int, string) {
 		}
 		admission.broker = b
 	}
+	if b.active != nil {
+		b.retireRelayLocked()
+	}
+	b.clearReconnectLocked("")
 	b.lastOffer, b.active = now, next
 	b.signalLocked()
 	return http.StatusCreated, next.id
@@ -180,6 +256,9 @@ func (b *broker) handler(host bool) http.Handler {
 		if !authorized(r, b.token) {
 			http.Error(w, "Unauthorized", 401)
 			return
+		}
+		if room := r.URL.Query().Get("room"); room != "" {
+			b.attachRelayRoom(room)
 		}
 		var body string
 		if r.Method == "POST" || r.Method == "PUT" {
@@ -219,8 +298,9 @@ func (b *broker) reply(r *http.Request, host bool, body string) (int, string) {
 		return http.StatusNotFound, "Host unavailable"
 	}
 	b.expireLocked(time.Now())
+	b.expireReconnectLocked(time.Now())
 	if r.URL.Path == "/v1/pending" && r.Method == http.MethodGet && host {
-		if b.active == nil || b.active.answer != "" {
+		if b.active == nil || b.active.answer != "" || b.active.id == r.URL.Query().Get("exclude") {
 			return http.StatusNoContent, ""
 		}
 		return http.StatusOK, b.active.id + "\n" + b.active.offer
@@ -230,11 +310,17 @@ func (b *broker) reply(r *http.Request, host bool, body string) (int, string) {
 	if !answer && !end {
 		return http.StatusNotFound, "404 page not found"
 	}
-	if b.active == nil || r.URL.Query().Get("id") != b.active.id {
+	requested := r.URL.Query().Get("id")
+	if end && host && b.reconnect != nil && b.reconnect.oldExchange == requested && b.active != nil && b.active.id == requested {
+		return http.StatusConflict, "Replacement in progress"
+	}
+	if b.active == nil || requested != b.active.id {
 		return http.StatusConflict, "Stale session"
 	}
 	if end {
 		b.active = nil
+		b.clearReconnectLocked(requested)
+		b.retireRelayLocked()
 		b.signalLocked()
 		return http.StatusNoContent, ""
 	}

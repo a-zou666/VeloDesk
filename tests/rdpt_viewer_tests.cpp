@@ -25,6 +25,25 @@
 using namespace rdpplus::rdpt;
 #include "rdpt_test_relay.hpp"
 
+static void check_playback_watchdog_rules() {
+  CHECK(!viewer_rdpt::has_media_progress(0, 0, 0));
+  CHECK(viewer_rdpt::has_media_progress(1, 0, 0));
+  CHECK(viewer_rdpt::has_media_progress(0, 1, 0));
+  CHECK(viewer_rdpt::has_media_progress(0, 0, 123));
+
+  // A one-frame-per-second recovery remains below the playback-age deadline.
+  for (int second = 0; second < 60; ++second)
+    CHECK(!viewer_rdpt::client_stall_due(false, 1000));
+  // A fresh frame at 14.9 s leaves the next frame its full deadline.
+  CHECK(!viewer_rdpt::client_stall_due(false, 14900));
+  CHECK(viewer_rdpt::client_stall_due(false, 15001));
+  CHECK(!viewer_rdpt::client_stall_due(true, 60000));
+
+  // The suspect transition preserves the prior IDR request timestamp.
+  CHECK(!viewer_rdpt::keyframe_request_due(10040, 10000, 1250));
+  CHECK(viewer_rdpt::keyframe_request_due(11250, 10000, 1250));
+}
+
 static void check_relay_configuration() {
   TestRelay relay("pw");
   std::optional<Offer> offer;
@@ -34,6 +53,7 @@ static void check_relay_configuration() {
   RdptViewer viewer({{{"127.0.0.1", relay.port()}}, "100:room:client", "pw"}, hooks);
   viewer.begin();
   CHECK(offer && offer->relays.size() == 1 && offer->relays[0].port==relay.port());
+  CHECK(!offer->idle && offer->decack);
   CHECK(encode_offer(*offer).find("\ncand ")==std::string::npos);
   viewer.stop("test_end", false);
   RdptViewer missing({},hooks);missing.begin();
@@ -116,6 +136,7 @@ static Result run(int loss_permille, int stall_steps = 0) {
 
 int main(int argc, char** argv) {
   CHECK(SUCCEEDED(MFStartup(MF_VERSION)));
+  check_playback_watchdog_rules();
   check_relay_configuration();
   if (!NvEncoder::available() && !MfH264Encoder::available()) { std::puts("RDPT_VIEWER_TEST skipped: no NVENC or MF H264"); MFShutdown(); return 0; }
   char line[512];

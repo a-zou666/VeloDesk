@@ -18,6 +18,20 @@
 #include <random>
 #include <sstream>
 
+namespace viewer_rdpt {
+inline bool has_media_progress(uint64_t media_bytes, uint64_t decoded_frames,
+                               int64_t video_timestamp_ms) {
+  return media_bytes != 0 || decoded_frames != 0 || video_timestamp_ms != 0;
+}
+inline bool client_stall_due(bool idle_active, int64_t frame_age_ms) {
+  return !idle_active && frame_age_ms > 15000;
+}
+inline bool keyframe_request_due(int64_t now_ms, int64_t last_key_ask_ms,
+                                 int64_t throttle_ms) {
+  return now_ms - last_key_ask_ms >= throttle_ms;
+}
+}  // namespace viewer_rdpt
+
 class RdptViewer final : public webrtc::DecodedImageCallback {
  public:
   struct Relay { std::vector<rdpplus::rdpt::Candidate> entries; std::string username, password; };
@@ -56,6 +70,8 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
     offer.rfi = offer.prio = offer.t1 = offer.deliv = offer.swfec = true;
     offer.hevc = viewer_mf::Decoder::hevc_available();
     rdpplus::rdpt::apply_feature_defaults(offer); // idle, decack, pack, swrs and fast
+    // Synchronous MFT output can retain the final input without draining it.
+    offer.idle = false;
     offer.relay_token = token_; offer.relays = relay_.entries;
     offered_ = offer;
     state_=State::offered;
@@ -134,9 +150,12 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
       // Match Android's playback guard: allow 4.5 s without media, extending
       // to 6 s only when media has arrived but the first frame is still pending.
       case State::starting: {
-        const int64_t heard = link_.last_heard_us();
-        const bool media_progress = heard && rdpplus::rdpt::link_now_us() - heard < 500000;
-        if (!first_shown_ && media_progress && now - starting_ms_ > 500 && now - last_key_ask_ms_ >= 750) {
+        // PING/PONG keeps the transport alive but says nothing about media.
+        const bool media_progress = viewer_rdpt::has_media_progress(
+            bytes_.load(std::memory_order_relaxed), frames_.load(std::memory_order_relaxed),
+            last_media_capture_ms_.load(std::memory_order_relaxed));
+        if (!first_shown_ && media_progress && now - starting_ms_ > 500 &&
+            viewer_rdpt::keyframe_request_due(now, last_key_ask_ms_, 750)) {
           // If the MFT silently discarded the first IDR there may be no
           // later output on a static desktop to expose the missing sample.
           last_key_ask_ms_ = now;
@@ -161,11 +180,10 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
       // A brief outage keeps the session (and the last picture): "suspect" until frames flow steadily again.
       const int64_t heard = link_.last_heard_us();
       const int64_t quiet = heard ? (rdpplus::rdpt::link_now_us() - heard) / 1000 : 0, frame_age = now - std::max(last_frame_ms_.load(), live_since_ms_.load());
-      const int64_t stall_ms = suspect_ ? (now - suspect_since_) : frame_age;
       if (quiet > 15000) { stop("silent", true); return; }
-      if (!idle_active && stall_ms > 15000) { stop("client_stall", true); return; }
+      if (!idle_active && frame_age > 15000) { stop("client_stall", true); return; }
       if (!idle_active && !suspect_ && (quiet > 2500 || frame_age > 2500)) {
-        suspect_ = true; suspect_since_ = now - std::max(quiet, frame_age); last_key_ask_ms_ = 0;
+        suspect_ = true; suspect_since_ = now - std::max(quiet, frame_age);
         recovery_times_.clear(); last_recovery_frames_ = frames_.load();
         hooks_.event("RDPT_SUSPECT reason=" + std::string(quiet > 2500 ? "silent" : "no_frame") + " quiet_ms=" + std::to_string(quiet) + " frame_age_ms=" + std::to_string(frame_age));
       } else if (!idle_active && suspect_) {
@@ -181,7 +199,8 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
         }
       }
       // Packets are back but nothing decodes: the reference chain is gone, ask for a key frame.
-      if (!idle_state.settled_picture && quiet < 1000 && frame_age > 1200 && now - last_key_ask_ms_ >= 1250) {
+      if (!idle_state.settled_picture && quiet < 1000 && frame_age > 1200 &&
+          viewer_rdpt::keyframe_request_due(now, last_key_ask_ms_, 1250)) {
         last_key_ask_ms_ = now;
         { std::lock_guard lock(decode_mutex_); decode_queue_.clear(); waiting_key_ = true; }
         key_wanted_ = true;
@@ -305,6 +324,7 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
       last_arrival_ms_ = arrival; last_capture_ms_ = h->capture_ms;
       receiver_.set_jitter_ms(int(jitter_ms_));
     }
+    last_media_capture_ms_ = h->capture_ms;
     idle_.observe(h->frame);
     sync_idle_locked();
     // Synthetic RS shards repair media but never advance delivery or loss.
@@ -489,6 +509,7 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
   uint64_t idle_revision_ = 0, feedback_errors_ = 0;
   std::atomic<int64_t> live_since_ms_{0};
   std::atomic<int64_t> last_frame_ms_{0};
+  std::atomic<int64_t> last_media_capture_ms_{0};
   std::atomic<uint64_t> frames_{0}, bytes_{0};
   std::atomic<int> decode_errors_{0};
   std::thread feedback_, decoder_;

@@ -17,6 +17,7 @@ type admissionRecord struct {
 	Expires                        time.Time
 	Consumed                       bool
 	Exchange, Parent               string
+	ReservationHash                string
 	broker                         *broker
 }
 
@@ -156,6 +157,7 @@ func (r *registry) admitOffer(w http.ResponseWriter, req *http.Request, room *pu
 	status, result := room.broker.offer(string(body), a)
 	if status != http.StatusCreated {
 		a.Consumed = false
+		room.broker.releaseReconnect(a.Parent)
 	}
 	r.mu.Unlock()
 	writeOffer(w, status, result)
@@ -185,6 +187,8 @@ func (r *registry) resumeAdmissionLocked(a *admissionRecord) (string, int64, err
 	if err == nil {
 		next := r.admissions[tokenHash(fresh)]
 		next.Parent, next.broker = a.Exchange, a.broker
+		next.ReservationHash = tokenHash(fresh)
+		a.broker.reserveReconnect(a.Exchange, next.ReservationHash, time.Now().Add(15*time.Second))
 	}
 	return fresh, expires, err
 }

@@ -133,6 +133,19 @@ fn network_summary(rtt: f64, fps: f64) -> String {
     format!("{rtt} · {fps}")
 }
 
+fn visible_freeze_age(
+    now: Instant,
+    last_frame: Option<Instant>,
+    live_since: Option<Instant>,
+) -> Option<Duration> {
+    let newest = match (last_frame, live_since) {
+        (Some(frame), Some(live)) => Some(frame.max(live)),
+        (frame, None) => frame,
+        (None, live) => live,
+    }?;
+    Some(now.saturating_duration_since(newest))
+}
+
 fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
@@ -2339,6 +2352,8 @@ impl Panel {
         let mut last_ui_health = -1i32;
         let mut cached_stats: Option<viewer::Stats> = None;
         let mut idle_fence = sessioninfo::IdleFence::default();
+        let mut last_accepted_idle = None::<bool>;
+        let mut live_since = None::<Instant>;
         let mut quality_error_until = None;
         let mut next_health_sample = Instant::now() + Duration::from_secs(10);
         let start = Instant::now();
@@ -2536,6 +2551,10 @@ impl Panel {
                     if phase == Phase::Connected && idle_fence.accept(
                         stats.generation, stats.idle_epoch, stats.idle_revision, stats.idle,
                     ) {
+                        if last_accepted_idle == Some(true) && !stats.idle {
+                            live_since = Some(now);
+                        }
+                        last_accepted_idle = Some(stats.idle);
                         u.set_idle(stats.idle);
                     }
                     let net_text = network_summary(stats.rtt, stats.fps);
@@ -2614,16 +2633,21 @@ impl Panel {
                     u.set_retry_text(format!("网络中断 · {} 秒后重连（第 {} 次）", r.seconds_left(now), r.attempt()).into());
                 }
             }
-            let frozen = !u.get_idle() && matches!(phase, Phase::Connected | Phase::Reconnecting) && match *timer_frame_time.lock().expect("frame time mutex") {
-                Some(at) => sessioninfo::video_frozen(at.elapsed()),
-                None => false,
-            };
+            let last_frame = *timer_frame_time.lock().expect("frame time mutex");
+            // A reconnect request can clear the UI idle flag before the next
+            // accepted live snapshot arrives. Keep confirmed idle effective
+            // until that snapshot so the pre-idle frame cannot mark a freeze.
+            let confirmed_idle = u.get_idle() || last_accepted_idle == Some(true);
+            let frozen = !confirmed_idle
+                && matches!(phase, Phase::Connected | Phase::Reconnecting)
+                && visible_freeze_age(now, last_frame, live_since)
+                    .is_some_and(sessioninfo::video_frozen);
             if frozen && phase == Phase::Connected && !u.get_status().contains("恢复中") && !u.get_path().contains("恢复中") {
                 u.set_status("视频暂时中断，等待恢复".into());
             } else if !frozen && phase == Phase::Connected && u.get_status() == "视频暂时中断，等待恢复" {
                 u.set_status("已连接".into());
             }
-            let recovering_picture = timer_frame_time.lock().expect("frame time mutex").is_some()
+            let recovering_picture = last_frame.is_some()
                 && matches!(phase, Phase::Connecting | Phase::Reconnecting);
             let reconnect = recovering_picture || sessioninfo::reconnect_visible(phase, frozen) || timer_retry.borrow().pending();
             let (network_health, smooth_label) = match cached_stats.as_ref() {
@@ -2780,6 +2804,25 @@ impl Drop for Panel {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn idle_to_live_wake_uses_live_since_for_freeze_age() {
+        use super::*;
+        let wake = Instant::now();
+        let pre_idle_frame = wake - Duration::from_secs(60);
+        let after_wake = wake + Duration::from_millis(150);
+
+        let age = visible_freeze_age(after_wake, Some(pre_idle_frame), Some(wake))
+            .expect("idle-to-live transition supplies a freeze anchor");
+        assert_eq!(age, Duration::from_millis(150));
+        assert!(!sessioninfo::video_frozen(age));
+
+        let fresh_frame = after_wake;
+        let age_after_frame =
+            visible_freeze_age(after_wake, Some(fresh_frame), Some(wake)).unwrap();
+        assert_eq!(age_after_frame, Duration::ZERO);
+        assert!(!sessioninfo::video_frozen(age_after_frame));
+    }
+
     #[test]
     fn surface_keyboard_tracks_taps_without_reopening_on_cursor_updates() {
         use super::*;

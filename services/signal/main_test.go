@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"flag"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -75,6 +76,27 @@ func TestExchange(t *testing.T) {
 	}
 	if w := call(false, "POST", "/v1/offer", strings.Repeat("x", maxSDP+1), "test-token"); w.Code != 413 {
 		t.Fatal("unbounded body", w.Code)
+	}
+}
+
+func TestPendingOfferExcludeAndReconnectReservation(t *testing.T) {
+	b := &broker{token: "test-token", active: &exchange{id: "old", offer: "v=0\r\n", created: time.Now()}}
+	call := func(host bool, method, path string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, nil)
+		r.Header.Set("Authorization", "Bearer test-token")
+		w := httptest.NewRecorder()
+		b.handler(host).ServeHTTP(w, r)
+		return w
+	}
+	if out := call(true, http.MethodGet, "/v1/pending?exclude=old"); out.Code != http.StatusNoContent {
+		t.Fatalf("excluded pending offer status=%d", out.Code)
+	}
+	b.reserveReconnect("old", "ticket-hash", time.Now().Add(time.Second))
+	if out := call(true, http.MethodDelete, "/v1/session?id=old"); out.Code != http.StatusConflict || b.active == nil || b.active.id != "old" {
+		t.Fatalf("host delete invalidated reserved exchange: status=%d active=%v", out.Code, b.active)
+	}
+	if out := call(false, http.MethodDelete, "/v1/session?id=old"); out.Code != http.StatusNoContent || b.active != nil {
+		t.Fatalf("explicit client disconnect did not revoke reserved exchange: status=%d", out.Code)
 	}
 }
 func TestCertificate(t *testing.T) {

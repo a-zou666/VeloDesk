@@ -109,6 +109,10 @@ struct Backoff {
 struct JobStartup {
   static constexpr DWORD flags=CREATE_NO_WINDOW|CREATE_SUSPENDED|EXTENDED_STARTUPINFO_PRESENT;
   Handle group{CreateJobObjectW(nullptr,nullptr)};
+  // CREATE_NO_WINDOW does not guarantee CRT descriptors for a child. Give
+  // every child real inheritable standard handles so startup diagnostics and
+  // managed host redirection never encounter the -2 CRT sentinel.
+  Handle standard;
   STARTUPINFOEXW startup{};
   std::vector<BYTE> storage;
   std::unique_ptr<_PROC_THREAD_ATTRIBUTE_LIST,decltype(&DeleteProcThreadAttributeList)>
@@ -116,12 +120,19 @@ struct JobStartup {
   JobStartup(const JobStartup&)=delete;
   JobStartup(){
     if(!group)fail("create child job");
+    SECURITY_ATTRIBUTES standard_attributes{sizeof(standard_attributes),nullptr,TRUE};
+    standard=Handle(CreateFileW(L"NUL",GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,
+                                &standard_attributes,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr));
+    if(!standard)fail("open child standard handles");
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
     limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     check(SetInformationJobObject(group.h,JobObjectExtendedLimitInformation,&limits,sizeof(limits)),"set child job policy");
     startup.StartupInfo.cb=sizeof(startup);
-    startup.StartupInfo.dwFlags=STARTF_USESHOWWINDOW;
+    startup.StartupInfo.dwFlags=STARTF_USESHOWWINDOW|STARTF_USESTDHANDLES;
     startup.StartupInfo.wShowWindow=SW_HIDE;
+    startup.StartupInfo.hStdInput=standard.h;
+    startup.StartupInfo.hStdOutput=standard.h;
+    startup.StartupInfo.hStdError=standard.h;
     SIZE_T bytes=0;
     if(InitializeProcThreadAttributeList(nullptr,1,0,&bytes) || GetLastError()!=ERROR_INSUFFICIENT_BUFFER)
       fail("size child attributes");
@@ -174,10 +185,10 @@ struct Child {
       // Only the media process enters the console. Its capture/input threads
       // already follow OpenInputDesktop through lock, unlock and UAC changes.
       startup.lpDesktop=const_cast<wchar_t*>(L"winsta0\\default");
-      check(CreateProcessAsUserW(token.h,binary.c_str(),command.data(),nullptr,nullptr,FALSE,JobStartup::flags,
+      check(CreateProcessAsUserW(token.h,binary.c_str(),command.data(),nullptr,nullptr,TRUE,JobStartup::flags,
                                 nullptr,dir.c_str(),&startup,&pi),"start media host");
     }else{
-      check(CreateProcessW(binary.c_str(),command.data(),nullptr,nullptr,FALSE,JobStartup::flags,nullptr,
+      check(CreateProcessW(binary.c_str(),command.data(),nullptr,nullptr,TRUE,JobStartup::flags,nullptr,
                            dir.c_str(),&startup,&pi),"start unattended agent");
     }
     Handle child(pi.hProcess),thread(pi.hThread);
@@ -244,6 +255,20 @@ struct Caller {
   Handle process;
 };
 
+// Pure policy seams used by the lifecycle regression tests. The caller's
+// session is compared with the already-validated console session supplied by
+// authorized_console, so tests do not need to impersonate a pipe client.
+inline bool first_time_enrollment_allowed(const Caller& caller,const Enrollment& next,bool recovery,DWORD console){
+  return !caller.admin && !recovery && next.ownerSid==caller.sid && valid_console_id(caller.session) &&
+    console==caller.session;
+}
+inline bool attended_must_suspend_unattended(bool enabled,bool agentRunning,bool hostRunning){
+  return enabled||agentRunning||hostRunning;
+}
+inline bool unattended_restore_ready(bool enabled,bool wrapperRunning,bool agentRunning,bool hostRunning){
+  return enabled&&!wrapperRunning&&!agentRunning&&!hostRunning;
+}
+
 struct Supervisor {
   ConsoleChanges& changes;
   const Path dir=installed_directory();
@@ -296,9 +321,13 @@ struct Supervisor {
       unsigned port=integer(request.at("port"),65535);
       const string token=request.at("token").str();
       require(port && local_secret(token));
-      if(state.enabled() || wrapper || agent.process || host.process)return "{\"error\":\"busy\"}";
+      if(wrapper)return "{\"error\":\"busy\"}";
       const ConsoleTarget target{caller.session,caller.sid,false,changes};
       if(!target.current())return "{\"error\":\"console\"}";
+      // Attended sharing temporarily takes the console. Stop an active
+      // unattended agent/host cleanly, while retaining the enrollment so the
+      // normal tick path can restore it after attended-stop.
+      if(attended_must_suspend_unattended(state.enabled(),bool(agent.process),bool(host.process)))stop_all();
       state.clear_session();
       atomic_write(state.config,"http://127.0.0.1:"+std::to_string(port)+"\n"+token+"\npublic\n");
       bool started=false;
@@ -330,7 +359,7 @@ struct Supervisor {
     if(status=="waiting" || status=="connecting" || status=="connected" || status=="stopped")return quote(status);
     return "\"starting\""; // Host truncates and rewrites the status file.
   }
-  string status() const{
+  string status(const Caller* caller=nullptr) const{
     string result="{\"ok\":true,\"version\":2,\"serviceInstalled\":true,\"serviceRunning\":true,";
     if(state.record)result+="\"enrolled\":true,"+state.record->metadata();
     else result+="\"enrolled\":false,\"enabled\":false";
@@ -350,16 +379,22 @@ struct Supervisor {
       }
     }
     result+=ready?",\"unattendedReady\":true":",\"unattendedReady\":false";
-    return result+",\"hostPhase\":"+quote(phase)+"}";
+    const bool interactive=caller && caller->image==CallerImage::management && valid_console_id(caller->session) &&
+      authorized_console(caller->sid,false)==caller->session;
+    const bool canEnroll=caller && caller->image==CallerImage::management &&
+      (caller->admin || (!state.record && !state.recovery && interactive));
+    return result+",\"hostPhase\":"+quote(phase)+",\"canEnroll\":"+(canEnroll?"true":"false")+"}";
   }
   string manage(Caller& caller,const Value& request){
     const string action=request.at("action").str();
     if(caller.image==CallerImage::wrapper)return attended(caller,request,action);
     if(caller.image!=CallerImage::management)return "{\"error\":\"denied\"}";
-    if(!caller.admin && (!state.record || caller.sid!=state.record->ownerSid))return "{\"error\":\"denied\"}";
+    if(action=="status")return status(&caller);
     if(action=="enable" && request.members.size()!=1){
-      if(!caller.admin)return "{\"error\":\"elevation_required\"}";
       Enrollment next=Enrollment::decode(request,false,caller.sid);
+      const bool interactive_first=!state.record && first_time_enrollment_allowed(
+        caller,next,state.recovery,authorized_console(caller.sid,false));
+      if(!caller.admin && !interactive_first)return "{\"error\":\"elevation_required\"}";
       if(next.ownerSid!=caller.sid && !authorized_console(next.ownerSid,false))return "{\"error\":\"owner\"}";
       if(state.record && (state.record->ownerSid!=next.ownerSid || state.record->device!=next.device ||
          state.record->server!=next.server || state.record->pin!=next.pin || next.revision<=state.record->revision))
@@ -369,11 +404,11 @@ struct Supervisor {
       stop_all();
       state.save(std::move(next));
       host.retry={};agent.retry={};
-      return status();
+      return status(&caller);
     }
     require(request.members.size()==1);
-    if(action=="status")return status();
-    if(action=="revoke"){revoke();return status();}
+    if(!caller.admin && (!state.record || caller.sid!=state.record->ownerSid))return "{\"error\":\"denied\"}";
+    if(action=="revoke"){revoke();return status(&caller);}
     require(action=="enable" || action=="disable");
     if(!state.record)return "{\"error\":\"not_enrolled\"}";
     if(action=="enable" && wrapper)return "{\"error\":\"busy\"}";
@@ -384,7 +419,7 @@ struct Supervisor {
       if(!state.enabled())stop_all();
       host.retry={};agent.retry={};
     }
-    return status();
+    return status(&caller);
   }
 
   void tick(){

@@ -58,8 +58,13 @@ func (v *relayMessageVector) invoke(fd uintptr) bool {
 		case syscall.EINTR:
 			continue
 		case syscall.EAGAIN: // EWOULDBLOCK on Linux
-			// Let netpoll wait for readiness, deadline or Close.
-			return false
+			if v.op == unix.SYS_RECVMMSG {
+				// Reads may wait in netpoll. A sendmmsg flush is deliberately
+				// non-blocking because it runs in the shared TURN reader.
+				return false
+			}
+			v.n, v.err = 0, errno
+			return true
 		case 0:
 			v.n, v.err = int(n), nil
 			if n == 0 {
@@ -246,6 +251,13 @@ func (r *relayBatchReader) sendForwards(relay *rdptRelay, items []relayForwardSe
 			return
 		}
 		if v.err != nil {
+			if errors.Is(v.err, syscall.EAGAIN) || errors.Is(v.err, syscall.EWOULDBLOCK) {
+				relay.eagain.Add(1)
+				for _, item := range items[v.start:] {
+					relay.accountForward(item, 0, v.err)
+				}
+				return
+			}
 			// A datagram error (e.g. EMSGSIZE) is specific to the first
 			// unsent packet. Preserve both the sent prefix and valid tail.
 			relay.accountForward(items[v.start], 0, v.err)

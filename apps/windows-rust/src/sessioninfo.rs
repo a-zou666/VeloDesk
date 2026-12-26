@@ -98,22 +98,43 @@ pub const RECONNECT_STUCK: std::time::Duration = std::time::Duration::from_secs(
 
 pub fn reconnect_allowed(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
+    let retryable_relay_path = lower.contains("中转不通");
+    let transient_channel_create = lower.contains("channel_create")
+        || lower.contains("抗丢包线路建立失败");
     // The loopback bridge wraps upstream errors in HTTP 400. Respect the
     // underlying refusal even when the text also contains a transport error.
     let terminal = [
         "接管", "验证", "凭证", "授权", "撤销", "吊销", "失效", "登录", "拒绝", "用户断开", "用户主动", "手动断开", "接替",
         "主动断开", "会话已关闭", "会话已结束", "权限", "认证", "过期", "禁止", "准入",
         "takeover", "taken over", "revok", "revoc", "unauthor", "forbidden", "reject",
-        "auth", "denied", "expired", "user_request", "user_disconnect", "user disconnect", "user-disconnect", "disconnected by user",
-        "兼容连接未能建立", "屏蔽了 udp", "无法创建 udp 通道",
+        "auth", "denied", "expired", "user_request", "user_disconnect", "user disconnect", "user-disconnect", "disconnected by user", "explicit_disconnect", "explicit disconnect",
+        "兼容连接未能建立",
     ];
     if terminal.iter().any(|s| lower.contains(s)) {
         return false;
     }
+    // `no_path` can include both a local UDP policy note and a usable relay
+    // fallback. The relay failure is retryable, so it must win over the UDP
+    // note. A UDP-only failure remains terminal.
+    if (lower.contains("屏蔽了 udp") || lower.contains("无法创建 udp 通道"))
+        && !retryable_relay_path
+        && !transient_channel_create
+    {
+        return false;
+    }
     for code in lower.split(|c: char| !c.is_ascii_digit()).filter_map(|v| v.parse::<u16>().ok()) {
         if (400..500).contains(&code) && !matches!(code, 408 | 429) {
-            return false;
+            // The bridge reports transient channel setup failures as HTTP 400.
+            // Other client errors remain terminal, including an explicit 403.
+            if !(code == 400 && (transient_channel_create || retryable_relay_path)) {
+                return false;
+            }
         }
+    }
+    // These failures are transient path setup failures. They still go through
+    // Reconnect's bounded six-attempt series below.
+    if transient_channel_create || retryable_relay_path {
+        return true;
     }
     ["网络连接已断开", "网络中断", "网络不可用", "网络断开", "网络超时", "network error", "network failure", "transient failure", "network disconnected", "连接超时", "信令请求失败", "信令连接失败",
      "信令请求超时", "恢复会话超时", "输入通道已关闭", "控制通道已关闭", "线路持续中断",
@@ -265,6 +286,30 @@ mod tests {
         assert_eq!(r.failed(t0, "抗丢包线路持续异常，兼容连接未能建立，请检查网络后手动重试。"), None);
         assert!(r.failed(t0, "信令请求失败：offer").is_some());
         assert!(reconnect_allowed("连接超时，请确认远端正在共享且没有其他连接"));
+    }
+
+    #[test]
+    fn transient_channel_creation_and_relay_path_failures_are_retried() {
+        assert!(reconnect_allowed("channel_create: relay path is temporarily unavailable"));
+        assert!(reconnect_allowed("channel_create: 屏蔽了 UDP"));
+        assert!(reconnect_allowed("channel_create: HTTP 400"));
+        assert!(!reconnect_allowed("channel_create: HTTP 403"));
+        assert!(reconnect_allowed("抗丢包线路建立失败，请稍后重试"));
+        assert!(reconnect_allowed("no_path：中转不通；屏蔽了 UDP"));
+        assert!(!reconnect_allowed("no_path：屏蔽了 UDP"));
+    }
+
+    #[test]
+    fn authorization_revocation_takeover_and_explicit_disconnect_stay_terminal() {
+        for reason in [
+            "认证失败",
+            "授权已撤销",
+            "会话已被另一台设备接管",
+            "user_disconnect",
+            "explicit disconnect",
+        ] {
+            assert!(!reconnect_allowed(reason), "unexpected retry for {reason}");
+        }
     }
 
     #[test]

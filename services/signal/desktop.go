@@ -30,6 +30,7 @@ type viewerPair struct {
 	key, room         string
 	accessTicket      string
 	ownerDevice       string
+	resumePending     bool
 	clipboardEnabled  bool
 	diagnosticSession string
 }
@@ -249,7 +250,11 @@ func (d *desktopBridge) startSharing(admin bool) error {
 	if hostExecutable == "" {
 		hostExecutable = filepath.Join(d.root, "rdpplus-host.exe")
 	}
-	if admin {
+	// An installed helper owns the managed host entry point. Portable builds
+	// retain the direct child path, while an explicit attended-admin request
+	// still uses the same managed entry even without the service.
+	helperState, _ := helperExchange("status", nil)
+	if admin || helperState.Installed {
 		d.host, e = launchAdminHost(hostExecutable, directory, os.Getpid())
 	} else {
 		d.host, e = launchChild(hostExecutable, directory, env, filepath.Join(directory, "host.conf"))
@@ -442,15 +447,24 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 				out["unattendedReady"] = false
 				out["hostError"] = strings.TrimSpace(out["hostError"].(string) + "\n" + err.Error())
 			} else {
-				out["enabled"], out["ready"], out["revision"] = remote.Enabled, remote.Ready, remote.Revision
-				out["unattendedReady"] = out["unattendedReady"] == true && remote.Enabled && remote.Ready
+				// A successful local disable is authoritative for the UI. The
+				// remote revoke may lag or fail, and must not turn the local off
+				// state back on.
+				localEnabled, _ := out["unattendedEnabled"].(bool)
+				out["revision"] = remote.Revision
+				if localEnabled {
+					out["unattendedEnabled"] = remote.Enabled
+				}
+				out["unattendedReady"] = localEnabled && remote.Enabled && remote.Ready
 			}
 		}
 		return out, nil
 	case "unattended-set":
 		if in.Enabled {
 			if d.host != nil && !d.host.exited() {
-				return nil, errors.New("请先停止共享")
+				if e = d.stopSharing(); e != nil {
+					return nil, e
+				}
 			}
 			if e = d.provisionUnattended(&p); e != nil {
 				return nil, e
@@ -490,7 +504,12 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 		if e = call(registryRequest{Action: in.Action, Username: in.Username, Password: login, Salt: salt}, &out); e != nil {
 			return nil, e
 		}
+		var enrollmentWarning error
 		if p.Username != "" && p.Username != out.Username {
+			// Tear down the old device enrollment while its bearer and vault
+			// are still available. A failed remote revoke is reported below,
+			// but it must not prevent the account switch from completing.
+			enrollmentWarning = d.disableUnattended(&p)
 			p.Device = ""
 			p.DeviceToken = ""
 			p.Revision = 0
@@ -499,18 +518,29 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 		p.Username = out.Username
 		p.Token = out.Token
 		p.Vault = vault
-		// Login must also work on portable installations and must never
-		// silently re-enable a disabled service. Enrollment is an explicit action.
+		if in.Action == "login" {
+			if warning := d.syncLoginEnrollment(&p); warning != nil {
+				enrollmentWarning = errors.Join(enrollmentWarning, warning)
+			}
+		}
+		if enrollmentWarning != nil {
+			result["unattendedError"] = enrollmentWarning.Error()
+		}
 		return result, saveProfile(d.profilePath, p)
 	case "logout":
 		if e = d.stopSharing(); e != nil {
 			return nil, e
 		}
-		if e = call(registryRequest{Action: "logout"}, &result); e != nil {
-			return nil, e
+		var logoutErr, enrollmentErr error
+		if p.Token != "" {
+			enrollmentErr = d.disableUnattended(&p)
+			logoutErr = call(registryRequest{Action: "logout"}, &result)
 		}
 		p.Token = ""
 		p.Vault = ""
+		if err := errors.Join(enrollmentErr, logoutErr); err != nil {
+			result["unattendedError"] = err.Error()
+		}
 		return result, saveProfile(d.profilePath, p)
 	case "configure":
 		if d.host != nil && !d.host.exited() {
@@ -854,24 +884,164 @@ func viewerAnswer(pair *viewerPair, session, prefer string) (any, error) {
 	return map[string]any{"status": code, "body": out}, nil
 }
 
-// Do not hold the bridge lock across an event-driven answer wait. A
-// concurrent resume or disconnect makes the old response stale.
-func (d *desktopBridge) handleAction(in desktopRequest) (any, error) {
-	d.mu.Lock()
-	if in.Action != "answer" || d.exiting || d.viewers[in.Handle] == nil {
-		defer d.mu.Unlock()
-		return d.action(in)
+func isViewerNetworkAction(action string) bool {
+	switch action {
+	case "answer", "offer", "disconnect", "reconnect", "resume-connect":
+		return true
+	default:
+		return false
 	}
-	pair := *d.viewers[in.Handle]
-	session := d.sessions[in.Handle]
-	d.mu.Unlock()
-	result, err := viewerAnswer(&pair, session, in.Prefer)
+}
+
+// Viewer HTTP calls can be long polls or can block on a remote server. Keep
+// only a snapshot under the bridge mutex, then commit the result if the same
+// handle and session generation are still installed.
+func (d *desktopBridge) handleViewerNetworkAction(in desktopRequest) (any, error) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.sessions[in.Handle] != session || d.viewers[in.Handle] == nil {
+	if d.exiting {
+		d.mu.Unlock()
+		return nil, errors.New("RDPPlus 正在退出")
+	}
+	pair := d.viewers[in.Handle]
+	if pair == nil {
+		d.mu.Unlock()
 		return nil, errors.New("会话已关闭")
 	}
-	return result, err
+	pairSnapshot := *pair
+	session := d.sessions[in.Handle]
+	remote := d.remote
+	profilePath := d.profilePath
+	d.mu.Unlock()
+
+	switch in.Action {
+	case "answer":
+		result, err := viewerAnswer(&pairSnapshot, session, in.Prefer)
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.viewers[in.Handle] != pair || d.sessions[in.Handle] != session {
+			return nil, errors.New("会话已关闭")
+		}
+		return result, err
+
+	case "disconnect", "reconnect":
+		code, out := 204, ""
+		if session != "" {
+			var err error
+			code, out, err = pairSnapshot.request("DELETE", "/v1/session?id="+url.QueryEscape(session), "")
+			if err != nil {
+				return nil, errors.New("信令连接失败")
+			}
+			if code == http.StatusConflict {
+				code, out = http.StatusNoContent, ""
+			}
+		}
+		if code >= 400 {
+			return nil, fmt.Errorf("连接失败 (%d)，请确认电脑正在共享且没有其他连接", code)
+		}
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.viewers[in.Handle] != pair || d.sessions[in.Handle] != session {
+			return nil, errors.New("会话已变化，请重试")
+		}
+		if in.Action == "disconnect" {
+			pairSnapshot.remote.client.CloseIdleConnections()
+			delete(d.viewers, in.Handle)
+		}
+		delete(d.sessions, in.Handle)
+		return map[string]any{"status": code, "body": out}, nil
+
+	case "offer":
+		if session != "" && !pairSnapshot.resumePending {
+			return nil, errors.New("已经发送连接请求")
+		}
+		code, out, err := pairSnapshot.request("POST", "/v1/offer", in.SDP)
+		if err != nil {
+			return nil, errors.New("信令连接失败")
+		}
+		if code == http.StatusCreated && !capabilityPattern.MatchString(out) {
+			return nil, errors.New("会话标识无效")
+		}
+		if code >= 400 {
+			return nil, fmt.Errorf("连接失败 (%d)，请确认电脑正在共享且没有其他连接", code)
+		}
+		if code == http.StatusCreated {
+			d.mu.Lock()
+			current := d.viewers[in.Handle] == pair && d.sessions[in.Handle] == session
+			if current {
+				if pair.resumePending {
+					next := *pair
+					next.resumePending = false
+					d.viewers[in.Handle] = &next
+				}
+				d.sessions[in.Handle] = out
+			}
+			d.mu.Unlock()
+			if !current {
+				// The successful offer belongs to a stale generation. Revoke it
+				// without holding the bridge lock, then make the race visible.
+				_, _, _ = pairSnapshot.request("DELETE", "/v1/session?id="+url.QueryEscape(out), "")
+				return nil, errors.New("会话已变化，请重试")
+			}
+		}
+		return map[string]any{"status": code, "body": out}, nil
+
+	case "resume-connect":
+		if pairSnapshot.accessTicket == "" {
+			return d.handleViewerNetworkAction(desktopRequest{Action: "reconnect", Handle: in.Handle})
+		}
+		if in.Device != pairSnapshot.ownerDevice || !validRoomID(session) || in.SessionID != session {
+			return nil, errors.New("需要重新获取连接授权")
+		}
+		profile, err := readProfile(profilePath)
+		if err != nil {
+			return nil, err
+		}
+		var resume struct {
+			AccessTicket string `json:"accessTicket"`
+		}
+		if pairSnapshot.ownerDevice != "" {
+			if remote == nil {
+				return nil, errors.New("请设置服务器")
+			}
+			if err := registryCall(remote, profile.Token, registryRequest{Action: "resume-connect", Device: pairSnapshot.ownerDevice, SessionID: session}, &resume); err != nil {
+				return nil, err
+			}
+		} else {
+			status, body, err := pairSnapshot.request("POST", "/v1/resume?id="+url.QueryEscape(session), "")
+			if err != nil || status != http.StatusOK || json.Unmarshal([]byte(body), &resume) != nil {
+				return nil, errors.New("恢复会话授权失败")
+			}
+		}
+		if !validRoomID(resume.AccessTicket) {
+			return nil, errors.New("恢复会话授权无效")
+		}
+		next := pairSnapshot
+		next.accessTicket = resume.AccessTicket
+		next.resumePending = true
+		info, err := d.viewerInfo(in.Handle, &next)
+		if err != nil {
+			return nil, err
+		}
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.viewers[in.Handle] != pair || d.sessions[in.Handle] != session {
+			return nil, errors.New("会话已关闭")
+		}
+		// Keep the prior exchange association until the replacement offer
+		// commits so a failed offer retry still satisfies resume-connect.
+		d.viewers[in.Handle] = &next
+		return info, nil
+	}
+	return nil, errors.New("未知操作")
+}
+
+func (d *desktopBridge) handleAction(in desktopRequest) (any, error) {
+	if isViewerNetworkAction(in.Action) {
+		return d.handleViewerNetworkAction(in)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.action(in)
 }
 
 func (d *desktopBridge) newViewer(link string) (any, error) {

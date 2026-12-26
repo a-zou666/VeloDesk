@@ -250,6 +250,8 @@ type helperStatus struct {
 	Phase     string `json:"hostPhase"`
 	Device    string `json:"device"`
 	Revision  int64  `json:"revision"`
+	OwnerSID  string `json:"ownerSid"`
+	CanEnroll bool   `json:"canEnroll"`
 }
 
 var errHelperElevation = errors.New("首次启用无人值守需要以管理员身份运行已安装的 VeloDesk")
@@ -321,7 +323,7 @@ func (d *desktopBridge) provisionUnattended(p *clientProfile) error {
 		p.Unattended = true
 		return nil
 	}
-	if !helperCanEnroll() {
+	if !helperCanEnroll(state) {
 		return errHelperElevation
 	}
 	if current.Enabled {
@@ -350,11 +352,41 @@ func (d *desktopBridge) provisionUnattended(p *clientProfile) error {
 	return nil
 }
 
+// syncLoginEnrollment gives an installed helper the same first-run behavior
+// as the explicit unattended toggle. Portable clients have no helper and keep
+// the ordinary attended-only flow. Errors are returned to the caller as a
+// visible warning so a successful account login is never rolled back because
+// enrollment or a remote status check was unavailable.
+func (d *desktopBridge) syncLoginEnrollment(p *clientProfile) error {
+	state, err := helperExchange("status", nil)
+	if !state.Installed {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if state.Enrolled {
+		if state.Device != "" && state.Device != p.Device {
+			return errOtherEnrollment
+		}
+		p.Unattended = state.Enabled
+		if state.Revision >= 0 {
+			p.Revision = state.Revision
+		}
+		return nil
+	}
+	if err := d.provisionUnattended(p); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (d *desktopBridge) disableUnattended(p *clientProfile) error {
 	if d.remote == nil || p.Device == "" || p.Token == "" {
 		return errors.New("请先登录并绑定本机")
 	}
 	local, localErr := helperExchange("status", nil)
+	var localSaveErr error
 	if localErr == nil && local.Enrolled {
 		if local.Device != p.Device {
 			return errOtherEnrollment
@@ -365,19 +397,29 @@ func (d *desktopBridge) disableUnattended(p *clientProfile) error {
 				localErr = errors.New("无人值守服务未确认停用")
 			}
 		}
+		if localErr == nil && !local.Enabled {
+			// Commit the local off state before contacting the remote service.
+			// A network outage must never make the UI report that the service is
+			// still enabled after the helper has already disabled it.
+			p.Unattended = false
+			localSaveErr = saveProfile(d.profilePath, *p)
+		}
 	}
 	// Even if the service is offline, revoke the remote credential and
 	// outstanding tickets. Conversely a network outage must not undo a local stop.
 	var state remoteHostState
-	err := registryCall(d.remote, p.Token, registryRequest{Action: "host-status", Device: p.Device}, &state)
-	if err == nil && state.Enabled {
-		err = registryCall(d.remote, p.Token, registryRequest{Action: "host-disable", Device: p.Device, Revision: state.Revision}, &state)
+	remoteErr := registryCall(d.remote, p.Token, registryRequest{Action: "host-status", Device: p.Device}, &state)
+	if remoteErr == nil && state.Enabled {
+		remoteErr = registryCall(d.remote, p.Token, registryRequest{Action: "host-disable", Device: p.Device, Revision: state.Revision}, &state)
 	}
-	if err == nil {
-		p.Revision, p.Unattended = state.Revision, false
-		err = saveProfile(d.profilePath, *p)
+	if remoteErr == nil {
+		p.Revision = state.Revision
 	}
-	return errors.Join(err, localErr)
+	if localSaveErr == nil && (localErr != nil || !local.Enrolled || !local.Enabled) {
+		p.Unattended = false
+		localSaveErr = saveProfile(d.profilePath, *p)
+	}
+	return errors.Join(localSaveErr, remoteErr, localErr)
 }
 
 func ownerForRequest(r *registry, request *http.Request) string {

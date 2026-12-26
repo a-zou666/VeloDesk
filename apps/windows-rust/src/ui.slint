@@ -368,6 +368,7 @@ export component Workbench inherits Window {
     in property <bool> busy;
     in property <bool> account-busy;
     in property <bool> share-busy;
+    in property <bool> unattended-busy;
     in property <bool> refresh-busy;
     in property <bool> prefs-busy;
     in property <bool> connect-busy;
@@ -675,8 +676,8 @@ export component Workbench inherits Window {
                             vertical-stretch: 0; border-radius: 9px; background: #f3ede0; border-width: 1px; border-color: #dfd5c3;
                             VerticalLayout {
                                 padding: 10px; spacing: 5px;
-                                CheckBox { text: "启用无人值守服务"; checked <=> root.unattended-enabled; enabled: root.ready && root.account != "" && !root.share-busy; toggled => { root.command("unattended-set", root.unattended-enabled ? "1" : "0"); } }
-                                Text { text: (root.unattended-ready ? "已就绪" : "未就绪") + " · 服务" + (root.service-installed ? "已安装" : "未安装") + " / " + (root.service-running ? "运行中" : "未运行") + (root.host-phase == "" ? "" : " · " + root.host-phase) + (root.host-error == "" ? "" : "\n" + root.host-error); color: root.host-error != "" ? #b84231 : root.unattended-ready ? #1d6b62 : #7a857e; wrap: word-wrap; font-size: 11px; }
+                                CheckBox { text: root.unattended-busy ? "正在切换无人值守…" : "启用无人值守服务"; checked <=> root.unattended-enabled; enabled: root.ready && root.account != "" && !root.share-busy && !root.unattended-busy; toggled => { root.command("unattended-set", root.unattended-enabled ? "1" : "0"); } }
+                                Text { text: root.unattended-busy ? "正在切换无人值守…" : (root.unattended-ready ? "已就绪" : "未就绪") + " · 服务" + (root.service-installed ? "已安装" : "未安装") + " / " + (root.service-running ? "运行中" : "未运行") + (root.host-phase == "" ? "" : " · " + root.host-phase) + (root.host-error == "" ? "" : "\n" + root.host-error); color: root.unattended-busy ? #7a857e : root.host-error != "" ? #b84231 : root.unattended-ready ? #1d6b62 : #7a857e; wrap: word-wrap; font-size: 11px; }
                             }
                         }
                         if root.feedback != "" : Text { text: root.feedback; color: root.feedback-error ? #b84231 : #1d6b62; wrap: word-wrap; vertical-stretch: 0; }
@@ -709,8 +710,8 @@ export component Workbench inherits Window {
                         vertical-stretch: 0; border-radius: 9px; background: #f3ede0; border-width: 1px; border-color: #dfd5c3;
                         VerticalLayout {
                             padding: 10px; spacing: 5px;
-                            CheckBox { text: "启用无人值守服务"; checked <=> root.unattended-enabled; enabled: root.ready && root.account != "" && !root.share-busy; toggled => { root.command("unattended-set", root.unattended-enabled ? "1" : "0"); } }
-                            Text { text: (root.unattended-ready ? "已就绪" : "未就绪") + " · 服务" + (root.service-installed ? "已安装" : "未安装") + " / " + (root.service-running ? "运行中" : "未运行") + (root.host-phase == "" ? "" : " · " + root.host-phase) + (root.host-error == "" ? "" : "\n" + root.host-error); color: root.host-error != "" ? #b84231 : root.unattended-ready ? #1d6b62 : #7a857e; wrap: word-wrap; font-size: 11px; }
+                            CheckBox { text: root.unattended-busy ? "正在切换无人值守…" : "启用无人值守服务"; checked <=> root.unattended-enabled; enabled: root.ready && root.account != "" && !root.share-busy && !root.unattended-busy; toggled => { root.command("unattended-set", root.unattended-enabled ? "1" : "0"); } }
+                            Text { text: root.unattended-busy ? "正在切换无人值守…" : (root.unattended-ready ? "已就绪" : "未就绪") + " · 服务" + (root.service-installed ? "已安装" : "未安装") + " / " + (root.service-running ? "运行中" : "未运行") + (root.host-phase == "" ? "" : " · " + root.host-phase) + (root.host-error == "" ? "" : "\n" + root.host-error); color: root.unattended-busy ? #7a857e : root.host-error != "" ? #b84231 : root.unattended-ready ? #1d6b62 : #7a857e; wrap: word-wrap; font-size: 11px; }
                         }
                     }
                     if root.feedback != "" : Text { text: root.feedback; color: root.feedback-error ? #b84231 : #1d6b62; wrap: word-wrap; }
@@ -773,7 +774,7 @@ export component Workbench inherits Window {
                 if root.modal == "account" && root.account != "" : VerticalLayout {
                     spacing: 8px;
                     FullText { text: root.account; }
-                    HorizontalLayout { alignment: start; Action { text: "退出登录"; danger: true; enabled: !root.account-busy; reason: "正在处理"; clicked => { root.command("confirm-logout", ""); } } }
+                    HorizontalLayout { alignment: start; Action { text: root.account-busy ? "正在退出登录…" : "退出登录"; danger: true; enabled: !root.account-busy; reason: root.account-busy ? "正在处理" : "退出当前账号"; clicked => { root.command("confirm-logout", ""); } } }
                 }
                 if root.modal == "device" : VerticalLayout {
                     spacing: 8px;

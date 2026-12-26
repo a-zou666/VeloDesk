@@ -338,8 +338,16 @@ class NvEncoder : public webrtc::VideoEncoder {
     if(config_.rcParams.averageBitRate==bitrate&&init_.frameRateNum==fps&&config_.rcParams.maxQP.qpInterP==max_qp.qpInterP&&config_.rcParams.vbvBufferSize==vbv_size)return;
     auto old=config_;auto oldInit=init_;config_.rcParams.averageBitRate=bitrate;config_.rcParams.maxBitRate=std::max(bitrate,uint32_t(std::min<uint64_t>(50000000ULL,uint64_t(bitrate)*11/10)));config_.rcParams.enableMinQP=1;config_.rcParams.minQP=NV_ENC_QP{min_qp,min_qp,min_qp};config_.rcParams.maxQP=max_qp;config_.rcParams.vbvBufferSize=vbv_size;config_.rcParams.vbvInitialDelay=config_.rcParams.vbvBufferSize;
     init_.frameRateNum=fps;NV_ENC_RECONFIGURE_PARAMS update{NV_ENC_RECONFIGURE_PARAMS_VER};update.reInitEncodeParams=init_;
-    if(!nv_success(api_.nvEncReconfigureEncoder(encoder_,&update))){config_=old;init_=oldInit;}
+    const auto status=api_.nvEncReconfigureEncoder(encoder_,&update);
+    if(!nv_success(status)){
+      std::cerr<<"RDPT_ENCODER nvenc_reconfigure_failed status="<<int(status)<<'\n';
+      config_=old;init_=oldInit;
+    }
   }
+  // SetRates is required to keep WebRTC's void override. Expose the value that
+  // NVENC actually retained so the host does not account a rejected update as
+  // applied bitrate.
+  uint32_t applied_bitrate_bps() const { return software_ ? 0 : config_.rcParams.averageBitRate; }
   EncoderInfo GetEncoderInfo()const override{
     if(software_)return fallback_->GetEncoderInfo();EncoderInfo info;info.implementation_name="NVIDIA NVENC H264";info.is_hardware_accelerated=true;info.supports_native_handle=true;info.requested_resolution_alignment=2;info.supports_simulcast=false;info.has_trusted_rate_controller=true;return info;
   }

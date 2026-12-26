@@ -543,46 +543,99 @@ func readDiagLogFiltered(dir string, maxLines int, now time.Time, filter diagFil
 	if err != nil {
 		return "", err
 	}
-	var tail []string
-	for n := len(names) - 1; n >= 0 && len(tail) < maxLines; n-- {
-		data, err := os.ReadFile(filepath.Join(directory, names[n]))
+	// Scan forward with a bounded ring. Reading each 16 MiB file into a full
+	// byte slice made a diagnostic request briefly consume several file sizes.
+	tail := make([]string, 0, maxLines)
+	for _, name := range names {
+		file, err := os.Open(filepath.Join(directory, name))
 		if err != nil {
 			return "", err
 		}
-		rows := bytes.Split(data, []byte{'\n'})
-		// Only newline-terminated rows have been committed.
-		for i := len(rows) - 2; i >= 0 && len(tail) < maxLines; i-- {
-			if len(rows[i]) == 0 {
-				continue
+		err = scanCommittedDiagRows(file, func(row []byte) error {
+			if len(row) == 0 {
+				return nil
 			}
 			var record diagRecord
-			if json.Unmarshal(rows[i], &record) == nil && !record.Received.IsZero() {
+			line := ""
+			if json.Unmarshal(row, &record) == nil && !record.Received.IsZero() {
 				if filter.matches(record) {
-					tail = append(tail, readableDiagRecord(record))
+					line = readableDiagRecord(record)
 				}
-				continue
-			}
-			// Existing text logs remain readable, including source/device filters.
-			row := string(rows[i])
-			start := strings.Index(row, " [")
-			end := strings.Index(row, "] ")
-			if start >= 0 && end > start {
-				labels := strings.SplitN(row[start+2:end], "/", 2)
-				if len(labels) == 2 {
-					record.Source = labels[0]
-					record.Device = labels[1]
+			} else {
+				// Existing text logs remain readable, including source/device
+				// filters.
+				line = string(row)
+				start := strings.Index(line, " [")
+				end := strings.Index(line, "] ")
+				if start >= 0 && end > start {
+					labels := strings.SplitN(line[start+2:end], "/", 2)
+					if len(labels) == 2 {
+						record.Source = labels[0]
+						record.Device = labels[1]
+					}
+				}
+				if !filter.matches(record) {
+					line = ""
 				}
 			}
-			if filter.matches(record) {
-				tail = append(tail, row)
+			if line != "" {
+				if len(tail) == maxLines {
+					copy(tail, tail[1:])
+					tail[len(tail)-1] = line
+				} else {
+					tail = append(tail, line)
+				}
 			}
+			return nil
+		})
+		closeErr := file.Close()
+		if err != nil {
+			return "", err
 		}
-	}
-	for i, j := 0, len(tail)-1; i < j; i, j = i+1, j-1 {
-		tail[i], tail[j] = tail[j], tail[i]
+		if closeErr != nil {
+			return "", closeErr
+		}
 	}
 	if len(tail) == 0 {
 		return "", nil
 	}
 	return strings.Join(tail, "\n") + "\n", nil
+}
+
+// scanCommittedDiagRows invokes fn only for complete newline-terminated rows.
+// Rows above the request limit are discarded in bounded chunks.
+func scanCommittedDiagRows(file *os.File, fn func([]byte) error) error {
+	reader := bufio.NewReaderSize(file, 32<<10)
+	var row []byte
+	tooLong := false
+	for {
+		part, err := reader.ReadSlice('\n')
+		if len(part) > 0 {
+			if !tooLong {
+				if len(row)+len(part) > diagRequestMax {
+					tooLong = true
+					row = nil
+				} else {
+					row = append(row, part...)
+				}
+			}
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err == io.EOF {
+			// An unterminated final row is not committed.
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !tooLong && len(row) > 1 {
+			if err := fn(row[:len(row)-1]); err != nil {
+				return err
+			}
+		}
+		row = nil
+		tooLong = false
+	}
 }

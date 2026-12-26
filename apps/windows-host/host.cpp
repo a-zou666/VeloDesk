@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <future>
@@ -120,7 +121,7 @@ class Http {
     if(!req)return {0,{}};
     std::string h="Authorization: Bearer "+token_+"\r\nContent-Type: application/sdp\r\n";
     // The authenticated local agent forwards this to /h/v1/pending?room=...
-    if (path == "/v1/pending") h += "Prefer: wait=5\r\n";
+    if (path.starts_with("/v1/pending")) h += "Prefer: wait=5\r\n";
     std::wstring headers(h.begin(),h.end());std::pair<int,std::string> result{0,{}};
     if(WinHttpSendRequest(req,headers.c_str(),DWORD(-1),body.empty()?nullptr:const_cast<char*>(body.data()),DWORD(body.size()),DWORD(body.size()),0)&&WinHttpReceiveResponse(req,nullptr)) {
       DWORD status=0,size=sizeof(status);WinHttpQueryHeaders(req,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,nullptr,&status,&size,nullptr);result.first=int(status);
@@ -750,6 +751,9 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
       if(!welcomed_&&geometry.width>0){
         geometry_=geometry;
         std::vector<uint8_t> p;rp::put(p,geometry.width,4);rp::put(p,geometry.height,4);send(rp::Type::welcome,p);welcomed_=true;welcomed_at_=now_ms();ready=true;last_received_=now_ms();
+        // An RDPT channel may have queued its offer before welcome. Process it
+        // on this same signaling turn now that protocol ordering is satisfied.
+        process_rdpt();
       }
       if(welcomed_&&geometry_!=geometry){fail("display_geometry_changed");release_all();return;}
       // Silence first releases held input, then waits out short Wi-Fi/relay stalls before ending the session.
@@ -1016,16 +1020,24 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   void OnDataChannel(webrtc::scoped_refptr<webrtc::DataChannelInterface> channel)override{
     std::lock_guard lock(input_mutex_);
     if(channel->label()=="rdpplus-rdpt-v1"){
-      // Optional: a refused RDPT channel leaves the session on WebRTC video.
-      if(!welcomed_||rdpt_channel_||!(capabilities_&64)||!channel->ordered()||!channel->reliable()){channel->Close();return;}
+      // Validate and register RDPT as soon as SCTP opens it. The client may
+      // create this channel before the input channel has supplied geometry.
+      // Messages remain queued until welcomed_ so early-open peers follow the
+      // same protocol ordering as late-open peers.
+      if(rdpt_channel_||!(capabilities_&64)||!channel->ordered()||!channel->reliable()){channel->Close();return;}
       auto events=std::make_unique<ChannelEvents>([this](const webrtc::DataBuffer& b){
         if(b.binary||b.size()>8192)return;
         std::lock_guard lock(signal_mutex_);if(rdpt_inbox_.size()<16)rdpt_inbox_.emplace_back(b.data.cdata<char>(),b.size());
         desktop_->events->notify();
       },[this,channel]{
-        if(channel->state()==webrtc::DataChannelInterface::kClosed){std::lock_guard lock(signal_mutex_);rdpt_inbox_.push_back("rdpt-stop channel_closed");desktop_->events->notify();}
+        if(channel->state()!=webrtc::DataChannelInterface::kClosed)return;
+        // A retired channel must never clear a replacement accepted in the
+        // meantime. All channel callbacks run on the signaling thread.
+        if(rdpt_channel_!=channel)return;
+        rdpt_channel_=nullptr;
+        std::lock_guard lock(signal_mutex_);rdpt_inbox_.push_back("rdpt-stop channel_closed");desktop_->events->notify();
       });
-      channel->RegisterObserver(events.get());observers_.push_back(std::move(events));rdpt_channel_=channel;
+      rdpt_channel_=channel;channel->RegisterObserver(events.get());observers_.push_back(std::move(events));
       std::cout<<"RDPT_CHANNEL open\n";return;
     }
     if(channel->label()=="rdpplus-clipboard-v1"){if(!welcomed_||!clipboard_.attach(channel))fail("session_processing_failed");return;}
@@ -1042,10 +1054,21 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
       std::string s;pc_->local_description()->ToString(&s);
       auto count=[&](const std::string& kind){size_t pos=0;unsigned n=0;const auto token=" typ "+kind;while((pos=s.find(token,pos))!=std::string::npos){++n;pos+=token.size();}return n;};
       std::cout<<"ICE local host="<<count("host")<<" srflx="<<count("srflx")<<" relay="<<count("relay")<<'\n';
-      std::lock_guard lock(answer_mutex_);answer_=std::move(s);desktop_->events->notify();
+      if(ice_.urls.empty()||s.find(" typ relay")!=std::string::npos){std::lock_guard lock(answer_mutex_);if(answer_.empty())answer_=std::move(s);desktop_->events->notify();}
     }
   }
-  void OnIceCandidate(const webrtc::IceCandidateInterface*)override{}
+  void OnIceCandidate(const webrtc::IceCandidateInterface* candidate)override{
+    if(ice_.urls.empty()||!candidate)return;
+    std::string line;candidate->ToString(&line);
+    if(line.find(" typ relay")==std::string::npos)return;
+    // With the relay-only configuration this is the first viable candidate.
+    // Publish the current SDP immediately instead of waiting for unrelated
+    // host/srflx gathering to finish. A relay candidate is required so the
+    // deterministic single-relay policy is never weakened.
+    auto local=pc_->local_description();if(!local)return;
+    std::string s;local->ToString(&s);if(s.find(" typ relay")==std::string::npos)return;
+    std::lock_guard lock(answer_mutex_);if(answer_.empty())answer_=std::move(s);desktop_->events->notify();
+  }
   void OnAddTrack(webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver,const std::vector<webrtc::scoped_refptr<webrtc::MediaStreamInterface>>& )override{
     auto track=receiver?receiver->track():nullptr;
     if(!track)return;
@@ -1265,6 +1288,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   }
   // RDPT negotiation (rdpplus/rdpt/control.hpp), on the signaling thread.
   void process_rdpt(){
+    if(!welcomed_)return;
     std::vector<std::string> inbox;{std::lock_guard lock(signal_mutex_);inbox.swap(rdpt_inbox_);}
     for(auto& text:inbox){
       const auto kind=rp::rdpt::control_kind(text);
@@ -1439,7 +1463,19 @@ int main(int argc,char** argv){
     // freopen_s exclusively locks the file and a second open aborts startup.
     FILE* log=managed_io::open_log(dir);
     if(!log)return 2;
-    bool redirected=_dup2(_fileno(log),_fileno(stdout))==0 && _dup2(_fileno(log),_fileno(stderr))==0;
+    const int log_fd=_fileno(log);
+    bool redirected=false;
+    if(log_fd>=0){
+      const int stdout_fd=_fileno(stdout),stderr_fd=_fileno(stderr);
+      // CREATE_NO_WINDOW can leave a CRT stream without a descriptor. Never
+      // pass that sentinel to _dup2. The validated log handle is still used
+      // directly for the startup marker in that case.
+      const int out_target=stdout_fd>=0?stdout_fd:1;
+      const int err_target=stderr_fd>=0?stderr_fd:2;
+      redirected=out_target>=0&&err_target>=0&&_dup2(log_fd,out_target)==0&&_dup2(log_fd,err_target)==0;
+    }
+    const char* marker="VeloDesk managed host log ready\n";
+    if(std::fwrite(marker,1,std::strlen(marker),log)!=std::strlen(marker)||std::fflush(log)!=0)redirected=false;
     fclose(log);
     if(!redirected)return 2;
     // Managed launches come from the UAC-approved administrator option. With the
@@ -1515,9 +1551,11 @@ int main(int argc,char** argv){
     std::optional<rp::SessionDisplay> display;
     std::optional<rp::DisplayRequest> display_request;
     int64_t restore_at=0;
-    auto poll=[conf=std::string(argv[1])](std::shared_ptr<SessionEvents> events={}){
-      return std::async(std::launch::async,[conf,events]{
-        auto result=Http(conf).request(L"GET","/v1/pending");
+    auto poll=[conf=std::string(argv[1])](std::shared_ptr<SessionEvents> events={},std::string exclude={}){
+      return std::async(std::launch::async,[conf,events,exclude=std::move(exclude)]{
+        std::string path="/v1/pending";
+        if(!exclude.empty())path+="?exclude="+exclude;
+        auto result=Http(conf).request(L"GET",path);
         if(events)events->notify();
         return result;
       });
@@ -1606,9 +1644,12 @@ int main(int argc,char** argv){
         {
           int64_t start=now_ms(),ice_at=start;bool answered=false;
           std::future<IceConfig> fresh;
+          // Keep a replacement poll outstanding while ICE is gathering. The
+          // signal service excludes this exchange and wakes as soon as a new
+          // offer arrives, allowing the current preparation to be abandoned
+          // before a late answer is published.
+          if(!next_offer.valid())next_offer=poll(desktop->events,id);
           while(controller.active()&&!session->failed&&!desktop->failed){
-            // Before the answer is accepted, pending returns our own offer.
-            if(answered&&!next_offer.valid())next_offer=poll(desktop->events);
             if(next_offer.valid()&&next_offer.wait_for(0s)==std::future_status::ready){
               auto [next_code,next]=next_offer.get();
               if(next_code==200){
@@ -1623,7 +1664,11 @@ int main(int argc,char** argv){
                   std::cout<<"TAKEOVER_NOTICE ack="<<session->takeover_ack<<'\n';
                   break;
                 }
+                // A compliant signal service honors exclude=. Treat a same-ID
+                // response as stale and immediately reissue the excluded poll.
+                if(!next_offer.valid())next_offer=poll(desktop->events,id);
               }else if(next_code!=204){std::cerr<<"TAKEOVER_POLL status="<<next_code<<'\n';}
+              if(!next_offer.valid())next_offer=poll(desktop->events,id);
             }
             // Renew relay credentials for authenticated allocations in later sessions.
             if(!fresh.valid()&&now_ms()-ice_at>20*60*1000){ice_at=now_ms();fresh=std::async(std::launch::async,[conf=std::string(argv[1])]{return Http(conf).ice();});}

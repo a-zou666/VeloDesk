@@ -20,6 +20,11 @@ import (
 	"time"
 )
 
+// The public server has one RDPT relay. Keeping the pointer here lets the
+// signaling broker retire the relay pair for a superseded exchange without
+// widening the publicHub ownership boundary.
+var activeRdptRelay atomic.Pointer[rdptRelay]
+
 const (
 	relayMagic      = 0xA5
 	envelopeMagic   = 0xD7
@@ -93,6 +98,7 @@ type rdptRelay struct {
 	unpairedDropped atomic.Uint64
 	bucketDropped   atomic.Uint64
 	writeFailed     atomic.Uint64
+	eagain          atomic.Uint64
 	bindWriteFailed atomic.Uint64
 	rebindings      atomic.Uint64
 	prioForwarded   [4]atomic.Uint64
@@ -102,8 +108,12 @@ type rdptRelay struct {
 }
 
 func newRdptRelay(creds relayCredentials, now func() time.Time) *rdptRelay {
-	return &rdptRelay{creds: creds, now: now, pairs: map[[16]byte]*relayPair{}, byAddr: map[netip.AddrPort]*relayPair{}, roomPairs: map[string]int{}}
+	r := &rdptRelay{creds: creds, now: now, pairs: map[[16]byte]*relayPair{}, byAddr: map[netip.AddrPort]*relayPair{}, roomPairs: map[string]int{}}
+	activeRdptRelay.Store(r)
+	return r
 }
+
+func defaultRdptRelay() *rdptRelay { return activeRdptRelay.Load() }
 
 // removePairLocked keeps roomPairs limited to rooms with live pairs.
 func (r *rdptRelay) removePairLocked(pair *relayPair) {
@@ -461,11 +471,11 @@ func (r *rdptRelay) logStats(now time.Time) {
 		anyPrioDrops = anyPrioDrops || prioDrops[i] != 0
 	}
 	if anyPrioDrops {
-		log.Printf("RDPT_RELAY pairs=%d forwarded=%d forwarded_bytes=%d payload_mbps=%s dropped=%d dropped_bytes=%d bucket_dropped=%d priority_dropped=p0:%d,p1:%d,p2:%d,p3:%d unpaired_dropped=%d write_failed=%d bind_write_failed=%d rebindings=%d",
-			pairs, forwarded, forwardedBytes, payloadMbps, dropped, droppedBytes, bucket, prioDrops[0], prioDrops[1], prioDrops[2], prioDrops[3], r.unpairedDropped.Load(), r.writeFailed.Load(), r.bindWriteFailed.Load(), r.rebindings.Load())
+		log.Printf("RDPT_RELAY pairs=%d forwarded=%d forwarded_bytes=%d payload_mbps=%s dropped=%d dropped_bytes=%d bucket_dropped=%d priority_dropped=p0:%d,p1:%d,p2:%d,p3:%d unpaired_dropped=%d write_failed=%d eagain=%d bind_write_failed=%d rebindings=%d",
+			pairs, forwarded, forwardedBytes, payloadMbps, dropped, droppedBytes, bucket, prioDrops[0], prioDrops[1], prioDrops[2], prioDrops[3], r.unpairedDropped.Load(), r.writeFailed.Load(), r.eagain.Load(), r.bindWriteFailed.Load(), r.rebindings.Load())
 	} else {
-		log.Printf("RDPT_RELAY pairs=%d forwarded=%d forwarded_bytes=%d payload_mbps=%s dropped=%d dropped_bytes=%d bucket_dropped=%d unpaired_dropped=%d write_failed=%d bind_write_failed=%d rebindings=%d",
-			pairs, forwarded, forwardedBytes, payloadMbps, dropped, droppedBytes, bucket, r.unpairedDropped.Load(), r.writeFailed.Load(), r.bindWriteFailed.Load(), r.rebindings.Load())
+		log.Printf("RDPT_RELAY pairs=%d forwarded=%d forwarded_bytes=%d payload_mbps=%s dropped=%d dropped_bytes=%d bucket_dropped=%d unpaired_dropped=%d write_failed=%d eagain=%d bind_write_failed=%d rebindings=%d",
+			pairs, forwarded, forwardedBytes, payloadMbps, dropped, droppedBytes, bucket, r.unpairedDropped.Load(), r.writeFailed.Load(), r.eagain.Load(), r.bindWriteFailed.Load(), r.rebindings.Load())
 	}
 }
 

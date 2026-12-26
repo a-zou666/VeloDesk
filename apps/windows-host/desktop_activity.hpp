@@ -61,18 +61,31 @@ class DesktopActivity {
   enum class State { active, settling, refine_once, idle };
   static constexpr int64_t settle_us = 120000, deadline_us = 500000;
   static constexpr int64_t keepalive_us = 500000, renew_us = 1000000;
+  // Input wakes the receiver so it can re-confirm the last desktop reference,
+  // but repeated events on unchanged pixels share one bounded grace window.
+  static constexpr int64_t input_wake_grace_us = 500000;
 
   bool wake(int64_t now, bool pixels) {
     const bool was_idle = state_ == State::idle;
-    quiet_since_ = now;
     if (pixels) {
+      quiet_since_ = now;
       ++generation_;
       changed_at_ = now;
       dirty_ = true;
       refine_ = false;
+      input_reconfirm_ = false;
+      state_ = State::active;
+      return was_idle;
+    } else if (was_idle && now >= input_wake_until_) {
+      // Do not move quiet_since_ for input alone. This permits the normal idle
+      // transition and legacy keepalive cadence to continue under touch/key
+      // repeats while still allowing one bounded re-confirmation after a wake.
+      input_reconfirm_ = true;
+      input_wake_until_ = now + input_wake_grace_us;
+      state_ = State::active;
+      return true;
     }
-    if (pixels || was_idle) state_ = State::active;
-    return was_idle;
+    return false;
   }
 
   bool can_refine(int64_t now) const { return refine_ && now - changed_at_ < deadline_us; }
@@ -84,6 +97,7 @@ class DesktopActivity {
   void submitted(const FrameSubmission& frame, int64_t now) {
     if (!current(frame)) return;
     dirty_ = false;
+    input_reconfirm_ = false;
     sent_at_ = now;
     if (frame.purpose != FramePurpose::changed_content) refine_ = false;
     if (frame.purpose == FramePurpose::refinement) state_ = State::refine_once;
@@ -101,6 +115,10 @@ class DesktopActivity {
   // can postpone the one optional pass, never extend its deadline.
   std::optional<FramePurpose> next(int64_t now, bool negotiated, bool low_debt) {
     if (dirty_) return FramePurpose::changed_content;
+    if (input_reconfirm_) {
+      input_reconfirm_ = false;
+      return FramePurpose::legacy_keepalive;
+    }
     if (state_ == State::active) state_ = State::settling;
     if (!idle() && now - quiet_since_ >= settle_us) {
       if (can_refine(now)) {
@@ -127,7 +145,8 @@ class DesktopActivity {
   uint64_t generation_ = 0;
   uint32_t final_frame_ = 0;
   int64_t changed_at_ = 0, quiet_since_ = 0, sent_at_ = 0;
-  bool dirty_ = false, refine_ = false;
+  int64_t input_wake_until_ = 0;
+  bool dirty_ = false, refine_ = false, input_reconfirm_ = false;
 };
 
 }  // namespace rdpt_host_detail
