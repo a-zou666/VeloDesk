@@ -62,20 +62,13 @@ impl Bridge {
     }
     pub fn signal(&self, request: &Value) -> Result<Value, String> {
         if request["action"] != "resume-connect" { return self.call(request); }
-        if request["qualityChange"] == true {
-            // Legacy "reconnect" deletes the live exchange. Never use it to
-            // probe admission for a quality change, even for opaque handles.
-            let mut resume = request.clone();
-            resume.as_object_mut().expect("resume request").remove("qualityChange");
-            return self.call(&resume);
-        }
         match self.call(request) {
-            Err(e) if e == "未知操作" => {
+            Err(e) if e == "未知操作"
+                && request.get("device").is_none()
+                && request.get("grant").is_none()
+                && request.get("qualityChange").and_then(Value::as_bool) != Some(true) => {
                 // Older pairing handles have no admission ticket. Never
                 // replay a consumed owner ticket as a fresh connection.
-                if request.get("device").is_some() {
-                    return Err("本机后台不支持恢复同账号授权会话，请更新后台服务".into());
-                }
                 self.call(&serde_json::json!({"action":"reconnect","handle":request["handle"]}))
             }
             result => result,
@@ -294,7 +287,7 @@ mod tests {
             let mut data = vec![0; len.parse().unwrap()];
             reader.read_exact(&mut data).unwrap();
             assert_eq!(serde_json::from_slice::<Value>(&data).unwrap(),
-                serde_json::json!({"action":"resume-connect","handle":"opaque"}));
+                serde_json::json!({"action":"resume-connect","handle":"opaque","qualityChange":true}));
             let reply = r#"{"error":"未知操作"}"#;
             write!(stream, "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\n\r\n{reply}", reply.len()).unwrap();
         });

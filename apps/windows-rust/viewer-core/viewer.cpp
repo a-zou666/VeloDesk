@@ -76,7 +76,7 @@ struct Stats:webrtc::RTCStatsCollectorCallback {
  void OnStatsDelivered(const webrtc::scoped_refptr<const webrtc::RTCStatsReport>& r)override{done(*r);}
 };
 struct rpv_session {
- std::shared_ptr<viewer_mf::MetricsWindow> metrics=std::make_shared<viewer_mf::MetricsWindow>();rpv_callbacks cb{};std::string handle,quality,network_mode="auto",access_ticket,owner_device,exchange_id;
+ std::shared_ptr<viewer_mf::MetricsWindow> metrics=std::make_shared<viewer_mf::MetricsWindow>();rpv_callbacks cb{};std::string handle,quality,network_mode="auto",access_ticket,owner_device,grant,exchange_id;
  std::string pending_quality;
  bool mf_started=false,signal_started=false;bool relay=false,clipboard=false,clipboard_opened=false,has_pending_clipboard=false,audio_enabled=false,view_only=false,started=false,closed=false,welcomed=false,pending_release_all=false;
  std::vector<uint8_t> pending_clipboard;
@@ -260,7 +260,7 @@ struct rpv_session {
  }
  void init(const rpv_config& c){
  cb=c.callbacks;quality=copy(c.quality);if(quality.empty())quality="smooth";if(c.quality.size>32)throw std::runtime_error("Invalid quality");clipboard=c.clipboard_enabled;audio_enabled=c.audio_enabled;view_only=c.view_only;
-  auto info=j::parse(copy(c.viewer_info_json));handle=info.at("handle").str();relay=true;if(info.has("ownerDevice"))owner_device=info.at("ownerDevice").str();if(info.has("network"))network_mode=info.at("network").str();if(info.has("accessTicket"))access_ticket=info.at("accessTicket").str();else if(info.has("access"))access_ticket=info.at("access").str();
+   auto info=j::parse(copy(c.viewer_info_json));handle=info.at("handle").str();relay=true;if(info.has("ownerDevice"))owner_device=info.at("ownerDevice").str();if(info.has("grant"))grant=info.at("grant").str();if(info.has("network"))network_mode=info.at("network").str();if(info.has("accessTicket"))access_ticket=info.at("accessTicket").str();else if(info.has("access"))access_ticket=info.at("access").str();
  if(info.has("viewerWidth")&&info.has("viewerHeight")){
    viewer_width=info.at("viewerWidth").integer();
    viewer_height=info.at("viewerHeight").integer();
@@ -302,6 +302,7 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
    if(action=="resume-connect"){
      if(!pending_quality.empty())body+=",\"qualityChange\":true";
      if(!owner_device.empty())body+=",\"device\":"+j::quote(owner_device);
+      if(!grant.empty())body+=",\"grant\":"+j::quote(grant);
      if(!exchange_id.empty())body+=",\"sessionId\":"+j::quote(exchange_id);
    }
    if(!sdp.empty())body+=",\"sdp\":"+j::quote(sdp);
@@ -420,8 +421,19 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
  }
  return sent;}
  void release(){if(epoch&&(!view_only)){if(!send(rp::Type::release_all,{}))event("RELEASE_ALL delivery unavailable");}}
+ static std::string session_closed_reason(std::string reason){
+  std::string safe;
+  safe.reserve(std::min<size_t>(reason.size(),128));
+  for(unsigned char c:reason){if(safe.size()>=128)break;safe.push_back(c>=33&&c<=126?char(c):'_');}
+  if(safe.empty())safe="unknown";
+  if(safe=="capture_failed:rdp_disconnected")return "被控端远程桌面已断开，无法继续采集画面 (session-closed:capture_failed:rdp_disconnected)";
+  if(safe=="capture_failed:desktop_unavailable")return "被控端当前桌面不可访问，无法继续采集画面 (session-closed:capture_failed:desktop_unavailable)";
+  if(safe=="capture_failed:backend_unavailable")return "被控端抓屏失败，无法继续采集画面 (session-closed:capture_failed:backend_unavailable)";
+  if(safe=="host_stopped")return "被控端已停止共享 (session-closed:host_stopped)";
+  return "远端会话已关闭 (session-closed:"+safe+")";
+ }
  void deliver(const webrtc::scoped_refptr<webrtc::DataChannelInterface>& d,const webrtc::DataBuffer& b){
- if(!b.binary){std::string text(b.data.cdata<char>(),b.size());if(text=="session-takeover"){d->Send(webrtc::DataBuffer("session-takeover-ack"));fail("会话已被另一台设备接管");}return;}
+ if(!b.binary){std::string text(b.data.cdata<char>(),b.size());if(text=="session-takeover"){d->Send(webrtc::DataBuffer("session-takeover-ack"));fail("会话已被另一台设备接管");}else if(text.starts_with("session-closed:")){fail(session_closed_reason(text.substr(std::string("session-closed:").size())));}return;}
  auto msg=rp::decode({b.data.data(),b.size()});if(!msg)return;
  if(msg->type==rp::Type::welcome){if(epoch&&epoch!=msg->epoch)throw std::runtime_error("Session epoch changed");epoch=msg->epoch;width.store(uint32_t(rp::get(msg->payload,0,4)),std::memory_order_relaxed);height.store(uint32_t(rp::get(msg->payload,4,4)),std::memory_order_relaxed);if(!welcomed){welcomed=true;
      if(state==RPV_FAILED)return;
@@ -496,7 +508,8 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
    if(ticket.empty()&&!private_ticket&&!unprotected)throw std::runtime_error("缺少恢复会话授权");
    // Validate the entire replacement before changing any working configuration.
    if(v.has("iceServers")||v.has("rdptRelay"))relays=read_relays(v);
-   access_ticket=std::move(ticket);
+   if(!ticket.empty())access_ticket=std::move(ticket);
+   if(v.has("freshAdmission")&&v.at("freshAdmission").is_bool()&&v.at("freshAdmission").boolean_value())exchange_id.clear();
  }
  void reject_quality(const std::string& reason){
    pending_quality.clear();

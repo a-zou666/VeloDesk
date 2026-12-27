@@ -106,6 +106,7 @@ pub fn reconnect_allowed(reason: &str) -> bool {
     let terminal = [
         "接管", "验证", "凭证", "授权", "撤销", "吊销", "失效", "登录", "拒绝", "用户断开", "用户主动", "手动断开", "接替",
         "主动断开", "会话已关闭", "会话已结束", "权限", "认证", "过期", "禁止", "准入",
+        "当前会话已过期", "session-closed", "capture_failed", "host_stopped", "被控端远程桌面已断开", "被控端当前桌面不可访问", "被控端抓屏失败", "被控端已停止共享",
         "takeover", "taken over", "revok", "revoc", "unauthor", "forbidden", "reject",
         "auth", "denied", "expired", "user_request", "user_disconnect", "user disconnect", "user-disconnect", "disconnected by user", "explicit_disconnect", "explicit disconnect",
         "兼容连接未能建立",
@@ -310,6 +311,23 @@ mod tests {
         ] {
             assert!(!reconnect_allowed(reason), "unexpected retry for {reason}");
         }
+    }
+
+    #[test]
+    fn session_closed_reasons_are_terminal_but_input_channel_failure_retries() {
+        for reason in [
+            "当前会话已过期",
+            "session-closed:capture_failed:rdp_disconnected",
+            "capture_failed:desktop_unavailable",
+            "host_stopped",
+            "被控端远程桌面已断开",
+            "被控端当前桌面不可访问",
+            "被控端抓屏失败",
+            "被控端已停止共享",
+        ] {
+            assert!(!reconnect_allowed(reason), "unexpected retry for {reason}");
+        }
+        assert!(reconnect_allowed("输入通道已关闭"));
     }
 
     #[test]

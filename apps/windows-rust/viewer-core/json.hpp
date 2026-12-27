@@ -10,6 +10,7 @@ struct Value {
  bool flag=false;double numeric=0;std::string text;std::vector<Value> items;std::map<std::string,Value> members;
  const Value& at(const std::string& key)const{if(kind!=object||!members.contains(key))throw std::runtime_error("Missing JSON field: "+key);return members.at(key);}
  bool has(const std::string& key)const{return kind==object&&members.contains(key);}
+ bool is_bool()const{return kind==boolean;}
  std::string str()const{if(kind!=string)throw std::runtime_error("Expected JSON string");return text;}
  bool boolean_value()const{if(kind!=boolean)throw std::runtime_error("Expected JSON boolean");return flag;}
  int integer()const{if(kind!=number||numeric!=int(numeric))throw std::runtime_error("Expected JSON integer");return int(numeric);}

@@ -30,6 +30,7 @@ type viewerPair struct {
 	key, room         string
 	accessTicket      string
 	ownerDevice       string
+	grant             string
 	resumePending     bool
 	clipboardEnabled  bool
 	diagnosticSession string
@@ -312,6 +313,7 @@ type desktopRequest struct {
 	Handle            string                   `json:"handle"`
 	ID                string                   `json:"id"`
 	SessionID         string                   `json:"sessionId"`
+	QualityChange     bool                     `json:"qualityChange,omitempty"`
 	SDP               string                   `json:"sdp"`
 	Prefer            string                   `json:"prefer"`
 	Text              string                   `json:"text"`
@@ -329,6 +331,12 @@ type desktopRequest struct {
 func (d *desktopBridge) action(in desktopRequest) (any, error) {
 	if d.exiting && in.Action != "status" && in.Action != "tray-status" {
 		return nil, errors.New("RDPPlus 正在退出")
+	}
+	// Network actions must snapshot the bridge state before making any remote
+	// request.  handleAction already routes these here, while this guard keeps
+	// direct callers of action safe as well.
+	if isViewerNetworkAction(in.Action) {
+		return d.handleViewerNetworkAction(in)
 	}
 	if in.Action == "shutdown" {
 		d.exiting = true
@@ -710,7 +718,7 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 				if e != nil {
 					return nil, e
 				}
-				return d.newViewerWithAdmission(link, out.AccessTicket)
+				return d.openViewerWithGrant(link, out.AccessTicket, "", in.Grant)
 			}
 		}
 		return nil, errors.New("找不到保存的授权")
@@ -760,43 +768,6 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 			return nil, errors.New("会话已关闭")
 		}
 		return d.viewerInfo(in.Handle, pair)
-	case "resume-connect":
-		pair := d.viewers[in.Handle]
-		if pair == nil {
-			return nil, errors.New("会话已关闭")
-		}
-		if pair.accessTicket == "" {
-			return d.action(desktopRequest{Action: "reconnect", Handle: in.Handle})
-		}
-		session := d.sessions[in.Handle]
-		if in.Device != pair.ownerDevice || !validRoomID(session) || in.SessionID != session {
-			return nil, errors.New("需要重新获取连接授权")
-		}
-		var resume struct {
-			AccessTicket string `json:"accessTicket"`
-		}
-		if pair.ownerDevice != "" {
-			if err := call(registryRequest{Action: "resume-connect", Device: pair.ownerDevice, SessionID: session}, &resume); err != nil {
-				return nil, err
-			}
-		} else {
-			status, body, err := pair.request("POST", "/v1/resume?id="+url.QueryEscape(session), "")
-			if err != nil || status != http.StatusOK || json.Unmarshal([]byte(body), &resume) != nil {
-				return nil, errors.New("恢复会话授权失败")
-			}
-		}
-		if !validRoomID(resume.AccessTicket) {
-			return nil, errors.New("恢复会话授权无效")
-		}
-		next := *pair
-		next.accessTicket = resume.AccessTicket
-		info, err := d.viewerInfo(in.Handle, &next)
-		if err != nil {
-			return nil, err
-		}
-		d.viewers[in.Handle] = &next
-		delete(d.sessions, in.Handle)
-		return info, nil
 	case "answer":
 		return viewerAnswer(d.viewers[in.Handle], d.sessions[in.Handle], in.Prefer)
 	case "offer", "disconnect", "reconnect":
@@ -887,6 +858,181 @@ func isViewerNetworkAction(action string) bool {
 	default:
 		return false
 	}
+}
+
+const expiredGuestResumeMessage = "当前会话已过期，请重新输入设备码和验证码连接"
+
+func staleResumeFailure(status int, err error) bool {
+	if status == http.StatusUnauthorized || status == http.StatusForbidden || status == http.StatusNotFound || status == http.StatusGone {
+		return true
+	}
+	var registryErr registryStatus
+	if errors.As(err, &registryErr) {
+		return staleResumeFailure(registryErr.code, nil)
+	}
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "会话已失效") || strings.Contains(lower, "会话已过期") ||
+		strings.Contains(lower, "授权已失效") || strings.Contains(lower, "stale session")
+}
+
+func (d *desktopBridge) resumeConnect(in desktopRequest, pair *viewerPair, pairSnapshot *viewerPair, session string, remote *pinnedRemote, profilePath string) (any, error) {
+	protected := pairSnapshot.ownerDevice != "" || pairSnapshot.grant != ""
+	if !protected && pairSnapshot.accessTicket == "" {
+		// This is the only resume path that retains the old unprotected-room
+		// reconnect behavior.
+		return d.handleViewerNetworkAction(desktopRequest{Action: "reconnect", Handle: in.Handle})
+	}
+	if pairSnapshot.ownerDevice != "" && in.Device != pairSnapshot.ownerDevice {
+		return nil, errors.New("需要重新获取连接授权")
+	}
+	if !validRoomID(session) || in.SessionID != session || pairSnapshot.accessTicket == "" {
+		if protected && !in.QualityChange {
+			return d.freshAdmission(in, pair, pairSnapshot, session, remote, profilePath)
+		}
+		if protected {
+			return nil, errors.New("需要重新获取连接授权")
+		}
+		return nil, errors.New(expiredGuestResumeMessage)
+	}
+
+	var resume struct {
+		AccessTicket string `json:"accessTicket"`
+	}
+	var status int
+	var err error
+	if pairSnapshot.ownerDevice != "" {
+		if remote == nil {
+			return nil, errors.New("请设置服务器")
+		}
+		profile, profileErr := readProfile(profilePath)
+		if profileErr != nil {
+			return nil, profileErr
+		}
+		err = registryCall(remote, profile.Token, registryRequest{Action: "resume-connect", Device: pairSnapshot.ownerDevice, SessionID: session}, &resume)
+		if err != nil && !in.QualityChange && staleResumeFailure(0, err) {
+			return d.freshAdmission(in, pair, pairSnapshot, session, remote, profilePath)
+		}
+	} else {
+		status, body, requestErr := pairSnapshot.request("POST", "/v1/resume?id="+url.QueryEscape(session), "")
+		err = requestErr
+		if err == nil && (status != http.StatusOK || json.Unmarshal([]byte(body), &resume) != nil) {
+			err = errors.New("恢复会话授权失败")
+		}
+		if !in.QualityChange && staleResumeFailure(status, requestErr) {
+			if protected {
+				return d.freshAdmission(in, pair, pairSnapshot, session, remote, profilePath)
+			}
+			return nil, errors.New(expiredGuestResumeMessage)
+		}
+	}
+	if err != nil {
+		if !protected && staleResumeFailure(status, err) {
+			return nil, errors.New(expiredGuestResumeMessage)
+		}
+		if !protected {
+			return nil, errors.New("恢复会话授权失败")
+		}
+		return nil, err
+	}
+	if !validRoomID(resume.AccessTicket) {
+		if !protected {
+			return nil, errors.New("恢复会话授权失败")
+		}
+		return nil, errors.New("恢复会话授权无效")
+	}
+
+	next := *pairSnapshot
+	next.accessTicket = resume.AccessTicket
+	next.resumePending = true
+	info, err := d.viewerInfo(in.Handle, &next)
+	if err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.viewers[in.Handle] != pair || d.sessions[in.Handle] != session {
+		return nil, errors.New("会话已关闭")
+	}
+	// Keep the prior exchange association until the replacement offer commits
+	// so a failed offer retry still satisfies resume-connect.
+	d.viewers[in.Handle] = &next
+	return info, nil
+}
+
+func (d *desktopBridge) freshAdmission(in desktopRequest, pair *viewerPair, pairSnapshot *viewerPair, session string, remote *pinnedRemote, profilePath string) (any, error) {
+	if remote == nil {
+		return nil, errors.New("请设置服务器")
+	}
+	profile, err := readProfile(profilePath)
+	if err != nil {
+		return nil, err
+	}
+	var admission struct {
+		Box          string `json:"box"`
+		AccessTicket string `json:"accessTicket"`
+	}
+	ownerDevice, grantID := pairSnapshot.ownerDevice, pairSnapshot.grant
+	var grantKey, grantToken string
+	if ownerDevice != "" {
+		err = registryCall(remote, profile.Token, registryRequest{Action: "owner-connect", Device: ownerDevice}, &admission)
+		if err != nil {
+			return nil, err
+		}
+		link, openErr := openBox(profile.Vault, admission.Box)
+		if openErr != nil {
+			return nil, openErr
+		}
+		return d.commitFreshAdmission(in, pair, pairSnapshot, session, link, admission.AccessTicket, ownerDevice, grantID)
+	}
+	for _, saved := range profile.Saved {
+		if saved.Grant == grantID {
+			grantKey = saved.Key
+			grantToken = saved.Token
+			break
+		}
+	}
+	if grantKey == "" {
+		return nil, errors.New("找不到保存的授权")
+	}
+	err = registryCall(remote, profile.Token, registryRequest{Action: "grant-connect", Grant: grantID, GrantToken: grantToken}, &admission)
+	if err != nil {
+		return nil, err
+	}
+	link, err := openBox(grantKey, admission.Box)
+	if err != nil {
+		return nil, err
+	}
+	return d.commitFreshAdmission(in, pair, pairSnapshot, session, link, admission.AccessTicket, "", grantID)
+}
+
+func (d *desktopBridge) commitFreshAdmission(in desktopRequest, pair *viewerPair, pairSnapshot *viewerPair, session, link, accessTicket, ownerDevice, grant string) (any, error) {
+	next, err := d.newViewerPair(link, accessTicket, ownerDevice, grant)
+	if err != nil {
+		return nil, err
+	}
+	info, err := d.viewerInfo(in.Handle, next)
+	if err != nil {
+		return nil, err
+	}
+	if result, ok := info.(map[string]any); ok {
+		result["freshAdmission"] = true
+	}
+	if session != "" {
+		// The old exchange is no longer needed.  This is deliberately best
+		// effort because the new admission is already independent of it.
+		_, _, _ = pairSnapshot.request("DELETE", "/v1/session?id="+url.QueryEscape(session), "")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.viewers[in.Handle] != pair || d.sessions[in.Handle] != session {
+		return nil, errors.New("会话已变化，请重试")
+	}
+	d.viewers[in.Handle] = next
+	delete(d.sessions, in.Handle)
+	return info, nil
 }
 
 // Viewer HTTP calls can be long polls or can block on a remote server. Keep
@@ -982,51 +1128,7 @@ func (d *desktopBridge) handleViewerNetworkAction(in desktopRequest) (any, error
 		return map[string]any{"status": code, "body": out}, nil
 
 	case "resume-connect":
-		if pairSnapshot.accessTicket == "" {
-			return d.handleViewerNetworkAction(desktopRequest{Action: "reconnect", Handle: in.Handle})
-		}
-		if in.Device != pairSnapshot.ownerDevice || !validRoomID(session) || in.SessionID != session {
-			return nil, errors.New("需要重新获取连接授权")
-		}
-		profile, err := readProfile(profilePath)
-		if err != nil {
-			return nil, err
-		}
-		var resume struct {
-			AccessTicket string `json:"accessTicket"`
-		}
-		if pairSnapshot.ownerDevice != "" {
-			if remote == nil {
-				return nil, errors.New("请设置服务器")
-			}
-			if err := registryCall(remote, profile.Token, registryRequest{Action: "resume-connect", Device: pairSnapshot.ownerDevice, SessionID: session}, &resume); err != nil {
-				return nil, err
-			}
-		} else {
-			status, body, err := pairSnapshot.request("POST", "/v1/resume?id="+url.QueryEscape(session), "")
-			if err != nil || status != http.StatusOK || json.Unmarshal([]byte(body), &resume) != nil {
-				return nil, errors.New("恢复会话授权失败")
-			}
-		}
-		if !validRoomID(resume.AccessTicket) {
-			return nil, errors.New("恢复会话授权无效")
-		}
-		next := pairSnapshot
-		next.accessTicket = resume.AccessTicket
-		next.resumePending = true
-		info, err := d.viewerInfo(in.Handle, &next)
-		if err != nil {
-			return nil, err
-		}
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		if d.viewers[in.Handle] != pair || d.sessions[in.Handle] != session {
-			return nil, errors.New("会话已关闭")
-		}
-		// Keep the prior exchange association until the replacement offer
-		// commits so a failed offer retry still satisfies resume-connect.
-		d.viewers[in.Handle] = &next
-		return info, nil
+		return d.resumeConnect(in, pair, &pairSnapshot, session, remote, profilePath)
 	}
 	return nil, errors.New("未知操作")
 }
@@ -1047,9 +1149,9 @@ func (d *desktopBridge) newViewerWithAdmission(link, accessTicket string) (any, 
 	return d.openViewer(link, accessTicket, "")
 }
 func (d *desktopBridge) openViewer(link, accessTicket, device string) (any, error) {
-	if len(d.viewers) >= 8 {
-		return nil, errors.New("请关闭其他连接后重试")
-	}
+	return d.openViewerWithGrant(link, accessTicket, device, "")
+}
+func (d *desktopBridge) newViewerPair(link, accessTicket, device, grant string) (*viewerPair, error) {
 	pair, e := parseViewerPair(link)
 	if e != nil {
 		return nil, e
@@ -1058,8 +1160,18 @@ func (d *desktopBridge) openViewer(link, accessTicket, device string) (any, erro
 		pair.remote.config.Server != d.remote.config.Server || !strings.EqualFold(pair.remote.config.Pin, d.remote.config.Pin)) {
 		return nil, errors.New("授权与中继服务器不匹配")
 	}
-	pair.accessTicket, pair.ownerDevice = accessTicket, device
+	pair.accessTicket, pair.ownerDevice, pair.grant = accessTicket, device, grant
 	pair.diagnosticSession, e = newDiagnosticUUID()
+	if e != nil {
+		return nil, e
+	}
+	return pair, nil
+}
+func (d *desktopBridge) openViewerWithGrant(link, accessTicket, device, grant string) (any, error) {
+	if len(d.viewers) >= 8 {
+		return nil, errors.New("请关闭其他连接后重试")
+	}
+	pair, e := d.newViewerPair(link, accessTicket, device, grant)
 	if e != nil {
 		return nil, e
 	}
@@ -1094,7 +1206,11 @@ func (d *desktopBridge) viewerInfo(handle string, pair *viewerPair) (any, error)
 	}
 	// rdptRelay: RDPT relay entries for the Windows viewer (rdpt_viewer.hpp); the TURN
 	// credentials above authenticate the viewer to it.
-	return map[string]any{"handle": handle, "diagnosticSession": pair.diagnosticSession, "diagnosticScope": diagnosticServerScope(pair.remote), "iceServers": ice, "relay": true, "rdptRelay": rdptRelay}, nil
+	out := map[string]any{"handle": handle, "diagnosticSession": pair.diagnosticSession, "diagnosticScope": diagnosticServerScope(pair.remote), "iceServers": ice, "relay": true, "rdptRelay": rdptRelay}
+	if pair.grant != "" {
+		out["grant"] = pair.grant
+	}
+	return out, nil
 }
 func (d *desktopBridge) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

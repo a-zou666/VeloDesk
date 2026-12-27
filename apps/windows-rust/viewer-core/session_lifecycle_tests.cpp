@@ -27,6 +27,10 @@ class TestChannel : public webrtc::DataChannelInterface {
     CHECK(observer_);
     observer_->OnMessage(webrtc::DataBuffer("session-takeover"));
   }
+  void session_closed(const std::string& reason) {
+    CHECK(observer_);
+    observer_->OnMessage(webrtc::DataBuffer("session-closed:" + reason));
+  }
  private:
   std::string name_;
   webrtc::DataChannelObserver* observer_ = nullptr;
@@ -94,6 +98,12 @@ int main() {
 
     s.accept_resume(j::parse(R"({"handle":"original","iceServers":[{"urls":["turn:127.0.0.1:3478"],"username":"test","credential":"test"}],"rdptRelay":["127.0.0.1:1234"]})"));
     CHECK(s.relays.rdpt.entries.size() == 1 && s.relays.ice.size() == 1);
+    s.access_ticket = "retained";
+    s.exchange_id = "old-exchange";
+    s.accept_resume(j::parse(R"({"handle":"original","iceServers":[{"urls":["turn:127.0.0.1:3478"],"username":"test","credential":"test"}],"rdptRelay":["127.0.0.1:1234"]})"));
+    CHECK(s.access_ticket == "retained");
+    s.accept_resume(j::parse(R"({"handle":"original","freshAdmission":true,"iceServers":[{"urls":["turn:127.0.0.1:3478"],"username":"test","credential":"test"}],"rdptRelay":["127.0.0.1:1234"]})"));
+    CHECK(s.exchange_id.empty());
 
     s.has_pending_clipboard = true;
     s.pending_clipboard = {65, 0};
@@ -111,6 +121,27 @@ int main() {
     CHECK(input->messages_sent() == 3); // test release, takeover ack, final release
     CHECK(clip->messages_sent() == 1);
     CHECK(input->state() == TestChannel::kClosed && clip->state() == TestChannel::kClosed);
+  });
+  std::string closed_reason;
+  rpv_session closed;
+  closed.signaling = webrtc::Thread::Create();
+  CHECK(closed.signaling->Start());
+  closed.signal_started = true;
+  closed.cb.user = &closed_reason;
+  closed.cb.on_state = [](void* user, rpv_state state, rpv_bytes reason) {
+    if (state == RPV_FAILED) *static_cast<std::string*>(user) = copy(reason);
+  };
+  auto closed_input = webrtc::make_ref_counted<TestChannel>("rdpplus-input-v1");
+  closed.signaling->BlockingCall([&] {
+    closed.primary = 1;
+    closed.state = RPV_CONNECTED;
+    closed.connect_at = now();
+    closed.watch(1, closed_input);
+    closed_input->session_closed("capture_failed:rdp_disconnected");
+    CHECK(closed.state == RPV_FAILED);
+  });
+  closed.signaling->BlockingCall([&] {
+    CHECK(closed_reason.find("session-closed:capture_failed:rdp_disconnected") != std::string::npos);
   });
   // A normal reconnect rejection is terminal and retains the upstream reason.
   s.signaling->BlockingCall([&] {

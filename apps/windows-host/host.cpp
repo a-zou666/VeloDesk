@@ -54,6 +54,7 @@
 #include "modules/desktop_capture/desktop_frame.h"
 #include "modules/desktop_capture/mouse_cursor.h"
 #include "modules/desktop_capture/win/cursor.h"
+#include "modules/desktop_capture/win/screen_capturer_win_directx.h"
 #include "pc/video_track_source.h"
 #include "rtc_base/ssl_adapter.h"
 #include "rtc_base/time_utils.h"
@@ -232,13 +233,7 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
       break;
     }
     std::cout<<"CAPTURE cpu_backend=directx\n";
-    auto options=webrtc::DesktopCaptureOptions::CreateDefault();options.set_allow_directx_capturer(true);
-    options.set_prefer_cursor_embedded(false);
-    auto capturer=webrtc::DesktopCapturer::CreateScreenCapturer(options);
-    if(!capturer||!capturer->SelectSource(webrtc::kFullDesktopScreenId)){failed=true;return;}
-    capturer->Start(this);
-    auto deadline=std::chrono::steady_clock::now();
-    while(!stopping_){if(system_host)follow_input_desktop();capture_started_us_=webrtc::TimeMicros();capturer->CaptureFrame();deadline+=frame_interval();auto current=std::chrono::steady_clock::now();if(deadline<current)deadline=current;wait_capture(deadline);}
+    run_directx_capture(false);
   });}
   // Event-driven GPU capture. Returns false when the CPU path must take over
   // (unsupported display setup, or duplication that cannot be recovered).
@@ -294,7 +289,7 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
     int applied_out_w=gpu.width,applied_out_h=gpu.height;uint64_t failed_plan_gen=0;
     auto emit=[&](const webrtc::scoped_refptr<D3DFrame>& frame,int64_t captured_us){
       publish(webrtc::VideoFrame::Builder().set_video_frame_buffer(frame).set_timestamp_us(captured_us).set_rotation(webrtc::kVideoRotation_0).build());
-      ++frames;
+       ++frames;note_capture_success();
     };
     while(!stopping_){
       if (gpu.device_removed()) return false;
@@ -391,6 +386,51 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
   // which rejects RDP sessions where EnumDisplayDevicesW reports zero adapters.
   // Returns true when the session was reattached to the physical console so the
   // caller can retry GPU capture.
+  bool run_directx_capture(bool probe){
+    if(probe&&!webrtc::ScreenCapturerWinDirectx::IsCurrentSessionSupported()){
+      std::cout<<"CAPTURE directx_probe unsupported_session\n";
+      return false;
+    }
+    auto options=webrtc::DesktopCaptureOptions::CreateDefault();
+    options.set_allow_directx_capturer(true);
+    options.set_prefer_cursor_embedded(false);
+    auto capturer=webrtc::DesktopCapturer::CreateScreenCapturer(options);
+    if(!capturer){
+      std::cerr<<"CAPTURE directx_create_failed probe="<<(probe?1:0)<<'\n';
+      if(!probe)set_capture_failed();
+      return false;
+    }
+    if(!capturer->SelectSource(webrtc::kFullDesktopScreenId)){
+      std::cerr<<"CAPTURE directx_select_failed probe="<<(probe?1:0)<<'\n';
+      if(!probe)set_capture_failed();
+      return false;
+    }
+    directx_probe_active_=probe;
+    directx_probe_frame_=false;
+    directx_probe_permanent_=false;
+    capturer->Start(this);
+    auto deadline=std::chrono::steady_clock::now();
+    const auto probe_budget=capture_recovery_since_==std::chrono::steady_clock::time_point{}
+      ?std::chrono::milliseconds(1000)
+      :std::min(std::chrono::milliseconds(1000),std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::seconds(8)-(deadline-capture_recovery_since_)));
+    if(probe&&probe_budget<=std::chrono::milliseconds(0)){directx_probe_active_=false;return false;}
+    const auto probe_deadline=deadline+(probe?probe_budget:std::chrono::milliseconds(1000));
+    while(!stopping_&&(!probe||(!directx_probe_frame_&&!directx_probe_permanent_&&std::chrono::steady_clock::now()<probe_deadline))){
+      if(!follow_input_desktop(system_host))note_desktop_rebind_failure();
+      capture_started_us_=webrtc::TimeMicros();
+      capturer->CaptureFrame();
+      if(failed||directx_probe_frame_||directx_probe_permanent_)break;
+      deadline+=frame_interval();
+      auto current=std::chrono::steady_clock::now();
+      if(deadline<current)deadline=current;
+      if(probe&&deadline>probe_deadline)deadline=probe_deadline;
+      wait_capture(deadline);
+    }
+    directx_probe_active_=false;
+    if(probe)return directx_probe_frame_;
+    return !failed;
+  }
   bool run_gdi(){
     std::cout<<"CAPTURE cpu_backend=native_gdi\n";
     struct GdiResources {
@@ -410,7 +450,6 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
       }
       ~GdiResources(){reset_all();}
     } gdi;
-    bool logged_fail=false;
     auto deadline=std::chrono::steady_clock::now();
     auto pace=[&]{
       deadline+=frame_interval();
@@ -418,14 +457,49 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
       if(deadline<current)deadline=current;
       wait_capture(deadline);
     };
+    auto retry_after_failure=[&](const char* operation,DWORD error,bool desktop_issue=false){
+      record_capture_failure(operation,error,desktop_issue);
+      const auto& wts=last_wts_state_;
+      const bool remote=GetSystemMetrics(SM_REMOTESESSION)!=0;
+      const bool connected=wts.succeeded&&(wts.state==WTSActive||wts.state==WTSConnected);
+      if(capture_recovery_expired()){set_capture_failed();return false;}
+      if(remote&&connected&&!directx_probe_attempted_for_outage_){
+        directx_probe_attempted_for_outage_=true;
+        // This is a bounded capture-health probe only. Keep rdpt-strict as the
+        // sole transport and return to the native GDI path after the probe.
+        if(run_directx_capture(true)){
+          std::cout<<"CAPTURE directx_probe recovered\n";
+        }
+      }
+      if(capture_recovery_expired()){set_capture_failed();return false;}
+      pace();
+      return true;
+    };
     while(!stopping_){
-      if(system_host)follow_input_desktop();
+      if(!follow_input_desktop(system_host))note_desktop_rebind_failure();
       const int ox=GetSystemMetrics(SM_XVIRTUALSCREEN),oy=GetSystemMetrics(SM_YVIRTUALSCREEN);
       const int sw=GetSystemMetrics(SM_CXVIRTUALSCREEN),sh=GetSystemMetrics(SM_CYVIRTUALSCREEN);
-      if(sw<2||sh<2){if(++errors_>180){failed=true;return false;}pace();continue;}
+      if(sw<2||sh<2){
+        if(!retry_after_failure("GetSystemMetrics",ERROR_INVALID_WINDOW_HANDLE))return false;
+        continue;
+      }
+      SetLastError(ERROR_SUCCESS);
       HDC screen_dc=GetDC(nullptr);
-      if(!screen_dc){if(++errors_>180){failed=true;return false;}pace();continue;}
-      if(!gdi.mem_dc)gdi.mem_dc=CreateCompatibleDC(screen_dc);
+      if(!screen_dc){
+        const DWORD error=GetLastError();
+        if(!retry_after_failure("GetDC",error))return false;
+        continue;
+      }
+      if(!gdi.mem_dc){
+        SetLastError(ERROR_SUCCESS);
+        gdi.mem_dc=CreateCompatibleDC(screen_dc);
+        if(!gdi.mem_dc){
+          const DWORD error=GetLastError();
+          ReleaseDC(nullptr,screen_dc);gdi.reset_all();
+          if(!retry_after_failure("CreateCompatibleDC",error))return false;
+          continue;
+        }
+      }
       if(gdi.mem_dc&&(sw!=gdi.w||sh!=gdi.h||!gdi.dib)){
         gdi.reset_dib();
         BITMAPINFO bi{};
@@ -435,37 +509,73 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
         bi.bmiHeader.biPlanes=1;
         bi.bmiHeader.biBitCount=32;
         bi.bmiHeader.biCompression=BI_RGB;
+        SetLastError(ERROR_SUCCESS);
         gdi.dib=CreateDIBSection(screen_dc,&bi,DIB_RGB_COLORS,&gdi.bits,nullptr,0);
-        if(gdi.dib&&gdi.bits){gdi.old_obj=SelectObject(gdi.mem_dc,gdi.dib);gdi.w=sw;gdi.h=sh;}
-        else gdi.reset_dib();
+        const DWORD dib_error=GetLastError();
+        if(!gdi.dib||!gdi.bits){
+          gdi.reset_dib();ReleaseDC(nullptr,screen_dc);
+          if(!retry_after_failure("CreateDIBSection",dib_error))return false;
+          continue;
+        }
+        SetLastError(ERROR_SUCCESS);
+        gdi.old_obj=SelectObject(gdi.mem_dc,gdi.dib);
+        const DWORD select_error=GetLastError();
+        if(gdi.old_obj==HGDI_ERROR){
+          gdi.reset_dib();ReleaseDC(nullptr,screen_dc);
+          if(!retry_after_failure("SelectObject",select_error))return false;
+          continue;
+        }
+        gdi.w=sw;gdi.h=sh;
       }
       bool ok=false;
       if(gdi.mem_dc&&gdi.dib&&gdi.bits){
         capture_started_us_=webrtc::TimeMicros();
+        SetLastError(ERROR_SUCCESS);
         ok=BitBlt(gdi.mem_dc,0,0,sw,sh,screen_dc,ox,oy,SRCCOPY|CAPTUREBLT)!=FALSE;
-        if(!ok)ok=BitBlt(gdi.mem_dc,0,0,sw,sh,screen_dc,ox,oy,SRCCOPY)!=FALSE;
-      }
-      const DWORD err=ok?ERROR_SUCCESS:GetLastError();
-      ReleaseDC(nullptr,screen_dc);
-      if(!ok){
-        gdi.reset_all();
-        if(!logged_fail){logged_fail=true;std::cout<<"CAPTURE gdi_bitblt_failed err="<<err<<'\n';}
-        if(system_host&&reattach_disconnected_session_to_console(true)){
-          std::this_thread::sleep_for(std::chrono::milliseconds(300));
-          return true;
+        if(!ok){
+          const DWORD first_error=GetLastError();
+          record_capture_failure("BitBlt(SRCCOPY|CAPTUREBLT)",first_error);
+          SetLastError(ERROR_SUCCESS);
+          ok=BitBlt(gdi.mem_dc,0,0,sw,sh,screen_dc,ox,oy,SRCCOPY)!=FALSE;
+          if(!ok){
+            const DWORD retry_error=GetLastError();
+            ReleaseDC(nullptr,screen_dc);gdi.reset_all();
+            if(system_host&&reattach_disconnected_session_to_console(true)){
+              std::this_thread::sleep_for(std::chrono::milliseconds(300));
+              return true;
+            }
+            if(!retry_after_failure("BitBlt(SRCCOPY)",retry_error))return false;
+            continue;
+          }
         }
-        if(++errors_>180){failed=true;return false;}
-        pace();continue;
+      }else{
+        ReleaseDC(nullptr,screen_dc);
+        if(!retry_after_failure("GDI resources",ERROR_INVALID_HANDLE))return false;
+        continue;
       }
+      ReleaseDC(nullptr,screen_dc);
       GdiFlush();
-      errors_=0;
       emit_bgra_frame(static_cast<const uint8_t*>(gdi.bits),sw*4,sw,sh,ox,oy,false);
+      note_capture_success();
       pace();
     }
     return false;
   }
   void OnCaptureResult(webrtc::DesktopCapturer::Result result,std::unique_ptr<webrtc::DesktopFrame> frame) override {
-    if(result!=webrtc::DesktopCapturer::Result::SUCCESS||!frame){if(++errors_>180)failed=true;return;}errors_=0;
+    if(result==webrtc::DesktopCapturer::Result::ERROR_PERMANENT){
+      if(directx_probe_active_){directx_probe_permanent_=true;return;}
+      set_capture_failed();
+      return;
+    }
+    // ERROR_TEMPORARY uses the same monotonic outage budget as native GDI.
+    if(result==webrtc::DesktopCapturer::Result::ERROR_TEMPORARY||
+       result!=webrtc::DesktopCapturer::Result::SUCCESS||!frame){
+      note_capture_failure();
+      if(!directx_probe_active_&&capture_recovery_expired())set_capture_failed();
+      return;
+    }
+    note_capture_success();
+    if(directx_probe_active_){directx_probe_frame_=true;return;}
     emit_bgra_frame(frame->data(),frame->stride(),frame->size().width(),frame->size().height(),frame->top_left().x(),frame->top_left().y(),frame->may_contain_cursor());
   }
   void emit_bgra_frame(const uint8_t* data,int stride,int sourceW,int sourceH,int originX,int originY,bool embedded_cursor){
@@ -508,8 +618,71 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
   std::atomic<bool> cursor_embedded{false};
   std::atomic<unsigned> test_marker{0};
   std::atomic<bool> failed{false};std::atomic<uint64_t> frames{0};
+  std::string failure_reason() const {
+    std::lock_guard lock(failure_reason_mutex_);
+    return failure_reason_.empty()?"capture_failed:backend_unavailable":failure_reason_;
+  }
  protected:webrtc::VideoSourceInterface<webrtc::VideoFrame>* source()override{return &broadcaster_;}
  private:
+  void log_capture_win32_failure(const char* operation,DWORD error){
+    const auto now=std::chrono::steady_clock::now();
+    const std::string key=std::string(operation)+":"+std::to_string(error);
+    if(key!=last_capture_log_key_||last_capture_log_at_==std::chrono::steady_clock::time_point{}||now-last_capture_log_at_>=std::chrono::seconds(1)){
+      std::cerr<<"CAPTURE_GDI "<<operation<<" failed err="<<error<<'\n';
+      last_capture_log_key_=key;last_capture_log_at_=now;
+    }
+  }
+  void log_capture_wts_state(){
+    const auto now=std::chrono::steady_clock::now();
+    const std::string key=std::to_string(last_wts_state_.session_id)+":"+
+      (last_wts_state_.succeeded?wts_connect_state_name(last_wts_state_.state):"query_failed")+":"+
+      std::to_string(last_wts_state_.error);
+    if(key!=last_capture_wts_log_key_||last_capture_wts_log_at_==std::chrono::steady_clock::time_point{}||now-last_capture_wts_log_at_>=std::chrono::seconds(1)){
+      std::cerr<<"CAPTURE_GDI wts_session="<<last_wts_state_.session_id;
+      if(last_wts_state_.succeeded)std::cerr<<" wts_state="<<wts_connect_state_name(last_wts_state_.state);
+      else std::cerr<<" wts_query_failed err="<<last_wts_state_.error;
+      std::cerr<<'\n';
+      last_capture_wts_log_key_=key;last_capture_wts_log_at_=now;
+    }
+  }
+  void note_capture_failure(bool desktop_issue=false){
+    if(capture_recovery_since_==std::chrono::steady_clock::time_point{})capture_recovery_since_=std::chrono::steady_clock::now();
+    if(desktop_issue)desktop_rebind_failed_=true;
+  }
+  void note_desktop_rebind_failure(){
+    note_capture_failure(true);
+    last_wts_state_=query_wts_connect_state();
+    log_capture_wts_state();
+  }
+  void record_capture_failure(const char* operation,DWORD error,bool desktop_issue=false){
+    log_capture_win32_failure(operation,error);
+    last_wts_state_=query_wts_connect_state();
+    log_capture_wts_state();
+    note_capture_failure(desktop_issue);
+  }
+  bool capture_recovery_expired()const{
+    return capture_recovery_since_!=std::chrono::steady_clock::time_point{}&&
+      std::chrono::steady_clock::now()-capture_recovery_since_>=std::chrono::seconds(8);
+  }
+  void note_capture_success(){
+    capture_recovery_since_={};
+    desktop_rebind_failed_=false;
+    directx_probe_attempted_for_outage_=false;
+  }
+  void set_capture_failed(){
+    last_wts_state_=query_wts_connect_state();
+    std::string reason;
+    if(last_wts_state_.succeeded&&last_wts_state_.state==WTSDisconnected)reason="capture_failed:rdp_disconnected";
+    else if(desktop_rebind_failed_)reason="capture_failed:desktop_unavailable";
+    else reason="capture_failed:backend_unavailable";
+    bool first=false;
+    {
+      std::lock_guard lock(failure_reason_mutex_);
+      if(failure_reason_.empty()){failure_reason_=reason;first=true;}
+    }
+    failed.store(true);
+    if(first)std::cerr<<"CAPTURE_FAILED reason="<<reason<<'\n';
+  }
   void publish(const webrtc::VideoFrame& frame) {
     capture_plan_->retain(frame);
     broadcaster_.OnFrame(frame);
@@ -552,7 +725,14 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
   bool has_env_min_resolution_=false;
   std::shared_ptr<CapturePlanState> capture_plan_=std::make_shared<CapturePlanState>();
   std::atomic<bool> rdpt_active_{false},scale_reset_requested_{false};
-  std::mutex geometry_mutex_;rp::DisplayGeometry geometry_;webrtc::VideoBroadcaster broadcaster_;std::thread thread_;std::atomic<bool> stopping_{false};std::atomic<int> sw_cap_fps_{0},sw_cap_w_{0},sw_cap_h_{0};bool synthetic_;rp::Quality quality_;int errors_=0;std::vector<uint8_t> scaled_;int64_t capture_started_us_=0,last_software_emit_us_=0;
+  std::mutex geometry_mutex_;rp::DisplayGeometry geometry_;webrtc::VideoBroadcaster broadcaster_;std::thread thread_;std::atomic<bool> stopping_{false};std::atomic<int> sw_cap_fps_{0},sw_cap_w_{0},sw_cap_h_{0};bool synthetic_;rp::Quality quality_;std::vector<uint8_t> scaled_;int64_t capture_started_us_=0,last_software_emit_us_=0;
+  mutable std::mutex failure_reason_mutex_;std::string failure_reason_;
+  WtsConnectStateQuery last_wts_state_{};
+  std::chrono::steady_clock::time_point capture_recovery_since_{};
+  std::chrono::steady_clock::time_point last_capture_log_at_{},last_capture_wts_log_at_{};
+  std::string last_capture_log_key_,last_capture_wts_log_key_;
+  bool desktop_rebind_failed_=false,directx_probe_attempted_for_outage_=false;
+  std::atomic<bool> directx_probe_active_{false},directx_probe_frame_{false},directx_probe_permanent_{false};
 };
 
 class SetDescription : public webrtc::SetSessionDescriptionObserver {
@@ -717,6 +897,16 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     std::lock_guard lock(input_mutex_);release_all();fail("session_takeover");
     const std::string notice="session-takeover";
     if(open(channel_))channel_->Send(webrtc::DataBuffer(webrtc::CopyOnWriteBuffer(notice.data(),notice.size()),false));
+  }
+  void close_with_reason(const std::string& reason,bool notify_peer){
+    if(notify_peer&&open(channel_)){
+      const std::string notice="session-closed:"+reason;
+      channel_->Send(webrtc::DataBuffer(webrtc::CopyOnWriteBuffer(notice.data(),notice.size()),false));
+      const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(150);
+      while(open(channel_)&&channel_->buffered_amount()>0&&std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    fail(reason);
   }
   void update_ice(const IceConfig& ice){ice_=ice;}
   std::string answer(){std::lock_guard lock(answer_mutex_);return answer_;}
@@ -1109,7 +1299,17 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   }
   std::atomic<bool> failed{false},ready{false};
  private:
-  void fail(const char* reason){if(!failed.exchange(true))std::cerr<<"SESSION_END reason="<<reason<<" elapsed_ms="<<(now_ms()-started_)<<'\n';}
+  void fail(const std::string& reason){
+    const bool first=!failed.exchange(true);
+    if(first){
+      {
+        std::lock_guard lock(reason_mutex_);
+        if(first_reason_.empty())first_reason_=reason;
+      }
+      std::cerr<<"SESSION_END reason="<<reason<<" elapsed_ms="<<(now_ms()-started_)<<'\n';
+    }
+  }
+  void fail(const char* reason){fail(std::string(reason));}
   bool inject(UINT count,INPUT* input){
     // A SYSTEM host follows the input desktop so UAC prompts and the lock screen accept input.
     if(system_host)follow_input_desktop();
@@ -1385,6 +1585,7 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   bool welcomed_=false,silence_released_=false,relative_mode_=false,cursor_locked_=false,buttons_[5]={};std::optional<TouchFallback> touch_fallback_;rp::DisplayGeometry geometry_;std::set<uint16_t> keys_;int64_t last_received_=0;
   CursorLockDetector cursor_lock_detector_;
   bool caps_logged_=false,relative_logged_=false;
+  std::mutex reason_mutex_;std::string first_reason_;
 };
 
 #include "self_test.hpp"
@@ -1682,6 +1883,12 @@ int main(int argc,char** argv){
             if(session->ready)controller.status("connected");
           }
           if(fresh.valid())fresh.wait();
+          if(desktop->failed){
+            const auto reason=desktop->failure_reason();
+            signal->BlockingCall([&]{session->close_with_reason(reason,true);});
+          }else if(!controller.active()){
+            signal->BlockingCall([&]{session->close_with_reason("host_stopped",true);});
+          }
           signal->BlockingCall([&]{session.reset();});
         }
         desktop->stop();desktop=nullptr;
