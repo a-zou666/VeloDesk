@@ -561,9 +561,9 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
         }
     }
     /** All WebRTC media and data use the same server relay. */
-    private fun configuration(ice: Pairing.Ice) = PeerConnection.RTCConfiguration(listOf(
-        PeerConnection.IceServer.builder(ice.urls.first()).setUsername(ice.username).setPassword(ice.password).createIceServer()
-    )).apply {
+    private fun configuration(ice: Pairing.Ice) = PeerConnection.RTCConfiguration(ice.urls.map { url ->
+        PeerConnection.IceServer.builder(url).setUsername(ice.username).setPassword(ice.password).createIceServer()
+    }).apply {
         sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
         iceTransportsType = PeerConnection.IceTransportsType.RELAY
     }
@@ -698,17 +698,37 @@ class RemoteSession(context: Context, private val renderer: SurfaceViewRenderer,
             else -> {}
         }
     }
+    private fun sessionClosedReason(reason: String): String = when (reason) {
+        "capture_failed:rdp_disconnected" -> "被控端远程桌面已断开，无法继续采集画面"
+        "capture_failed:desktop_unavailable" -> "被控端当前桌面不可访问，无法继续采集画面"
+        "capture_failed:backend_unavailable" -> "被控端抓屏失败，无法继续采集画面"
+        "host_stopped" -> "被控端已停止共享"
+        else -> "远端会话已关闭"
+    }
     private fun open(dc: DataChannel?) = dc != null && dc.state() == DataChannel.State.OPEN
     /** Each numbered input message is applied once. */
     private fun deliver(buffer: DataChannel.Buffer, receivedAt: Long, path: InputLatency.Path, input: DataChannel) {
         if (!buffer.binary) {
-            if(buffer.data.remaining()!=SessionTakeover.NOTICE.length)return
+            if (buffer.data.remaining() > 256) return
             val notice=ByteArray(buffer.data.remaining());buffer.data.get(notice)
+            val text = String(notice, Charsets.UTF_8)
             if(SessionTakeover.notice(notice)) {
                 main.post {
                     if(closed.get() || input !== channel)return@post
                     input.send(DataChannel.Buffer(java.nio.ByteBuffer.wrap(SessionTakeover.ACK.toByteArray()),false))
                     diagnostics.event("SESSION_TAKEOVER");failure(SessionTakeover.MESSAGE)
+                }
+            } else if (input === channel && text.startsWith("session-closed:")) {
+                val reason = sessionClosedReason(text.removePrefix("session-closed:"))
+                main.post {
+                    if (closed.get() || input !== channel) return@post
+                    val ack = input.send(DataChannel.Buffer(
+                        java.nio.ByteBuffer.wrap("session-closed-ack".toByteArray(Charsets.UTF_8)), false))
+                    diagnostics.event("SESSION_CLOSED_ACK sent=$ack")
+                    failure(reason, terminal = true)
+                    // Keep the failure callback ahead of teardown so the terminal reason reaches
+                    // the activity, while still closing if the callback does not own the session.
+                    main.post { if (!closed.get()) close() }
                 }
             }
             return

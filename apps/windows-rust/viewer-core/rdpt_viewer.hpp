@@ -258,6 +258,8 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
     s << "RDPT_SAMPLE path=" << link_.path_kind() << " relay=" << (!use_relay() ? "-" : link_.relay_refused() ? "refused" : link_.relay_bound() ? (link_.relay_peer_bound() ? "ready" : "bound") : "binding")
       << " rtt_ms=" << int(link_.rtt_ms()) << " packets=" << packets_ << " lost=" << lost_ << " recovered=" << receiver_.recovered_shards()
       << " feedback_errors=" << feedback_errors_ << " dropped=" << receiver_.dropped_frames() << " t1_drops=" << receiver_.t1_dropped() << " t1_q_drops=" << t1_queue_drops_.load() << " swfec_rec=" << link_.swfec_recovered() << " codec=" << (codec_locked_hevc_ ? "hevc" : "h264") << " queue_ms=" << delay_.value() << " frames=" << frames_.load() << " decode_errors=" << decode_errors_.load();
+    s << " device_resets=" << device_resets_.load()
+      << " last_decode_hresult=0x" << std::hex << uint32_t(last_decode_hresult_.load());
     return s.str();
   }
 
@@ -439,7 +441,7 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
   }
   void decode_frames() {
     uint32_t timestamp = 0;
-    int errors = 0;
+    int errors = 0, consecutive_device_losses = 0;
     while (running_) {
       rdpplus::rdpt::Frame f;
       {
@@ -467,12 +469,26 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
       image._frameType = vh->key ? webrtc::VideoFrameType::kVideoFrameKey : webrtc::VideoFrameType::kVideoFrameDelta;
       if (mf_decoder_.decode_rdpt(image, f.id, f.final_static) != 0) {
         ++decode_errors_;
-        // Restart the reference chain from a key frame; a decoder that keeps failing ends RDPT.
-        { std::lock_guard lock(decode_mutex_); decode_queue_.clear(); waiting_key_ = true; }
-        key_wanted_ = true;
-        if (++errors >= 3) { decoder_failed_ = true; break; }
+        const HRESULT hr = mf_decoder_.last_hresult;
+        last_decode_hresult_ = hr;
+        {
+          std::lock_guard lock(decode_mutex_);
+          decode_queue_.clear();
+          waiting_key_ = true;
+          key_wanted_ = true;
+        }
+        feedback_cv_.notify_one();
+        if (viewer_mf::device_lost(hr)) {
+          // Device loss invalidates the manager, MFT and all surfaces. A
+          // previous bitstream error must not consume the device retry budget.
+          if (++consecutive_device_losses >= 3) { decoder_failed_ = true; break; }
+          ++device_resets_;
+          std::cerr << "RDPT_DEVICE_RESET " << mf_decoder_.last_error << " requesting_idr=1\n";
+        } else if (++errors >= 3) { decoder_failed_ = true; break; }
+        // prewarm releases and rebuilds the D3D device and transform on this
+        // same COM thread. Only an IDR can repopulate the queue after reset.
         configure_decoder(mf_decoder_.codec());
-      } else if (vh->key) errors = 0;
+      } else if (vh->key) errors = consecutive_device_losses = 0;
     }
   }
   void shutdown() {
@@ -512,6 +528,8 @@ class RdptViewer final : public webrtc::DecodedImageCallback {
   std::atomic<int64_t> last_media_capture_ms_{0};
   std::atomic<uint64_t> frames_{0}, bytes_{0};
   std::atomic<int> decode_errors_{0};
+  std::atomic<unsigned> device_resets_{0};
+  std::atomic<HRESULT> last_decode_hresult_{S_OK};
   std::thread feedback_, decoder_;
   std::mutex rx_mutex_;
   rdpplus::rdpt::Receiver receiver_;

@@ -6,7 +6,7 @@
 #include <iostream>
 #include <mutex>
 #include <string>
-#include "managed_launch.hpp"
+#include "system_relay.hpp"
 
 // UAC prompts and the lock screen run on the Winlogon desktop. Only a SYSTEM
 // process can open it; such a process must move each capture or input thread
@@ -121,26 +121,15 @@ inline bool is_session_disconnected() {
   return state.succeeded&&state.state==WTSDisconnected;
 }
 
-// When the user closes Windows RDP, Windows leaves the session disconnected with
-// no display surface. A SYSTEM host can move its own session back to the physical
-// console (equivalent to `tscon <id> /dest:console`).
+// The helper derives both sessions and the caller's identity independently.
 inline bool reattach_disconnected_session_to_console(bool is_system) {
-  // Only the supervisor selects the console of a service-managed host.
-  if(!is_system || managed_console_policy() || !is_session_disconnected())return false;
+  (void)is_system;
+  if(!is_session_disconnected())return false;
   static std::mutex mutex;
   static std::chrono::steady_clock::time_point last_attempt{};
   std::lock_guard lock(mutex);
   const auto now=std::chrono::steady_clock::now();
   if(last_attempt!=std::chrono::steady_clock::time_point{}&&now-last_attempt<std::chrono::seconds(5))return false;
   last_attempt=now;
-  DWORD my_session=0;
-  if(!ProcessIdToSessionId(GetCurrentProcessId(),&my_session))return false;
-  const DWORD console_session=WTSGetActiveConsoleSessionId();
-  if(console_session==0xFFFFFFFFu||console_session==my_session)return false;
-  if(WTSConnectSessionW(my_session,console_session,const_cast<LPWSTR>(L""),TRUE)){
-    std::cout<<"SESSION_CONSOLE_REATTACH ok from_session="<<my_session<<" target_console="<<console_session<<'\n';
-    return true;
-  }
-  std::cerr<<"SESSION_CONSOLE_REATTACH failed from_session="<<my_session<<" target_console="<<console_session<<" err="<<GetLastError()<<'\n';
-  return false;
+  return reattach_console();
 }

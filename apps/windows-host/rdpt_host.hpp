@@ -552,6 +552,15 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         rdpt_host_detail::write_local_log("RDPT_ENCODER rejected media batch");
         return Result(Result::ERROR_SEND_FAILED);
       }
+      // Encode() may only have accepted the input. Clear recovery state after
+      // the callback has emitted a keyframe and the complete batch is queued.
+      // An asynchronous encoder failure therefore leaves force_key_ asserted.
+      if (key) {
+        force_key_ = false;
+        idr_required_ = deferred_key_ = pending_rfi_ = false;
+        recovery_guard_until_us_ = 0;
+        last_idr_us_ = now;
+      }
       if (nvenc_) nvenc_->tag_encoded_frame(fid, key);
       sent_frame_ = fid;
       if (key) {
@@ -625,12 +634,17 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
     const int64_t now = rdpplus::rdpt::link_now_us();
     double loss = 0;
     bool log_high_loss = false, log_queue_spike = false;
+    bool admission_wake = false;
     {
       std::lock_guard lock(sender_mutex_);
       if (feedback_seq_ && int32_t(fb->seq - *feedback_seq_) <= 0) return;
       feedback_seq_ = fb->seq;
       const double rtt = link_.rtt_ms();
       if (rtt > 0) { sender_.set_rtt_ms(rtt); rate_.on_rtt(rtt); }
+      const uint32_t prior_rate = rate_.rate();
+      const uint32_t prior_policer_cap = rate_.policer_cap();
+      const std::string prior_rate_state = rate_.state();
+      const uint16_t prior_queue_ms = queue_ms_.load();
       sender_.set_send_budget(rate_.rate(), link_.queued_bytes());
       // Transport delivery alone cannot certify an encoder reference.
       const uint32_t confirmed_frame = fb->decoded_frame;
@@ -658,6 +672,11 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       if (fresh_delivery || fb->has_delivery) last_delivered_bps_.store(delivered_bps);
       rate_.observe_sent_payload_total(now, link_.payload_sent_bytes());
       rate_.on_feedback(now, fb->delay_ms, sender_.estimator().loss(now), sender_.estimator().raw_loss(now), fresh_delivery, delivered_bps, 0);
+      admission_wake = rate_.rate() > prior_rate || rate_.policer_cap() > prior_policer_cap ||
+          (prior_policer_cap && !rate_.policer_cap()) ||
+          (prior_rate_state != rate_.state() &&
+           (prior_rate_state == "policer_cap" || prior_rate_state == "policer_probe_up")) ||
+          (prior_queue_ms > fb->delay_ms + 5);
       // Sliding parity must react to a newly observed burst before the EWMA
       // has accumulated a full window. Keep the transport signal loss-only.
       const double swfec_loss = std::max(sender_.estimator().loss(now),
@@ -679,6 +698,10 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       if (rtt > 0) min_idr_gap_us_.store(std::clamp<int64_t>(int64_t(rtt * 1500), 400000, 1500000));
     }
     if (recovery_wanted_) {
+      { std::lock_guard lock(frame_mutex_); signaled_ = true; }
+      cv_.notify_one();
+    }
+    if (admission_wake) {
       { std::lock_guard lock(frame_mutex_); signaled_ = true; }
       cv_.notify_one();
     }
@@ -960,7 +983,13 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       }
       // Capture independently of encoder throttling. DesktopSource scales on the GPU
       // without CPU readbacks or fighting WebRTC's ScaleLadder.
-      if (!activity_.dirty() && encoder_) {
+      const bool recovery_active = recovery_wanted_.load() || force_key_.load() ||
+          idr_required_ || deferred_key_ || pending_rfi_;
+      const bool pressure_active = policer_scale_active || resolution_pressure_since_us_ != 0 ||
+          resolution_floor_pressure_ || budget_size.at_floor;
+      const bool pending_resize = enc_w != width_ || enc_h != height_ ||
+          budget_size.first != width_ || budget_size.second != height_;
+      if (!activity_.dirty() && encoder_ && !recovery_active && !pressure_active && !pending_resize) {
         enc_w = width_;
         enc_h = height_;
       }
@@ -1216,12 +1245,6 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       if (mf_) mf_->set_submission(submission_);
       const auto rc = encoder_->Encode(*enc_frame, &types);
       if (rc == WEBRTC_VIDEO_CODEC_OK) {
-        if (key) {
-          force_key_ = false;
-          idr_required_ = deferred_key_ = pending_rfi_ = false;
-          recovery_guard_until_us_ = 0;
-          last_idr_us_ = now;
-        }
         activity_.submitted(submission_, now);
         if (mf_ && mf_->awaiting_output()) timer = now + 3000;
         else if (pending_rfi_ || deferred_key_ || recovery_wanted_) timer = now + 5000;

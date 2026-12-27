@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include "managed_launch.hpp"
 
 inline constexpr wchar_t kHelperService[]=L"RDPPlusHelper";
@@ -66,30 +67,90 @@ inline DWORD helper_service_pid(){
   CloseServiceHandle(service);
   return ready?status.dwProcessId:0;
 }
-inline std::string helper_exchange(const std::string& request) {
+namespace helper_io {
+// Cancellation is asynchronous. On timeout the callback owns the event,
+// buffer and OVERLAPPED until the kernel has finished with all three.
+struct Operation {
+  OVERLAPPED io{};
+  std::string buffer;
+  PTP_WAIT drain=nullptr;
+  explicit Operation(std::string bytes):buffer(std::move(bytes)){
+    io.hEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    if(io.hEvent)drain=CreateThreadpoolWait(release,this,nullptr);
+  }
+  ~Operation(){
+    if(drain)CloseThreadpoolWait(drain);
+    if(io.hEvent)CloseHandle(io.hEvent);
+  }
+  static void CALLBACK release(PTP_CALLBACK_INSTANCE,void* context,PTP_WAIT,TP_WAIT_RESULT){
+    delete static_cast<Operation*>(context);
+  }
+};
+inline DWORD remaining(ULONGLONG deadline){
+  const auto now=GetTickCount64();
+  return deadline>now?DWORD(deadline-now):0;
+}
+inline bool transfer(HANDLE pipe,bool write,std::string& bytes,ULONGLONG deadline){
+  auto op=std::make_unique<Operation>(std::move(bytes));
+  if(!op->drain || !remaining(deadline))return false;
+  auto data=op->buffer.data();
+  const DWORD size=DWORD(op->buffer.size());
+  DWORD done=0;
+  const BOOL completed=write?WriteFile(pipe,data,size,&done,&op->io):ReadFile(pipe,data,size,&done,&op->io);
+  if(!completed){
+    if(GetLastError()!=ERROR_IO_PENDING)return false;
+    if(WaitForSingleObject(op->io.hEvent,remaining(deadline))!=WAIT_OBJECT_0){
+      auto pending=op.release();
+      CancelIoEx(pipe,&pending->io);
+      SetThreadpoolWait(pending->drain,pending->io.hEvent,nullptr);
+      return false;
+    }
+    if(!GetOverlappedResult(pipe,&op->io,&done,FALSE))return false;
+  }
+  if(write)return done==size;
+  op->buffer.resize(done);
+  bytes=std::move(op->buffer);
+  return done!=0;
+}
+} // namespace helper_io
+
+inline std::string helper_exchange(std::string request) {
+  const auto deadline=GetTickCount64()+8000;
   const DWORD expected=helper_service_pid();
   if(!expected)return {};
   HANDLE pipe=INVALID_HANDLE_VALUE;
-  for(int i=0;i<3;++i) {
+  for(;;) {
     pipe=CreateFileW(kHelperPipe,kHelperClientAccess,0,nullptr,OPEN_EXISTING,
-                     SECURITY_SQOS_PRESENT|SECURITY_IDENTIFICATION,nullptr);
+                     FILE_FLAG_OVERLAPPED|SECURITY_SQOS_PRESENT|SECURITY_IDENTIFICATION,nullptr);
     if(pipe!=INVALID_HANDLE_VALUE)break;
-    if(GetLastError()!=ERROR_PIPE_BUSY || !WaitNamedPipeW(kHelperPipe,1500))return {};
+    const DWORD error=GetLastError();
+    if(error==ERROR_ACCESS_DENIED)return R"({"error":"denied"})";
+    if(error!=ERROR_PIPE_BUSY)return {};
+    const auto timeout=helper_io::remaining(deadline);
+    if(!timeout || !WaitNamedPipeW(kHelperPipe,timeout))return R"({"error":"busy"})";
   }
-  if(pipe==INVALID_HANDLE_VALUE)return {};
   std::unique_ptr<void,decltype(&CloseHandle)> connection(pipe,CloseHandle);
   ULONG owner=0;
-  char reply[1024];
-  DWORD written=0,read=0;
   // WaitNamedPipe can span an SCM restart. Check the connected instance
   // against the current service before writing the capability.
-  bool sent=GetNamedPipeServerProcessId(pipe,&owner) && owner==expected && helper_service_pid()==owner &&
-    WriteFile(pipe,request.data(),DWORD(request.size()),&written,nullptr) && written==request.size();
-  bool exchanged=sent && ReadFile(pipe,reply,sizeof(reply),&read,nullptr) && read;
-  // If the server accepted a request and the reply was lost, never start a
-  // second host locally. Exiting the wrapper also releases the server's host.
-  if(!exchanged)return sent?"{\"error\":\"indeterminate\"}":"";
-  return std::string(reply,read);
+  if(!GetNamedPipeServerProcessId(pipe,&owner) || owner!=expected || helper_service_pid()!=owner)
+    return R"({"error":"denied"})";
+  std::string reply(16384,'\0');
+  if(!helper_io::transfer(pipe,true,request,deadline) || !helper_io::transfer(pipe,false,reply,deadline))
+    return R"({"error":"indeterminate"})";
+  return reply;
+}
+
+inline bool reattach_console(){
+  const auto reply=helper_exchange(R"({"action":"reattach-console"})");
+  if(reply==R"({"ok":true})")return true;
+  std::cerr<<"SESSION_CONSOLE_REATTACH "<<(reply.empty()?"helper_unavailable":reply)<<'\n';
+  return false;
+}
+
+inline constexpr bool relay_must_stop(std::string_view reply){
+  return reply==R"({"error":"busy"})" || reply==R"({"error":"recovery_required"})" ||
+         reply==R"({"error":"denied"})" || reply==R"({"error":"indeterminate"})";
 }
 
 // Attended sharing still requires UAC and the installed host. The wrapper
@@ -108,9 +169,8 @@ inline std::optional<DWORD> relay_to_system(unsigned long parent,const std::file
   auto reply=helper_exchange("{\"action\":\"attend\",\"port\":"+std::to_string(port)+",\"token\":\""+token+"\"}");
   if(reply!="{\"ok\":true}") {
     std::cout<<"HOST_SYSTEM attend_reply="<<(reply.empty()?"empty":reply)<<'\n';
-    // Only refuse fallback if the request was sent and its outcome is unknown.
-    if(reply=="{\"error\":\"indeterminate\"}")return 1;
     reason=reply.empty()?"helper_unavailable":reply;
+    if(relay_must_stop(reply))return 1;
     return {};
   }
   const auto dir=config.parent_path();

@@ -23,8 +23,8 @@
 #include <thread>
 #include <timeapi.h>
 
-// The only recording source is the default render endpoint (WASAPI loopback).
-// No microphone is opened, including on endpoint or format failures.
+// Recording uses process loopback when available and selected active render
+// endpoints as a fallback. No microphone is opened.
 class LoopbackAudio : public webrtc::AudioDeviceModule {
  public:
   explicit LoopbackAudio(bool synthetic):synthetic_(synthetic){}
@@ -137,22 +137,19 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
   }
   struct PreDtxMonitor {
     static constexpr unsigned kProbeAfterSilentFrames=150; // 1.5s at 10ms/frame
-    static constexpr unsigned kProbeWindowFrames=50;       // 500ms probe window
-    static constexpr unsigned kProbeCooldownFrames=500;    // 5s cooldown on true silence
+    static constexpr unsigned kAlternativeRetryFrames=500; // retry an alternative every 5s
     static constexpr int16_t kSignalThreshold=8;
 
     uint64_t packets=0;
     uint64_t silent_packets=0;
     int16_t peak=0;
     unsigned quiet_frames=0;
-    unsigned probe_cooldown=0;
-    unsigned probe_frames=0;
+    unsigned alternative_retry_frames=0;
     bool probing=false;
 
     void reset_window(){
       quiet_frames=0;
-      probe_cooldown=0;
-      probe_frames=0;
+      alternative_retry_frames=0;
       probing=false;
     }
     void observe_packet(bool silent_flag,int16_t packet_peak){
@@ -163,33 +160,55 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
     void observe_frame(int16_t frame_peak_val){
       if(frame_peak_val>kSignalThreshold){
         quiet_frames=0;
-        probe_cooldown=0;
+        alternative_retry_frames=0;
         return;
       }
       ++quiet_frames;
-      if(probe_cooldown>0)--probe_cooldown;
     }
-    bool should_start_probe(bool using_process_loopback)const{
-      return using_process_loopback&&!probing&&probe_cooldown==0&&quiet_frames>=kProbeAfterSilentFrames;
+    bool should_start_probe()const{
+      return !probing&&quiet_frames>=kProbeAfterSilentFrames;
     }
-    bool observe_probe(int16_t probe_peak){
+    void begin_probe(){
+      probing=true;
+      alternative_retry_frames=0;
+    }
+    bool observe_probe(int16_t probe_peak,int16_t primary_peak){
       if(!probing)return false;
-      ++probe_frames;
-      if(probe_peak>kSignalThreshold){
-        probing=false;
-        probe_frames=0;
-        quiet_frames=0;
-        probe_cooldown=0;
-        return true;
-      }
-      if(probe_frames>=kProbeWindowFrames){
-        probing=false;
-        probe_frames=0;
-        probe_cooldown=kProbeCooldownFrames;
-      }
-      return false;
+      if(primary_peak>kSignalThreshold){probing=false;return false;}
+      return probe_peak>kSignalThreshold;
     }
+    bool should_retry_alternative(){
+      if(!probing)return false;
+      return ++alternative_retry_frames>=kAlternativeRetryFrames;
+    }
+    void cancel_probe(){probing=false;alternative_retry_frames=0;}
   };
+  static std::wstring device_id(IMMDevice* device){
+    if(!device)return {};
+    LPWSTR id=nullptr;std::wstring result;
+    if(SUCCEEDED(device->GetId(&id))&&id){result=id;CoTaskMemFree(id);}
+    return result;
+  }
+  static std::wstring virtual_mic_injection_id(IMMDeviceEnumerator* enumerator){
+    if(!enumerator)return {};
+    Microsoft::WRL::ComPtr<IMMDeviceCollection> coll;
+    if(FAILED(enumerator->EnumAudioEndpoints(eRender,DEVICE_STATE_ACTIVE,&coll)))return {};
+    const wchar_t* configured=_wgetenv(L"RDPPLUS_VIRTUAL_MIC");
+    const std::wstring custom=configured?configured:L"";
+    std::wstring fallback;
+    UINT count=0;coll->GetCount(&count);
+    for(UINT i=0;i<count;++i){
+      Microsoft::WRL::ComPtr<IMMDevice> candidate;if(FAILED(coll->Item(i,&candidate)))continue;
+      const std::wstring name=device_friendly_name(candidate.Get());
+      if(!rdpplus::host::is_virtual_mic_name(name,custom))continue;
+      const std::wstring lower=rdpplus::host::fold_lower(name);
+      const std::wstring id=device_id(candidate.Get());
+      if(id.empty())continue;
+      if(!custom.empty()||lower.find(L"cable input")!=std::wstring::npos)return id;
+      if(fallback.empty())fallback=id;
+    }
+    return fallback;
+  }
  private:
   template<class T>using Com=Microsoft::WRL::ComPtr<T>;
   static Com<IAudioClient> activate_process_loopback(const std::atomic<bool>* recording) {
@@ -244,35 +263,37 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
     if(SUCCEEDED(vol->GetMasterVolumeLevelScalar(&level))&&level<=0.01f)return false;
     return true;
   }
-  static Com<IMMDevice> pick_real_render_device(IMMDeviceEnumerator* enumerator,bool& logged_skip){
+  static Com<IMMDevice> pick_real_render_device(IMMDeviceEnumerator* enumerator,bool& logged_skip,const std::wstring& avoid_id={}){
+    if(!enumerator)return {};
+    const std::wstring injection_id=virtual_mic_injection_id(enumerator);
     Com<IMMDevice> def_dev;
-    if(SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender,eConsole,&def_dev))){
-      const std::wstring def_name=device_friendly_name(def_dev.Get());
-      const bool vbcable=rdpplus::host::is_virtual_audio_device(def_name)||rdpplus::host::is_virtual_mic_name(def_name);
-      const bool voicemeeter=rdpplus::host::is_voicemeeter_device(def_name);
-      if(!vbcable&&!voicemeeter)return def_dev;
-      Com<IMMDeviceCollection> coll;
-      Com<IMMDevice> chosen,audible;std::wstring chosen_name,audible_name;
-      if(SUCCEEDED(enumerator->EnumAudioEndpoints(eRender,DEVICE_STATE_ACTIVE,&coll))){
-        UINT count=0;coll->GetCount(&count);
-        for(UINT i=0;i<count;++i){
-          Com<IMMDevice> cand;if(FAILED(coll->Item(i,&cand)))continue;
-          const std::wstring name=device_friendly_name(cand.Get());
-          if(!rdpplus::host::is_virtual_audio_device(name)&&!rdpplus::host::is_virtual_mic_name(name)&&!rdpplus::host::is_voicemeeter_device(name)){
-            if(!chosen){chosen=cand;chosen_name=name;}
-            if(is_endpoint_audible(cand.Get())){audible=cand;audible_name=name;break;}
-          }
-        }
+    enumerator->GetDefaultAudioEndpoint(eRender,eConsole,&def_dev);
+    const std::wstring def_id=device_id(def_dev.Get());
+    const bool default_excluded=!def_id.empty()&&
+      ((def_id==injection_id)||(!avoid_id.empty()&&def_id==avoid_id));
+    Com<IMMDeviceCollection> coll;
+    Com<IMMDevice> chosen,audible,preferred;
+    if(SUCCEEDED(enumerator->EnumAudioEndpoints(eRender,DEVICE_STATE_ACTIVE,&coll))){
+      UINT count=0;coll->GetCount(&count);
+      for(UINT i=0;i<count;++i){
+        Com<IMMDevice> cand;if(FAILED(coll->Item(i,&cand)))continue;
+        const std::wstring id=device_id(cand.Get());
+        if(id.empty()||id==injection_id||(!avoid_id.empty()&&id==avoid_id))continue;
+        if(!chosen)chosen=cand;
+        if(!preferred&&!default_excluded&&!def_id.empty()&&id==def_id)preferred=cand;
+        if(!audible&&is_endpoint_audible(cand.Get()))audible=cand;
       }
-      if(audible){chosen=audible;chosen_name=audible_name;}
-      if(!logged_skip){
-        logged_skip=true;
-        std::cout<<"LOOPBACK_AUDIO skipped_virtual_default="<<rdpplus::host::wide_to_utf8(def_name)
-                 <<" fallback="<<(chosen_name.empty()?(voicemeeter?"voicemeeter":"none"):rdpplus::host::wide_to_utf8(chosen_name))<<'\n';
-      }
-      return vbcable?chosen:(chosen?chosen:def_dev);
     }
-    return {};
+    if(preferred&&is_endpoint_audible(preferred.Get()))chosen=preferred;
+    else if(audible)chosen=audible;
+    if(!chosen&&!default_excluded&&def_dev&&def_id!=injection_id&&
+       (avoid_id.empty()||def_id!=avoid_id))chosen=def_dev;
+    if(default_excluded&&!logged_skip){
+      logged_skip=true;
+      std::cout<<"LOOPBACK_AUDIO skipped_virtual_default fallback="
+               <<rdpplus::host::wide_to_utf8(device_friendly_name(chosen.Get()))<<'\n';
+    }
+    return chosen;
   }
   // One ADM callback is 10 ms at 48 kHz, interleaved L/R before any downmix.
   using CaptureFrame=std::array<int16_t,960>;
@@ -460,6 +481,7 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
     const HRESULT com=synthetic_?E_FAIL:CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     Com<IMMDeviceEnumerator> enumerator;Com<IAudioClient> client;Com<IAudioCaptureClient> capture;std::wstring endpoint;
     Com<IAudioClient> probe_client;Com<IAudioCaptureClient> probe_capture;std::wstring probe_endpoint,probe_device_name;
+    CaptureQueue probe_pending;
     auto close_probe=[&]{
       if(probe_client)probe_client->Stop();
       probe_capture.Reset();probe_client.Reset();probe_endpoint.clear();probe_device_name.clear();
@@ -474,6 +496,50 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
     PreDtxMonitor monitor;
     int check=0;uint64_t sample=0;auto deadline=std::chrono::steady_clock::now();
     bool logged_skip=false,using_process_loopback=false,logged_process_loopback=false;
+    unsigned process_read_failures=0;
+    auto process_retry_after=std::chrono::steady_clock::time_point{};
+    auto probe_retry_at=std::chrono::steady_clock::time_point{};
+    auto open_endpoint=[&](const std::wstring& avoid_id){
+      if(!enumerator)return false;
+      Com<IMMDevice> device=pick_real_render_device(enumerator.Get(),logged_skip,avoid_id);
+      const std::wstring current=device_id(device.Get());
+      if(!device||current.empty())return false;
+      if(client&&capture&&endpoint==current)return true;
+      if(client)client->Stop();capture.Reset();client.Reset();pending.clear();endpoint=current;
+      if(!open_render_endpoint_stream(device.Get(),client,capture,true)){
+        endpoint.clear();
+        return false;
+      }
+      std::cout<<"LOOPBACK_AUDIO mode=render_endpoint device="<<rdpplus::host::wide_to_utf8(device_friendly_name(device.Get()))<<'\n';
+      using_process_loopback=false;
+      return true;
+    };
+    auto start_probe=[&](const std::wstring& avoid_id){
+      if(!enumerator)return false;
+      Com<IMMDevice> device=pick_real_render_device(enumerator.Get(),logged_skip,avoid_id);
+      const std::wstring current=device_id(device.Get());
+      if(!device||current.empty()||!open_render_endpoint_stream(device.Get(),probe_client,probe_capture,false))return false;
+      probe_endpoint=current;
+      probe_device_name=device_friendly_name(device.Get());
+      probe_pending.clear();
+      monitor.begin_probe();
+      probe_retry_at=std::chrono::steady_clock::now()+std::chrono::seconds(5);
+      return true;
+    };
+    auto retry_process_when_silent=[&]{
+      if(using_process_loopback||!capture||process_retry_after==std::chrono::steady_clock::time_point{}||
+         std::chrono::steady_clock::now()<process_retry_after||monitor.quiet_frames<PreDtxMonitor::kProbeAfterSilentFrames)return;
+      Com<IAudioClient> process_client;Com<IAudioCaptureClient> process_capture;
+      if(!open_process_loopback_stream(&recording_,process_client,process_capture)){
+        process_retry_after=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+        return;
+      }
+      close_probe();probe_pending.clear();
+      if(client)client->Stop();
+      client=std::move(process_client);capture=std::move(process_capture);endpoint.clear();using_process_loopback=true;
+      process_read_failures=0;process_retry_after={};monitor.reset_window();
+      std::cout<<"LOOPBACK_AUDIO mode=process_loopback retry=1 exclude_pid="<<GetCurrentProcessId()<<'\n';
+    };
     while(recording_){
       CaptureFrame frame;
       if(synthetic_){for(int i=0;i<480;++i){auto value=int16_t(std::sin(double(sample++)*6.283185307179586*440/48000)*6000);frame[i*2]=frame[i*2+1]=value;}}
@@ -482,29 +548,23 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
           const HRESULT hr=CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,IID_PPV_ARGS(&enumerator));
           if(FAILED(hr))std::cout<<"LOOPBACK_AUDIO enumerator_retry_failed hr="<<hr_hex(hr)<<'\n';
         }
+        const auto current_time=std::chrono::steady_clock::now();
         if(!using_process_loopback&&check++%100==0){
-          if(!capture){
+          if(!capture&&current_time>=process_retry_after){
             if(open_process_loopback_stream(&recording_,client,capture)){
               pending.clear();endpoint.clear();
               using_process_loopback=true;
+              process_read_failures=0;process_retry_after={};
               monitor.reset_window();
               if(!logged_process_loopback){
                 logged_process_loopback=true;
                 std::cout<<"LOOPBACK_AUDIO mode=process_loopback exclude_pid="<<GetCurrentProcessId()<<'\n';
               }
+            }else{
+              process_retry_after=current_time+std::chrono::seconds(1);
             }
           }
-          if(!using_process_loopback&&enumerator){
-            Com<IMMDevice> device=pick_real_render_device(enumerator.Get(),logged_skip);
-            LPWSTR id=nullptr;std::wstring current;
-            if(device&&SUCCEEDED(device->GetId(&id))){current=id;CoTaskMemFree(id);}
-            if((!device&&client)||(!current.empty()&&(!client||endpoint!=current))){
-              if(client)client->Stop();capture.Reset();client.Reset();pending.clear();endpoint=current;
-              if(open_render_endpoint_stream(device.Get(),client,capture,true)){
-                std::cout<<"LOOPBACK_AUDIO mode=render_endpoint device="<<rdpplus::host::wide_to_utf8(device_friendly_name(device.Get()))<<'\n';
-              }
-            }
-          }
+          if(!using_process_loopback&&!capture)open_endpoint({});
         }
         if(capture){UINT32 count=0;HRESULT status=capture->GetNextPacketSize(&count);
           while(recording_&&SUCCEEDED(status)&&count){BYTE* bytes=nullptr;UINT32 frames=0;DWORD flags=0;
@@ -521,37 +581,42 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
             pending.append(pcm,size_t(frames)*2);
             status=capture->ReleaseBuffer(frames);
             if(FAILED(status))break;
+            if(using_process_loopback)process_read_failures=0;
             status=capture->GetNextPacketSize(&count);
           }
           if(FAILED(status)){
-            std::cout<<"LOOPBACK_AUDIO capture_error mode="<<(using_process_loopback?"process_loopback":"render_endpoint")<<" hr="<<hr_hex(status)<<'\n';
-            if(client)client->Stop();capture.Reset();client.Reset();pending.clear();using_process_loopback=false;close_probe();monitor.reset_window();check=0;
+            const bool process_source=using_process_loopback;
+            if(process_source){
+              ++process_read_failures;
+              process_retry_after=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+            }
+            std::cout<<"LOOPBACK_AUDIO capture_error mode="<<(process_source?"process_loopback":"render_endpoint")
+                     <<" hr="<<hr_hex(status)<<" consecutive_failures="<<(process_source?process_read_failures:0)<<'\n';
+            if(client)client->Stop();capture.Reset();client.Reset();pending.clear();using_process_loopback=false;
+            close_probe();probe_pending.clear();monitor.cancel_probe();check=0;
+            if(process_source)open_endpoint({});
           }
         }
         // A delayed WASAPI poll may return silence and an onset together.
         // In DTX consume only the quiet prefix, never delay the first sound.
         do{pending.read(frame);}while(pending.size&&gate.idle()&&gate.quiet(frame));
-        monitor.observe_frame(frame_peak(frame));
-        if(monitor.should_start_probe(using_process_loopback)&&enumerator){
-          Com<IMMDevice> device=pick_real_render_device(enumerator.Get(),logged_skip);
-          LPWSTR id=nullptr;std::wstring current;
-          if(device&&SUCCEEDED(device->GetId(&id))){current=id;CoTaskMemFree(id);}
-          if(device&&open_render_endpoint_stream(device.Get(),probe_client,probe_capture,false)){
-            probe_endpoint=current;
-            probe_device_name=device_friendly_name(device.Get());
-            monitor.probing=true;
-            monitor.probe_frames=0;
-          }else{
-            monitor.probe_cooldown=PreDtxMonitor::kProbeCooldownFrames;
-          }
+        const int16_t primary_peak=frame_peak(frame);
+        monitor.observe_frame(primary_peak);
+        retry_process_when_silent();
+        if(primary_peak>PreDtxMonitor::kSignalThreshold&&monitor.probing){
+          close_probe();probe_pending.clear();monitor.cancel_probe();
+        }else if(monitor.should_start_probe()&&enumerator){
+          const std::wstring avoid=using_process_loopback?std::wstring{}:endpoint;
+          if(!start_probe(avoid))monitor.quiet_frames=0;
         }
         if(monitor.probing&&probe_capture){
           int16_t probe_peak=0;UINT32 count=0;HRESULT status=probe_capture->GetNextPacketSize(&count);
           while(recording_&&SUCCEEDED(status)&&count){BYTE* bytes=nullptr;UINT32 frames=0;DWORD flags=0;
             status=probe_capture->GetBuffer(&bytes,&frames,&flags,nullptr,nullptr);
             if(FAILED(status)||status==AUDCLNT_S_BUFFER_EMPTY||!frames)break;
-            if((flags&AUDCLNT_BUFFERFLAGS_SILENT)==0&&bytes){
-              const auto pcm=reinterpret_cast<const int16_t*>(bytes);
+            const auto pcm=(flags&AUDCLNT_BUFFERFLAGS_SILENT)==0&&bytes?reinterpret_cast<const int16_t*>(bytes):nullptr;
+            probe_pending.append(pcm,size_t(frames)*2);
+            if(pcm){
               const size_t n=size_t(frames)*2;
               for(size_t i=0;i<n;++i){const int mag=pcm[i]<0?-int(pcm[i]):int(pcm[i]);if(mag>probe_peak)probe_peak=int16_t(std::min(mag,32767));}
             }
@@ -561,18 +626,24 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
           }
           if(FAILED(status)){
             std::cout<<"LOOPBACK_AUDIO probe_error hr="<<hr_hex(status)<<'\n';
-            close_probe();monitor.probing=false;monitor.probe_frames=0;monitor.probe_cooldown=PreDtxMonitor::kProbeCooldownFrames;
-          }else if(monitor.observe_probe(probe_peak)){
+            close_probe();probe_pending.clear();monitor.cancel_probe();
+          }else if(primary_peak>PreDtxMonitor::kSignalThreshold){
+            close_probe();probe_pending.clear();monitor.cancel_probe();
+          }else if(monitor.observe_probe(probe_peak,primary_peak)){
             std::cout<<"LOOPBACK_AUDIO fallback=render_endpoint reason=silent_process_loopback device="<<rdpplus::host::wide_to_utf8(probe_device_name)<<" peak="<<probe_peak<<'\n';
             if(client)client->Stop();
             client=std::move(probe_client);
             capture=std::move(probe_capture);
             endpoint=std::move(probe_endpoint);
             probe_device_name.clear();
-            pending.clear();
+            pending.clear();pending.append(probe_pending.samples.data(),probe_pending.size);probe_pending.clear();
             using_process_loopback=false;
-          }else if(!monitor.probing){
-            close_probe();
+            process_retry_after=std::chrono::steady_clock::now()+std::chrono::seconds(30);
+            monitor.reset_window();
+          }else if(monitor.should_retry_alternative()&&std::chrono::steady_clock::now()>=probe_retry_at){
+            const std::wstring avoid=probe_endpoint;
+            close_probe();probe_pending.clear();monitor.cancel_probe();
+            if(!start_probe(avoid))monitor.quiet_frames=0;
           }
         }
       }

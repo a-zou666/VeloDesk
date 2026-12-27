@@ -119,6 +119,81 @@ fn queue_viewer_log(
     if let Err(error) = tx.local.try_send(line) { eprintln!("VIEWER_DIAG local_log_queue_failed error={error}"); }
 }
 
+fn diagnostic_report(
+    shared: &viewer::Shared,
+    ui: &SessionWindow,
+    reconnect_attempts: usize,
+) -> String {
+    let snapshot = shared.lifecycle.lock().expect("lifecycle mutex").clone();
+    let stats = shared.stats.lock().expect("stats mutex").clone();
+    let fallback_state = if ui.get_failed() { 3 } else if ui.get_connected() { 1 } else { 0 };
+    let state_code = snapshot.as_ref().map(|s| s.state_code).unwrap_or(fallback_state);
+    let phase = snapshot
+        .as_ref()
+        .map(|s| s.phase.clone())
+        .unwrap_or_else(|| match state_code {
+            1 => "connected".into(),
+            2 => "reconnecting".into(),
+            3 => "failed".into(),
+            4 => "ended".into(),
+            _ => "connecting".into(),
+        });
+    let status = ui.get_status().to_string();
+    let last_error = snapshot
+        .as_ref()
+        .map(|s| s.last_error.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| if state_code == 3 { status.clone() } else { String::new() });
+    let metadata = snapshot
+        .as_ref()
+        .map(|s| s.metadata.clone())
+        .unwrap_or_else(|| serde_json::json!({
+            "view_only": ui.get_view_only(),
+            "quality_index": ui.get_quality_index(),
+        }));
+    let timeline = snapshot
+        .as_ref()
+        .map(|s| s.timeline.clone())
+        .unwrap_or_default();
+    let native_stats = stats.as_ref().map(|s| serde_json::json!({
+        "rtt": s.rtt,
+        "fps": s.fps,
+        "mbps": s.mbps,
+        "total_bytes": s.total_bytes,
+        "loss_percent": s.loss_percent,
+        "dropped": s.dropped,
+        "width": s.width,
+        "height": s.height,
+        "path": s.path,
+        "hardware": s.hardware,
+        "relayed": s.relayed,
+        "idle": s.idle,
+        "generation": s.generation,
+        "idle_epoch": s.idle_epoch,
+        "idle_revision": s.idle_revision,
+        "diagnostics": s.diagnostics,
+    }));
+    let last_diagnostics = shared
+        .last_diagnostics
+        .lock()
+        .expect("last diagnostics mutex")
+        .clone()
+        .unwrap_or_else(|| "unknown".into());
+    serde_json::to_string_pretty(&serde_json::json!({
+        "state_code": state_code,
+        "phase": phase,
+        "status": status,
+        "last_error": last_error,
+        "reconnect_attempts": snapshot.as_ref().map(|s| s.reconnect_attempts).unwrap_or(reconnect_attempts),
+        "generation": snapshot.as_ref().map(|s| s.generation).unwrap_or_else(|| shared.generation()),
+        "metadata": metadata,
+        "timeline": timeline,
+        "stats_available": native_stats.is_some(),
+        "native_stats": native_stats.unwrap_or_else(|| serde_json::Value::String("unknown".into())),
+        "last_diagnostics": last_diagnostics,
+    })).expect("diagnostic JSON")
+}
+
 fn network_summary(rtt: f64, fps: f64) -> String {
     let rtt = if rtt.is_finite() && rtt >= 0. {
         format!("RTT {:.0}ms", rtt)
@@ -517,6 +592,9 @@ struct TouchKeyboard {
     pane: Option<windows::UI::ViewManagement::InputPane>,
     opened: Option<Instant>,
     next_check: Option<Instant>,
+    reacquire_at: Option<Instant>,
+    reacquire_backoff: Duration,
+    show_request: bool,
     visible: bool,
     dismissed: bool,
 }
@@ -578,8 +656,8 @@ impl TouchKeyboard {
         }
     }
 
-    fn preserve_focus_loss(touch_keyboard_foreground: bool, activation_grace: bool) -> bool {
-        touch_keyboard_foreground || activation_grace
+    fn preserve_focus_loss(session_foreground: bool, touch_keyboard_foreground: bool) -> bool {
+        session_foreground || touch_keyboard_foreground
     }
 
     fn decision(&mut self, now: Instant) -> Option<bool> {
@@ -594,6 +672,7 @@ impl TouchKeyboard {
             return None;
         }
         self.pending = None;
+        self.show_request = editable;
         Some(editable)
     }
 
@@ -611,15 +690,42 @@ impl TouchKeyboard {
                             ui.set_keyboard_error("Windows 未收起触摸键盘".into());
                         }
                     }
-                    Err(e) => ui.set_keyboard_error(format!("收起触摸键盘失败 {e}").into()),
+                    Err(e) => {
+                        ui.set_keyboard_error(format!("收起触摸键盘失败 {e}").into());
+                    }
                 }
             }
             ui.window().with_winit_window(|w| w.set_ime_allowed(ui.get_text_open()));
-            native::set_ime_enabled(native::hwnd(ui), ui.get_text_open());
         }
+        native::set_ime_enabled(native::hwnd(ui), false);
         ui.set_keyboard_lift(0.);
         let last_applied_seq = self.last_applied_seq;
         *self = Self { last_applied_seq, ..Self::default() };
+    }
+
+    fn pane_failure(&mut self, ui: &SessionWindow, error: impl std::fmt::Display, retry: bool) {
+        self.pane = None;
+        self.visible = false;
+        self.opened = None;
+        self.next_check = None;
+        self.anchor = if retry { self.anchor } else { None };
+        self.show_request = retry && self.show_request;
+        native::set_ime_enabled(native::hwnd(ui), false);
+        ui.window().with_winit_window(|w| w.set_ime_allowed(false));
+        ui.set_keyboard_lift(0.);
+        ui.set_keyboard_error(format!("触摸键盘操作失败 {error}").into());
+        if retry {
+            let delay = if self.reacquire_backoff.is_zero() {
+                Duration::from_millis(100)
+            } else {
+                (self.reacquire_backoff * 2).min(Duration::from_secs(2))
+            };
+            self.reacquire_backoff = delay;
+            self.reacquire_at = Some(Instant::now() + delay);
+        } else {
+            self.reacquire_at = None;
+            self.show_request = false;
+        }
     }
 
     fn show(&mut self, ui: &SessionWindow) {
@@ -634,7 +740,7 @@ impl TouchKeyboard {
             None => match native::touch_keyboard(native::hwnd(ui)) {
                 Ok(pane) => pane,
                 Err(e) => {
-                    ui.set_keyboard_error(format!("打开触摸键盘失败 {e}").into());
+                    self.pane_failure(ui, e, true);
                     return;
                 }
             },
@@ -647,10 +753,12 @@ impl TouchKeyboard {
             Ok(_) => {
                 self.dismissed = false;
                 self.pane = Some(pane);
+                self.reacquire_at = None;
+                self.reacquire_backoff = Duration::ZERO;
             }
             Err(e) => {
-                self.pane = Some(pane);
-                ui.set_keyboard_error(format!("打开触摸键盘失败 {e}").into());
+                drop(pane);
+                self.pane_failure(ui, e, true);
             }
         }
     }
@@ -666,7 +774,13 @@ impl TouchKeyboard {
             Some(false) => self.close(ui, true),
             None => {}
         }
-        let Some(pane) = &self.pane else { return };
+        if self.pane.is_none()
+            && self.show_request
+            && self.reacquire_at.is_some_and(|at| now >= at)
+        {
+            self.show(ui);
+        }
+        let Some(pane) = self.pane.clone() else { return };
         if self.next_check.is_some_and(|t| now < t) { return; }
         self.next_check = Some(now + Duration::from_millis(80));
         match pane.OccludedRect() {
@@ -710,8 +824,7 @@ impl TouchKeyboard {
                 ui.set_keyboard_lift(0.);
             }
             Err(e) => {
-                ui.set_keyboard_error(format!("读取触摸键盘位置失败 {e}").into());
-                ui.set_keyboard_lift(0.);
+                self.pane_failure(ui, e, true);
             }
         }
     }
@@ -1378,6 +1491,7 @@ fn winit_cursor_for_pointer_kind(kind: i32) -> Option<winit::window::CursorIcon>
     use winit::window::CursorIcon;
     match kind {
         k if k < 0 => None,
+        0 => Some(CursorIcon::Default),
         1 => Some(CursorIcon::Text),
         2 => Some(CursorIcon::Pointer),
         3 => Some(CursorIcon::Crosshair),
@@ -1390,8 +1504,45 @@ fn winit_cursor_for_pointer_kind(kind: i32) -> Option<winit::window::CursorIcon>
         10 => Some(CursorIcon::Progress),
         11 => Some(CursorIcon::NotAllowed),
         12 => Some(CursorIcon::Help),
+        // 13 is the protocol's custom-image marker.  The remaining standard
+        // values mirror the Windows IDC_* fallbacks used for resize and
+        // middle-button autoscroll cursors.
+        14 => Some(CursorIcon::ContextMenu),
+        15 => Some(CursorIcon::VerticalText),
+        16 => Some(CursorIcon::Alias),
+        17 => Some(CursorIcon::Copy),
+        18 => Some(CursorIcon::NoDrop),
+        19 => Some(CursorIcon::Grab),
+        20 => Some(CursorIcon::Grabbing),
+        21 => Some(CursorIcon::EResize),
+        22 => Some(CursorIcon::NResize),
+        23 => Some(CursorIcon::NeResize),
+        24 => Some(CursorIcon::NwResize),
+        25 => Some(CursorIcon::SResize),
+        26 => Some(CursorIcon::SeResize),
+        27 => Some(CursorIcon::SwResize),
+        28 => Some(CursorIcon::WResize),
+        29 => Some(CursorIcon::ColResize),
+        30 => Some(CursorIcon::RowResize),
+        31 => Some(CursorIcon::AllScroll),
+        32 => Some(CursorIcon::ZoomIn),
+        33 => Some(CursorIcon::ZoomOut),
+        34 => Some(CursorIcon::NsResize), // IDC_SCROLLNS
+        35 => Some(CursorIcon::EwResize), // IDC_SCROLLWE
+        36 => Some(CursorIcon::AllScroll), // IDC_SCROLLALL
+        37 => Some(CursorIcon::NResize), // IDC_SCROLLN
+        38 => Some(CursorIcon::SResize), // IDC_SCROLLS
+        39 => Some(CursorIcon::EResize), // IDC_SCROLLE
+        40 => Some(CursorIcon::WResize), // IDC_SCROLLW
+        41 => Some(CursorIcon::NwResize), // IDC_SCROLLNW
+        42 => Some(CursorIcon::NeResize), // IDC_SCROLLNE
+        43 => Some(CursorIcon::SeResize), // IDC_SCROLLSE
+        44 => Some(CursorIcon::SwResize), // IDC_SCROLLSW
         _ => Some(CursorIcon::Default),
     }
+}
+fn is_standard_pointer_kind(kind: i32) -> bool {
+    matches!(kind, 0..=12 | 14..=44)
 }
 fn native_custom_cursor(ui: &SessionWindow, input: &Input) -> Option<isize> {
     let kind = ui.get_pointer_kind();
@@ -1431,14 +1582,14 @@ fn sync_system_cursor(ui: &SessionWindow, input: &Input) {
     if !active {
         native::set_window_custom_cursor(hwnd, None);
     }
-    let custom_cursor = (active && kind >= 0 && !(1..=12).contains(&kind))
+    let custom_cursor = (active && kind >= 0 && !is_standard_pointer_kind(kind))
         .then(|| native_custom_cursor(ui, input))
         .flatten();
     ui.window().with_winit_window(|w| {
         if !active || kind < 0 {
             w.set_cursor_visible(!kind.is_negative());
             w.set_cursor(winit::window::CursorIcon::Default);
-        } else if (1..=12).contains(&kind) {
+        } else if is_standard_pointer_kind(kind) {
             native::set_window_custom_cursor(hwnd, None);
             w.set_cursor_visible(true);
             w.set_cursor(winit_cursor_for_pointer_kind(kind).unwrap_or(winit::window::CursorIcon::Default));
@@ -1453,7 +1604,7 @@ fn sync_system_cursor(ui: &SessionWindow, input: &Input) {
     });
 }
 fn cursor_uses_native_custom(kind: i32, has_image: bool) -> bool {
-    has_image && !(1..=12).contains(&kind)
+    has_image && !is_standard_pointer_kind(kind)
 }
 fn cursor(ui: &SessionWindow, input: &mut Input, raw: &[u8]) -> Result<(), String> {
     if raw.len() < 24 {
@@ -1773,6 +1924,7 @@ impl Panel {
                     u.set_more_open(false);
                     u.set_quality_open(false);
                     close_editor();
+                    command_input.borrow_mut().keyboard.show_request = true;
                     command_input.borrow_mut().keyboard.show(&u);
                 }
                 "hide-hud" => {
@@ -1854,13 +2006,11 @@ impl Panel {
                     u.set_status_open(open);
                 }
                 "diagnostics" => {
-                    let text = command_shared
-                        .stats
-                        .lock()
-                        .expect("stats mutex")
-                        .as_ref()
-                        .map(|s| s.diagnostics.clone())
-                        .unwrap_or_else(|| "尚未取得会话统计".into());
+                    let text = diagnostic_report(
+                        &command_shared,
+                        &u,
+                        command_retry.borrow().attempt(),
+                    );
                     if let Err(e) = clipboard_win::set_clipboard_string(&text) {
                         u.set_status(format!("复制诊断失败：{e}").into());
                     } else if !view_only && u.get_clipboard() {
@@ -1911,6 +2061,13 @@ impl Panel {
                     command_retry.borrow_mut().cancel();
                     disconnect_input(&command_tx, &u, &mut command_input.borrow_mut());
                     command_traffic.borrow_mut().flush();
+                    command_shared.update_lifecycle(
+                        4,
+                        "会话已结束",
+                        "用户断开",
+                        command_retry.borrow().attempt(),
+                        serde_json::json!({"view_only": u.get_view_only()}),
+                    );
                     command_closed.set(true);
                     command_closed_signal.store(true, Ordering::Release);
                     command_shared.clear_frame_wake();
@@ -1966,11 +2123,12 @@ impl Panel {
                     deactivate_input(&event_tx, &u, &mut i);
                     let preserve_keyboard = i.keyboard.pane.is_some()
                         && TouchKeyboard::preserve_focus_loss(
+                            native::is_foreground_window(native::hwnd(&u)),
                             native::is_touch_keyboard_focus_window(),
-                            i.keyboard.opened.is_some_and(|opened| opened.elapsed() <= Duration::from_secs(2)),
                         );
                     if !preserve_keyboard {
-                        i.keyboard.close(&u, false);
+                        i.keyboard.cancel_pending();
+                        i.keyboard.close(&u, true);
                     }
                     i.mouse_in_video = false;
                     u.set_hide_local_cursor(false);
@@ -2220,6 +2378,13 @@ impl Panel {
             queue_viewer_log(&close_logger, "VIEWER_DISCONNECTED", "ended", "unknown", u.get_network_health().max(0), None, None, false, 0, "window_closed");
             disconnect_input(&close_tx, &u, &mut close_input.borrow_mut());
             close_traffic.borrow_mut().flush();
+            close_shared.update_lifecycle(
+                4,
+                "会话已结束",
+                "窗口关闭",
+                0,
+                serde_json::json!({"view_only": u.get_view_only()}),
+            );
             close_flag.set(true);
             close_signal.store(true, Ordering::Release);
             close_shared.clear_frame_wake();
@@ -2552,7 +2717,6 @@ impl Panel {
                         u.set_retry_text("".into());
                     }
                     2 => {
-                        r.progressed();
                         if !error.is_empty() && !r.pending() {
                             u.set_retry_text(error.clone().into());
                         }
@@ -2576,9 +2740,21 @@ impl Panel {
                         r.cancel();
                         u.set_failed(false);
                     }
-                    _ => r.progressed(),
+                    _ => {}
                 }
                 drop(r);
+                shared.update_lifecycle(
+                    s,
+                    u.get_status().to_string(),
+                    if s == 3 { error.clone() } else { String::new() },
+                    timer_retry.borrow().attempt(),
+                    serde_json::json!({
+                        "view_only": u.get_view_only(),
+                        "quality_index": u.get_quality_index(),
+                        "input_width": input.borrow().size.0,
+                        "input_height": input.borrow().size.1,
+                    }),
+                );
                 if last_state != Some(s) {
                     let (event, reason) = match s {
                         1 => ("VIEWER_CONNECTED", "connected"),
@@ -3278,6 +3454,13 @@ mod tests {
             (11, Some(CursorIcon::NotAllowed)),
             (12, Some(CursorIcon::Help)),
             (13, Some(CursorIcon::Default)),
+            (14, Some(CursorIcon::ContextMenu)),
+            (15, Some(CursorIcon::VerticalText)),
+            (21, Some(CursorIcon::EResize)),
+            (29, Some(CursorIcon::ColResize)),
+            (31, Some(CursorIcon::AllScroll)),
+            (34, Some(CursorIcon::NsResize)),
+            (44, Some(CursorIcon::SwResize)),
             (255, Some(CursorIcon::Default)),
         ];
         for (kind, expected) in cases {
@@ -3288,10 +3471,12 @@ mod tests {
     #[test]
     fn custom_cursor_routing_uses_native_path_and_clears_for_standard_shapes() {
         assert!(super::cursor_uses_native_custom(13, true));
-        assert!(super::cursor_uses_native_custom(0, true));
+        assert!(!super::cursor_uses_native_custom(0, true));
         assert!(super::cursor_uses_native_custom(255, true));
         assert!(!super::cursor_uses_native_custom(1, true));
         assert!(!super::cursor_uses_native_custom(12, true));
+        assert!(!super::cursor_uses_native_custom(31, true));
+        assert!(!super::cursor_uses_native_custom(44, true));
         assert!(!super::cursor_uses_native_custom(13, false));
     }
 

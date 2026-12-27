@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 type resumeFallbackFixture struct {
@@ -82,6 +83,38 @@ func (f *resumeFallbackFixture) count(action string) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.counts[action]
+}
+
+func TestDesktopResumeDoesNotDeadlock(t *testing.T) {
+	d := &desktopBridge{viewers: make(map[string]*viewerPair), sessions: make(map[string]string)}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !d.mu.TryLock() {
+			t.Error("bridge mutex held during reconnect request")
+		} else {
+			d.mu.Unlock()
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	d.viewers["viewer"] = &viewerPair{remote: &pinnedRemote{config: enrollmentConfig{Server: server.URL}, client: server.Client()}}
+
+	// Unprotected resume re-enters the viewer dispatcher as a reconnect.
+	for name, dispatch := range map[string]func(desktopRequest) (any, error){"action": d.action, "handleAction": d.handleAction} {
+		d.sessions["viewer"] = secret()
+		done := make(chan error, 1)
+		go func() {
+			_, err := dispatch(desktopRequest{Action: "resume-connect", Handle: "viewer"})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != nil || d.sessions["viewer"] != "" {
+				t.Fatalf("%s failed to reconnect: %v", name, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s deadlocked during resume", name)
+		}
+	}
 }
 
 func TestOwnerResumeMissingTicketFallsBackToFreshAdmission(t *testing.T) {

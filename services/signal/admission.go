@@ -18,6 +18,7 @@ type admissionRecord struct {
 	Consumed                       bool
 	Exchange, Parent               string
 	ReservationHash                string
+	pendingChildHash               string
 	broker                         *broker
 }
 
@@ -184,13 +185,20 @@ func (r *registry) resumeHolder(w http.ResponseWriter, room *publicRoom, id, tic
 
 func (r *registry) resumeAdmissionLocked(a *admissionRecord) (string, int64, error) {
 	fresh, expires, err := r.issueAdmissionLocked(a.Device, a.Room, a.Revision, a.AuthType, a.Origin)
-	if err == nil {
-		next := r.admissions[tokenHash(fresh)]
-		next.Parent, next.broker = a.Exchange, a.broker
-		next.ReservationHash = tokenHash(fresh)
-		a.broker.reserveReconnect(a.Exchange, next.ReservationHash, time.Now().Add(15*time.Second))
+	if err != nil {
+		return "", 0, err
 	}
-	return fresh, expires, err
+	// A retry supersedes the previous ticket, even if its shorter broker
+	// reservation has already expired. Never revoke a bound exchange.
+	if prior := r.admissions[a.pendingChildHash]; prior != nil && prior.Parent == a.Exchange && prior.Exchange == "" {
+		delete(r.admissions, a.pendingChildHash)
+	}
+	a.pendingChildHash = tokenHash(fresh)
+	next := r.admissions[a.pendingChildHash]
+	next.Parent, next.broker = a.Exchange, a.broker
+	next.ReservationHash = a.pendingChildHash
+	a.broker.reserveReconnect(a.Exchange, next.ReservationHash, time.Now().Add(15*time.Second))
+	return fresh, expires, nil
 }
 
 // Called with registry.mu held. The broker commits a reservation only

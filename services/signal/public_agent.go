@@ -305,6 +305,10 @@ func (a *publicAgent) handler() http.Handler {
 			headers.Set("Prefer", "wait=5")
 		}
 		code, response, err := a.remote.requestEncodingWithHeaders(r.Method, a.remotePathFor(reg.Room, r.URL.RequestURI()), reg.HostToken, text, "", headers)
+		if a.current() != reg {
+			http.Error(w, "Room replaced", http.StatusConflict)
+			return
+		}
 		if err != nil {
 			http.Error(w, "Public signal unreachable", 502)
 			return

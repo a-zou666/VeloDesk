@@ -143,7 +143,23 @@ export component SessionWindow inherits Window {
                 root.pointer-kind == 5 ? ns-resize : root.pointer-kind == 6 ? nwse-resize :
                 root.pointer-kind == 7 ? nesw-resize : root.pointer-kind == 8 ? move :
                 root.pointer-kind == 9 ? wait : root.pointer-kind == 10 ? progress :
-                root.pointer-kind == 11 ? not-allowed : root.pointer-kind == 12 ? help : default;
+                root.pointer-kind == 11 ? not-allowed : root.pointer-kind == 12 ? help :
+                root.pointer-kind == 14 ? default : root.pointer-kind == 15 ? default :
+                root.pointer-kind == 16 ? default : root.pointer-kind == 17 ? default :
+                root.pointer-kind == 18 ? default : root.pointer-kind == 19 ? move :
+                root.pointer-kind == 20 ? move : root.pointer-kind == 21 ? ew-resize :
+                root.pointer-kind == 22 ? ns-resize : root.pointer-kind == 23 ? nesw-resize :
+                root.pointer-kind == 24 ? nwse-resize : root.pointer-kind == 25 ? ns-resize :
+                root.pointer-kind == 26 ? nwse-resize : root.pointer-kind == 27 ? nesw-resize :
+                root.pointer-kind == 28 ? ew-resize : root.pointer-kind == 29 ? ew-resize :
+                root.pointer-kind == 30 ? ns-resize : root.pointer-kind == 31 ? move :
+                root.pointer-kind == 32 ? pointer : root.pointer-kind == 33 ? pointer :
+                root.pointer-kind == 34 ? ns-resize : root.pointer-kind == 35 ? ew-resize :
+                root.pointer-kind == 36 ? move : root.pointer-kind == 37 ? ns-resize :
+                root.pointer-kind == 38 ? ns-resize : root.pointer-kind == 39 ? ew-resize :
+                root.pointer-kind == 40 ? ew-resize : root.pointer-kind == 41 ? nwse-resize :
+                root.pointer-kind == 42 ? nesw-resize : root.pointer-kind == 43 ? nwse-resize :
+                root.pointer-kind == 44 ? nesw-resize : default;
         }
         Image { source: root.video; image-fit: contain; width: parent.width; height: parent.height; }
         if root.cursor-visible : Image { source: root.cursor-image; x: root.cursor-x * 1px; y: root.cursor-y * 1px; width: root.cursor-width * 1px; height: root.cursor-height * 1px; }

@@ -239,19 +239,20 @@ func runUnattendedAgent() error {
 }
 
 type helperStatus struct {
-	OK        bool   `json:"ok"`
-	Version   int    `json:"version"`
-	Error     string `json:"error"`
-	Installed bool   `json:"serviceInstalled"`
-	Running   bool   `json:"serviceRunning"`
-	Enrolled  bool   `json:"enrolled"`
-	Enabled   bool   `json:"unattendedEnabled"`
-	Ready     bool   `json:"unattendedReady"`
-	Phase     string `json:"hostPhase"`
-	Device    string `json:"device"`
-	Revision  int64  `json:"revision"`
-	OwnerSID  string `json:"ownerSid"`
-	CanEnroll bool   `json:"canEnroll"`
+	OK               bool   `json:"ok"`
+	Version          int    `json:"version"`
+	Error            string `json:"error"`
+	Installed        bool   `json:"serviceInstalled"`
+	Running          bool   `json:"serviceRunning"`
+	Enrolled         bool   `json:"enrolled"`
+	Enabled          bool   `json:"unattendedEnabled"`
+	Ready            bool   `json:"unattendedReady"`
+	Phase            string `json:"hostPhase"`
+	Device           string `json:"device"`
+	Revision         int64  `json:"revision"`
+	OwnerSID         string `json:"ownerSid"`
+	CanEnroll        bool   `json:"canEnroll"`
+	RecoveryRequired bool   `json:"recoveryRequired"`
 }
 
 var errHelperElevation = errors.New("首次启用无人值守需要以管理员身份运行已安装的 VeloDesk")

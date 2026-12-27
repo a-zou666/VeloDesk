@@ -283,6 +283,7 @@ struct State {
   const Path root=product/L"Host",session=root/L"session";
   const Path enrollment=root/L"enrollment.dat",server=root/L"server.json";
   const Path quarantine=root/L"enrollment.dat.corrupt";
+  const Path upgrade=root/L"upgrade.dat";
   const Path config=session/L"host.conf",status=session/L"host-status.txt";
   const Path stop=session/L"stop",agentStop=session/L"agent.stop",revoked=session/L"revoked";
   std::optional<Enrollment> record;
@@ -307,6 +308,25 @@ struct State {
     erase_file(server.wstring()+L".tmp");
     clear_session();
     erase_file(revoked); // Keep the revocation marker until deletion commits.
+  }
+  void clear_upgrade() const{
+    if(!present(root))return;
+    verify_path(product,true,true);
+    verify_path(root,true,true);
+    erase_file(upgrade);
+    erase_file(upgrade.wstring()+L".tmp");
+  }
+  // Uninstall only. Normal recovery must retain the marker across restarts.
+  void remove_quarantines(){
+    const auto prefix=quarantine.filename().wstring()+L".";
+    for(const auto& entry:fs::directory_iterator(root)){
+      const auto name=entry.path().filename().wstring();
+      if(name.compare(0,prefix.size(),prefix)==0 && name.size()>prefix.size() &&
+         name.find_first_not_of(L"0123456789",prefix.size())==wstring::npos)
+        erase_file(entry.path());
+    }
+    erase_file(quarantine);
+    recovery=false;
   }
   void archive_quarantine(){
     if(!present(quarantine))return;

@@ -29,6 +29,7 @@ class ScanActivity:Activity(),TextureView.SurfaceTextureListener {
     private var session:CameraCaptureSession?=null
     private var reader:ImageReader?=null
     private var display:Surface?=null
+    @Volatile private var surfaceGeneration=0L
     @Volatile private var finished=false
     private var last=0L
     private lateinit var torch:Button
@@ -37,6 +38,21 @@ class ScanActivity:Activity(),TextureView.SurfaceTextureListener {
     private var hasFlash=false
     private fun dp(v:Int)=UiTheme.dp(this,v)
     private fun cameraFailed(message:String) { runOnUiThread { hint.text=message;torch.isEnabled=false;torch.tooltipText=message } }
+    private fun clearCameraResources(generation:Long, expectedCamera:CameraDevice?=null) {
+        if (generation != surfaceGeneration) return
+        if (expectedCamera != null && camera != null && camera !== expectedCamera) return
+        session?.close()
+        session=null
+        camera?.close()
+        camera=null
+        reader?.close()
+        reader=null
+        display?.release()
+        display=null
+        previewRequest=null
+        hasFlash=false
+        torchOn=false
+    }
     override fun onCreate(savedInstanceState:Bundle?){super.onCreate(savedInstanceState)
         val frame=FrameLayout(this);preview=TextureView(this).apply{surfaceTextureListener=this@ScanActivity};frame.addView(preview,FrameLayout.LayoutParams(-1,-1))
         hint=TextView(this).apply{text="正在打开相机…";textSize=17f;setTextColor(UiTheme.ink);setBackgroundColor(0xE6FFFFFF.toInt());setPadding(dp(12),dp(16),dp(12),dp(16));gravity=android.view.Gravity.CENTER}
@@ -57,6 +73,7 @@ class ScanActivity:Activity(),TextureView.SurfaceTextureListener {
     }
     override fun onRequestPermissionsResult(requestCode:Int,permissions:Array<out String>,grantResults:IntArray){super.onRequestPermissionsResult(requestCode,permissions,grantResults);if(requestCode==9){if(grantResults.firstOrNull()==PackageManager.PERMISSION_GRANTED){if(preview.isAvailable)openCamera()}else{hint.text="未开启相机权限，可返回使用设备码连接"}}}
     private fun openCamera(){if(finished||camera!=null||checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED)return
+        val generation=++surfaceGeneration
         try{val manager=getSystemService(CAMERA_SERVICE) as CameraManager
             val id=manager.cameraIdList.firstOrNull{manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_BACK}?:manager.cameraIdList.first()
             hasFlash=manager.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE)==true
@@ -65,8 +82,9 @@ class ScanActivity:Activity(),TextureView.SurfaceTextureListener {
             val size=map.getOutputSizes(ImageFormat.YUV_420_888).filter{it.width<=1280&&it.height<=1280}.maxByOrNull{it.width*it.height}?:map.getOutputSizes(ImageFormat.YUV_420_888).minBy{it.width*it.height}
             preview.surfaceTexture!!.setDefaultBufferSize(size.width,size.height);display=Surface(preview.surfaceTexture)
             reader=ImageReader.newInstance(size.width,size.height,ImageFormat.YUV_420_888,2).also { it.setOnImageAvailableListener({source->
+                if(finished||generation!=surfaceGeneration)return@setOnImageAvailableListener
                 val image=source.acquireLatestImage()?:return@setOnImageAvailableListener
-                try{val now=android.os.SystemClock.elapsedRealtime();if(finished||now-last<400)return@setOnImageAvailableListener;last=now
+                try{val now=android.os.SystemClock.elapsedRealtime();if(finished||generation!=surfaceGeneration||now-last<400)return@setOnImageAvailableListener;last=now
                     val plane=image.planes[0];val buffer=plane.buffer;val width=image.width;val height=image.height;val bytes=ByteArray(width*height)
                     for(y in 0 until height)for(x in 0 until width)bytes[y*width+x]=buffer.get(y*plane.rowStride+x*plane.pixelStride)
                     val bitmap=BinaryBitmap(HybridBinarizer(PlanarYUVLuminanceSource(bytes,width,height,0,0,width,height,false)))
@@ -77,21 +95,53 @@ class ScanActivity:Activity(),TextureView.SurfaceTextureListener {
                 finally{image.close()}
             },handler) }
             manager.openCamera(id,object:CameraDevice.StateCallback(){
-                override fun onOpened(device:CameraDevice){if(finished){device.close();return};camera=device
-                    val outputs=listOf(display!!,reader!!.surface)
-                    device.createCaptureSession(outputs,object:CameraCaptureSession.StateCallback(){
-                        override fun onConfigured(s:CameraCaptureSession){if(finished){s.close();return};session=s;val request=device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply{outputs.forEach{addTarget(it)};set(CaptureRequest.CONTROL_AF_MODE,CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)};previewRequest=request;s.setRepeatingRequest(request.build(),null,handler);runOnUiThread {hint.text="将电脑上的二维码放入画面";torch.isEnabled=hasFlash;torch.tooltipText=if(hasFlash)"" else "此设备没有闪光灯"}}
-                        override fun onConfigureFailed(s:CameraCaptureSession){cameraFailed("相机无法打开，可使用设备码连接")}
-                    },handler)
+                override fun onOpened(device:CameraDevice){
+                    if(finished||generation!=surfaceGeneration){device.close();return}
+                    val outputDisplay=display
+                    val outputReader=reader
+                    if(outputDisplay==null||outputReader==null){device.close();clearCameraResources(generation);return}
+                    camera=device
+                    if(finished||generation!=surfaceGeneration){camera=null;device.close();return}
+                    val outputs=listOf(outputDisplay,outputReader.surface)
+                    try {
+                        device.createCaptureSession(outputs,object:CameraCaptureSession.StateCallback(){
+                            override fun onConfigured(s:CameraCaptureSession){
+                                if(finished||generation!=surfaceGeneration||camera!==device){s.close();return}
+                                try {
+                                    session=s
+                                    val request=device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply{outputs.forEach{addTarget(it)};set(CaptureRequest.CONTROL_AF_MODE,CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)}
+                                    previewRequest=request
+                                    s.setRepeatingRequest(request.build(),null,handler)
+                                    runOnUiThread {hint.text="将电脑上的二维码放入画面";torch.isEnabled=hasFlash;torch.tooltipText=if(hasFlash)"" else "此设备没有闪光灯"}
+                                } catch(e:Exception) {
+                                    s.close()
+                                    if(generation==surfaceGeneration&&camera===device){clearCameraResources(generation,device);cameraFailed("相机无法打开，可使用设备码连接")}
+                                }
+                            }
+                            override fun onConfigureFailed(s:CameraCaptureSession){
+                                s.close()
+                                if(generation==surfaceGeneration&&camera===device){clearCameraResources(generation,device);cameraFailed("相机无法打开，可使用设备码连接")}
+                            }
+                        },handler)
+                    } catch(e:Exception) {
+                        device.close()
+                        if(generation==surfaceGeneration&&camera===device){clearCameraResources(generation,device);cameraFailed("相机无法打开，可使用设备码连接")}
+                    }
                 }
-                override fun onDisconnected(device:CameraDevice){device.close();cameraFailed("相机连接已中断，可使用设备码连接")}
-                override fun onError(device:CameraDevice,error:Int){device.close();cameraFailed("相机不可用，可使用设备码连接")}
+                override fun onDisconnected(device:CameraDevice){
+                    device.close()
+                    if(generation==surfaceGeneration){clearCameraResources(generation,device);cameraFailed("相机连接已中断，可使用设备码连接")}
+                }
+                override fun onError(device:CameraDevice,error:Int){
+                    device.close()
+                    if(generation==surfaceGeneration){clearCameraResources(generation,device);cameraFailed("相机不可用，可使用设备码连接")}
+                }
             },handler)
-        }catch(e:Exception){android.util.Log.e("RDPPlusScan","Camera open failed",e);cameraFailed("相机不可用，可使用设备码连接")}
+        }catch(e:Exception){android.util.Log.e("RDPPlusScan","Camera open failed",e);if(generation==surfaceGeneration){clearCameraResources(generation);cameraFailed("相机不可用，可使用设备码连接")}}
     }
     override fun onSurfaceTextureAvailable(surface:SurfaceTexture,width:Int,height:Int){openCamera()}
     override fun onSurfaceTextureSizeChanged(surface:SurfaceTexture,width:Int,height:Int){}
     override fun onSurfaceTextureUpdated(surface:SurfaceTexture){}
-    override fun onSurfaceTextureDestroyed(surface:SurfaceTexture):Boolean {session?.close();camera?.close();camera=null;reader?.close();display?.release();return true}
-    override fun onDestroy(){finished=true;session?.close();camera?.close();reader?.close();display?.release();worker.quitSafely();super.onDestroy()}
+    override fun onSurfaceTextureDestroyed(surface:SurfaceTexture):Boolean {val generation=++surfaceGeneration;clearCameraResources(generation);return true}
+    override fun onDestroy(){finished=true;val generation=++surfaceGeneration;clearCameraResources(generation);worker.quitSafely();super.onDestroy()}
 }

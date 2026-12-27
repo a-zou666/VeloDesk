@@ -1,5 +1,6 @@
 #pragma once
 #include <windows.h>
+#include <wtsapi32.h>
 #include <winternl.h>
 #include <cstdio>
 #include <fcntl.h>
@@ -93,6 +94,37 @@ inline FILE* open_log(const std::filesystem::path& directory){
 // Session zero is reserved for services. WTS returns -1 during console handoff.
 inline constexpr bool valid_console_id(unsigned long id){
   return id!=0 && id!=0xffffffffUL;
+}
+
+// During a handoff Windows briefly reports no attached console. Never cache
+// the old ID as authorization for a launch or a connection.
+inline DWORD stable_console_session(){
+  DWORD id=WTSGetActiveConsoleSessionId();
+  for(int i=0;id==MAXDWORD && i<15;++i){
+    Sleep(50);
+    id=WTSGetActiveConsoleSessionId();
+  }
+  return id;
+}
+
+template<class T>
+inline std::optional<T> session_field(DWORD id,WTS_INFO_CLASS field){
+  LPWSTR data=nullptr;
+  DWORD size=0;
+  if(!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE,id,field,&data,&size))return {};
+  std::unique_ptr<void,decltype(&WTSFreeMemory)> release(data,WTSFreeMemory);
+  if(!data || size<sizeof(T))return {};
+  return *reinterpret_cast<const T*>(data);
+}
+
+inline bool rdp_session(DWORD id){
+  if(session_field<USHORT>(id,WTSClientProtocolType)==2)return true;
+  // A disconnected RDP station can outlive its client protocol information.
+  LPWSTR name=nullptr;
+  DWORD size=0;
+  if(!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE,id,WTSWinStationName,&name,&size))return false;
+  std::unique_ptr<void,decltype(&WTSFreeMemory)> release(name,WTSFreeMemory);
+  return name && size>=4*sizeof(wchar_t) && _wcsnicmp(name,L"RDP-",4)==0;
 }
 
 struct ManagedLaunch {

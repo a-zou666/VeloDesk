@@ -8,6 +8,9 @@
 #include <d3d11_1.h>
 #include <d3d10.h>
 #include <dxgi1_2.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "dxguid.lib") // D3D11 decoder profile GUIDs
+#endif
 #include <wrl/client.h>
 #include "frame_progress.hpp"
 #include <memory>
@@ -30,7 +33,30 @@
 #include "libyuv.h"
 namespace viewer_mf {
 using Microsoft::WRL::ComPtr;
-inline void check(HRESULT h,const char* operation){if(FAILED(h)){std::ostringstream s;s<<operation<<" HRESULT=0x"<<std::hex<<uint32_t(h);throw std::runtime_error(s.str());}}
+struct HResultError : std::runtime_error {
+  HRESULT code;
+  bool unsupported_view;
+  static std::string message(HRESULT h, const char* operation) {
+    std::ostringstream s;
+    s << operation << " HRESULT=0x" << std::hex << uint32_t(h);
+    return s.str();
+  }
+  HResultError(HRESULT h, const char* operation, bool view = false)
+      : std::runtime_error(message(h, operation)), code(h), unsupported_view(view) {}
+  bool unsupported_processor() const {
+    return unsupported_view || code == DXGI_ERROR_UNSUPPORTED ||
+           code == E_NOINTERFACE || code == E_NOTIMPL;
+  }
+};
+inline void check(HRESULT h,const char* operation){if(FAILED(h))throw HResultError(h,operation);}
+inline bool device_lost(HRESULT h) {
+  return h == DXGI_ERROR_DEVICE_REMOVED || h == DXGI_ERROR_DEVICE_RESET;
+}
+// E_INVALIDARG can mean an incompatible surface at view creation. Elsewhere
+// it is a real error and must not silently switch off the processor.
+inline void check_vp_view(HRESULT h, const char* operation) {
+  if (FAILED(h)) throw HResultError(h, operation, h == E_INVALIDARG);
+}
 using Clock=std::chrono::steady_clock;
 inline double ms(Clock::time_point t){return std::chrono::duration<double,std::milli>(Clock::now()-t).count();}
 struct Metrics {std::vector<double> decode_ms,readback_ms,convert_ms;unsigned frames=0;bool d3d11=false,video_processor=false;UINT bind=0,misc=0,array=0;HRESULT direct_shared=E_PENDING;};
@@ -83,6 +109,33 @@ inline Pixels pooled_pixels(uint32_t w, uint32_t h) {
   return {storage, storage->data()};
 }
 
+// D3D staging memory may be write-combined, particularly on ARM64. Read each
+// visible row once and let libyuv do all repeated loads from cached memory.
+struct CachedNV12 {
+  std::vector<uint8_t> bytes;
+  int y_stride=0,uv_stride=0;
+  size_t uv_offset=0;
+  const uint8_t* y() const { return bytes.data(); }
+  const uint8_t* uv() const { return bytes.data()+uv_offset; }
+  void copy(const D3D11_MAPPED_SUBRESOURCE& view,UINT surface_height,
+            UINT x,UINT top,UINT width,UINT height) {
+    const UINT uv_width=(width+1u)&~1u, uv_rows=(height+1u)/2;
+    if(size_t(x)+uv_width>view.RowPitch || size_t(top)+height>surface_height)
+      throw std::runtime_error("Invalid NV12 staging layout");
+    y_stride=int(width);
+    uv_stride=int(uv_width);
+    uv_offset=size_t(width)*height;
+    bytes.resize(uv_offset+size_t(uv_width)*uv_rows);
+    const auto* base=static_cast<const uint8_t*>(view.pData)+x;
+    const auto* src_y=base+size_t(top)*view.RowPitch;
+    const auto* src_uv=base+size_t(surface_height+top/2)*view.RowPitch;
+    for(UINT row=0;row<height;++row)
+      std::memcpy(bytes.data()+size_t(row)*width,src_y+size_t(row)*view.RowPitch,width);
+    for(UINT row=0;row<uv_rows;++row)
+      std::memcpy(bytes.data()+uv_offset+size_t(row)*uv_width,src_uv+size_t(row)*view.RowPitch,uv_width);
+  }
+};
+
 // Viewer-only synchronous Microsoft H264 MFT with a D3D11 device manager.
 // Software output is an error: the probe must prove DXVA output, not infer it.
 class Decoder final:public webrtc::VideoDecoder {
@@ -113,9 +166,12 @@ class Decoder final:public webrtc::VideoDecoder {
   int32_t RegisterDecodeCompleteCallback(webrtc::DecodedImageCallback* c) override {callback_=c;return WEBRTC_VIDEO_CODEC_OK;}
   DecoderInfo GetDecoderInfo()const override{return {"Media Foundation H264 / D3D11",hardware_};}
   int32_t Decode(const webrtc::EncodedImage& image,int64_t)override {
-    return decode_sample(image, std::nullopt, false);
+    const auto result = decode_sample(image, std::nullopt, false);
+    if (device_lost(last_hresult)) cleanup_open_state(); // reopen on the next WebRTC key frame
+    return result;
   }
   int32_t decode_sample(const webrtc::EncodedImage& image, std::optional<uint32_t> frame_id, bool final_static) {
+    last_hresult=S_OK;
     try {
       if(!configured_||(!callback_&&!rgba_callback_))return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
       if(!transform_)open();
@@ -132,21 +188,84 @@ class Decoder final:public webrtc::VideoDecoder {
       pending_.push({time, image.RtpTimestamp(), frame_id, final_static, started});
       if (++without_output_ > 64) throw std::runtime_error("MF stalled for 64 inputs, need key frame");
       output();return WEBRTC_VIDEO_CODEC_OK;
-    }catch(const std::exception& e){last_error=e.what();std::cerr<<"MF_DECODER_ERROR "<<last_error<<'\n';return WEBRTC_VIDEO_CODEC_ERROR;}
+    }catch(const HResultError& e){
+      last_hresult=e.code;
+      last_error=e.what();
+    }catch(const std::exception& e){
+      last_hresult=E_FAIL;
+      last_error=e.what();
+    }
+    // Some MFTs report a generic transform error after the device was lost.
+    if(device_&&!device_lost(last_hresult)){
+      const HRESULT reason=device_->GetDeviceRemovedReason();
+      if(device_lost(reason)){
+        last_hresult=reason;
+        last_error+=" "+HResultError::message(reason,"GetDeviceRemovedReason");
+      }
+    }
+    std::cerr<<"MF_DECODER_ERROR "<<last_error<<'\n';
+    return WEBRTC_VIDEO_CODEC_ERROR;
   }
   int32_t Release()override {cleanup_open_state();configured_=false;codec_locked_=false;return WEBRTC_VIDEO_CODEC_OK;}
   std::string last_error;
+  HRESULT last_hresult=S_OK;
  private:
+  static HRESULT check_h264(ID3D11VideoDevice* video) {
+    const UINT count=video->GetVideoDecoderProfileCount();
+    HRESULT failure=DXGI_ERROR_UNSUPPORTED;
+    for(UINT i=0;i<count;++i){
+      GUID profile{};
+      HRESULT hr=video->GetVideoDecoderProfile(i,&profile);
+      if(FAILED(hr)){failure=hr;continue;}
+      if(profile!=D3D11_DECODER_PROFILE_H264_VLD_NOFGT &&
+         profile!=D3D11_DECODER_PROFILE_H264_VLD_FGT)continue;
+      BOOL supported=FALSE;
+      hr=video->CheckVideoDecoderFormat(&profile,DXGI_FORMAT_NV12,&supported);
+      if(SUCCEEDED(hr)&&supported)return S_OK;
+      if(FAILED(hr))failure=hr;
+    }
+    return failure;
+  }
+  void create_decode_device(){
+    ComPtr<IDXGIFactory1> factory;
+    check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"DXGI factory");
+    HRESULT failure=DXGI_ERROR_NOT_FOUND;
+    for(UINT i=0;;++i){
+      ComPtr<IDXGIAdapter1> adapter;
+      HRESULT hr=factory->EnumAdapters1(i,&adapter);
+      if(hr==DXGI_ERROR_NOT_FOUND)break;
+      check(hr,"EnumAdapters1");
+      DXGI_ADAPTER_DESC1 desc{};
+      hr=adapter->GetDesc1(&desc);
+      if(SUCCEEDED(hr)&&(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE))continue;
+      ComPtr<ID3D11Device> device;
+      ComPtr<ID3D11DeviceContext> context;
+      ComPtr<ID3D11VideoDevice> video;
+      ComPtr<ID3D10Multithread> multi;
+      if(SUCCEEDED(hr))hr=D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,
+          D3D11_CREATE_DEVICE_VIDEO_SUPPORT|D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+          nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context);
+      if(SUCCEEDED(hr))hr=device.As(&video);
+      if(SUCCEEDED(hr))hr=check_h264(video.Get());
+      if(SUCCEEDED(hr))hr=device.As(&multi);
+      if(FAILED(hr)){
+        failure=hr;
+        std::cerr<<"MF_ADAPTER_SKIPPED index="<<i<<" "<<HResultError::message(hr,"H264/NV12")<<'\n';
+        continue;
+      }
+      multi->SetMultithreadProtected(TRUE);
+      device_=std::move(device);
+      context_=std::move(context);
+      return;
+    }
+    check(failure,"No hardware D3D11 H264/NV12 decode adapter");
+  }
   void open(){
     if(codec_!=Codec::h264)throw std::runtime_error("Asynchronous HEVC decoding is unsupported");
     codec_locked_=true;
     try {
     HRESULT hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);if(hr==S_OK||hr==S_FALSE)com_=true;else if(hr!=RPC_E_CHANGED_MODE)check(hr,"CoInitializeEx");
-    ComPtr<IDXGIFactory1> factory;check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"DXGI factory");
-    ComPtr<IDXGIAdapter1> adapter;
-    for(UINT i=0;;i++){ComPtr<IDXGIAdapter1> a;hr=factory->EnumAdapters1(i,&a);if(hr==DXGI_ERROR_NOT_FOUND)throw std::runtime_error("Hardware DXGI adapter not found");check(hr,"EnumAdapters1");DXGI_ADAPTER_DESC1 d{};check(a->GetDesc1(&d),"GetDesc1");if(!(d.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)){adapter=a;break;}}
-    check(D3D11CreateDevice(adapter.Get(),D3D_DRIVER_TYPE_UNKNOWN,nullptr,D3D11_CREATE_DEVICE_VIDEO_SUPPORT|D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,&device_,nullptr,&context_),"D3D11CreateDevice");
-    ComPtr<ID3D10Multithread> multi;check(device_.As(&multi),"ID3D10Multithread");multi->SetMultithreadProtected(TRUE);
+    create_decode_device();
     UINT reset=0;check(MFCreateDXGIDeviceManager(&reset,&manager_),"MFCreateDXGIDeviceManager");check(manager_->ResetDevice(device_.Get(),reset),"ResetDevice");
     check(CoCreateInstance(CLSID_CMSH264DecoderMFT,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&transform_)),"CMSH264DecoderMFT");
     ComPtr<IMFAttributes> attributes;check(transform_->GetAttributes(&attributes),"GetAttributes");UINT aware=0;check(attributes->GetUINT32(MF_SA_D3D11_AWARE,&aware),"D3D11 aware");if(!aware)throw std::runtime_error("H264 MFT not D3D11 aware");
@@ -189,6 +308,12 @@ class Decoder final:public webrtc::VideoDecoder {
     }
     context_->CopySubresourceRegion(stage.texture.Get(), 0, 0, 0, 0, src, index, nullptr);
   }
+  void read_nv12(Stage& stage, ID3D11Texture2D* texture, UINT slice) {
+    copy_stage(stage,texture,slice);
+    Mapping mapped(context_.Get(),stage.texture.Get());
+    if(mapped.view.RowPitch<stage.width)throw std::runtime_error("Invalid NV12 row pitch");
+    nv12_.copy(mapped.view,stage.height,crop_x_,crop_y_,width_,height_);
+  }
   void reset_video_processor() {
     vp_out_.Reset(); bgra_.Reset(); vp_.Reset(); vp_enum_.Reset();
     video_context_.Reset(); video_device_.Reset();
@@ -208,9 +333,9 @@ class Decoder final:public webrtc::VideoDecoder {
       check(video_device_->CreateVideoProcessorEnumerator(&content, &vp_enum_), "VideoProcessor enumerator");
       UINT flags = 0;
       check(vp_enum_->CheckVideoProcessorFormat(DXGI_FORMAT_NV12, &flags), "VP NV12 support");
-      if (!(flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT)) throw std::runtime_error("VP lacks NV12 input");
+      if (!(flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT)) throw HResultError(DXGI_ERROR_UNSUPPORTED,"VP lacks NV12 input");
       check(vp_enum_->CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM, &flags), "VP BGRA support");
-      if (!(flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT)) throw std::runtime_error("VP lacks BGRA output");
+      if (!(flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT)) throw HResultError(DXGI_ERROR_UNSUPPORTED,"VP lacks BGRA output");
       check(video_device_->CreateVideoProcessor(vp_enum_.Get(), 0, &vp_), "VideoProcessor");
       D3D11_TEXTURE2D_DESC out{};
       out.Width = width_; out.Height = height_; out.MipLevels = out.ArraySize = out.SampleDesc.Count = 1;
@@ -218,7 +343,7 @@ class Decoder final:public webrtc::VideoDecoder {
       check(device_->CreateTexture2D(&out, nullptr, &bgra_), "VP BGRA texture");
       D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ov{};
       ov.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-      check(video_device_->CreateVideoProcessorOutputView(bgra_.Get(), vp_enum_.Get(), &ov, &vp_out_), "VP output");
+      check_vp_view(video_device_->CreateVideoProcessorOutputView(bgra_.Get(), vp_enum_.Get(), &ov, &vp_out_), "VP output");
       const RECT src{LONG(crop_x_), LONG(crop_y_), LONG(crop_x_+width_), LONG(crop_y_+height_)};
       const RECT dst{0, 0, LONG(width_), LONG(height_)};
       video_context_->VideoProcessorSetStreamFrameFormat(vp_.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
@@ -233,7 +358,7 @@ class Decoder final:public webrtc::VideoDecoder {
     iv.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
     iv.Texture2D.ArraySlice = slice;
     ComPtr<ID3D11VideoProcessorInputView> input;
-    check(video_device_->CreateVideoProcessorInputView(texture, vp_enum_.Get(), &iv, &input), "VP input");
+    check_vp_view(video_device_->CreateVideoProcessorInputView(texture, vp_enum_.Get(), &iv, &input), "VP input");
     D3D11_VIDEO_PROCESSOR_STREAM stream{};
     stream.Enable = TRUE; stream.pInputSurface = input.Get();
     check(video_context_->VideoProcessorBlt(vp_.Get(), vp_out_.Get(), 0, 1, &stream), "VideoProcessorBlt");
@@ -256,7 +381,7 @@ class Decoder final:public webrtc::VideoDecoder {
       ComPtr<IMFMediaBuffer> buffer;check(sample->GetBufferByIndex(0,&buffer),"output buffer");ComPtr<IMFDXGIBuffer> dxgi;check(buffer.As(&dxgi),"hardware IMFDXGIBuffer required");ComPtr<ID3D11Texture2D> texture;check(dxgi->GetResource(IID_PPV_ARGS(&texture)),"D3D11 output texture");UINT subresource=0;check(dxgi->GetSubresourceIndex(&subresource),"output subresource");
       D3D11_TEXTURE2D_DESC desc{};texture->GetDesc(&desc);if(desc.Format!=DXGI_FORMAT_NV12||!(desc.BindFlags&D3D11_BIND_DECODER))throw std::runtime_error("Output is not an NV12 decoder surface");hardware_=true;
       if (!width_ || !height_ || width_ > 16384 || height_ > 16384 || desc.Height % 2 ||
-          size_t(crop_x_) + width_ > desc.Width || size_t(crop_y_) + height_ > desc.Height ||
+          desc.Width % 2 || size_t(crop_x_) + width_ > desc.Width || size_t(crop_y_) + height_ > desc.Height ||
           desc.MipLevels != 1 || subresource >= desc.ArraySize)
         throw std::runtime_error("Invalid NV12 surface bounds");
       const double decode = ms(decode_started);
@@ -272,33 +397,35 @@ class Decoder final:public webrtc::VideoDecoder {
         if (!vp_disabled_) {
           try {
             blit_bgra(texture.Get(), desc, subresource);
-            copy_stage(stage, bgra_.Get(), 0);
             bgra = true;
-          } catch (const std::exception& error) {
-            // A driver can decode NV12 but lack VP input/output view support.
-            // Retry this same frame through the CPU and remember the failure.
+          } catch (const HResultError& error) {
+            if (!error.unsupported_processor()) throw;
+            check(device_->GetDeviceRemovedReason(),"VP device status");
             std::cerr << "MF_VIDEO_PROCESSOR_FALLBACK " << error.what() << '\n';
             reset_video_processor();
             vp_disabled_ = true;
           }
         }
-        if (!bgra) copy_stage(stage, texture.Get(), subresource);
         double convert;
-        {
+        if (bgra) {
+          copy_stage(stage, bgra_.Get(), 0);
           Mapping mapped(context_.Get(), stage.texture.Get());
           const auto convert_started = Clock::now();
           const auto* base = static_cast<const uint8_t*>(mapped.view.pData);
           const int stride = int(mapped.view.RowPitch);
-          if (mapped.view.RowPitch < (bgra ? width_*4 : desc.Width))
+          if (mapped.view.RowPitch < width_*4)
             throw std::runtime_error("Invalid video row pitch");
           // Slint expects byte-order RGBA. Swizzle directly into its writable
           // lease during readback, without an intermediate CPU image.
-          const int result = bgra
-              ? libyuv::ARGBToABGR(base, stride, rgba.data, width_*4, width_, height_)
-              : libyuv::NV12ToABGR(base + size_t(crop_y_)*stride + crop_x_, stride,
-                    base + size_t(desc.Height + crop_y_/2)*stride + crop_x_, stride,
-                    rgba.data, width_*4, width_, height_);
-          if (result) throw std::runtime_error("Video pixel transfer failed");
+          if (libyuv::ARGBToABGR(base, stride, rgba.data, width_*4, width_, height_))
+            throw std::runtime_error("ARGBToABGR failed");
+          convert = ms(convert_started);
+        } else {
+          read_nv12(stage, texture.Get(), subresource);
+          const auto convert_started = Clock::now();
+          if (libyuv::NV12ToABGR(nv12_.y(),nv12_.y_stride,nv12_.uv(),nv12_.uv_stride,
+                                  rgba.data,width_*4,width_,height_))
+            throw std::runtime_error("NV12ToABGR failed");
           convert = ms(convert_started);
         }
         const double readback = std::max(0.0, ms(read_started)-convert);
@@ -316,18 +443,11 @@ class Decoder final:public webrtc::VideoDecoder {
         continue;
       }
       auto pixels = webrtc::I420Buffer::Create(width_, height_);
-      copy_stage(stage, texture.Get(), subresource);
-      {
-        Mapping mapped(context_.Get(), stage.texture.Get());
-        const auto* y = static_cast<const uint8_t*>(mapped.view.pData);
-        const int stride = int(mapped.view.RowPitch);
-        if (mapped.view.RowPitch < desc.Width ||
-            libyuv::NV12ToI420(y+size_t(crop_y_)*stride+crop_x_, stride,
-                y+size_t(desc.Height+crop_y_/2)*stride+crop_x_, stride,
+      read_nv12(stage, texture.Get(), subresource);
+      if (libyuv::NV12ToI420(nv12_.y(),nv12_.y_stride,nv12_.uv(),nv12_.uv_stride,
                 pixels->MutableDataY(), pixels->StrideY(), pixels->MutableDataU(), pixels->StrideU(),
                 pixels->MutableDataV(), pixels->StrideV(), width_, height_))
-          throw std::runtime_error("NV12ToI420 failed");
-      }
+        throw std::runtime_error("NV12ToI420 failed");
       if (!visible()) continue;
       const double readback=ms(read_started);
       {auto& mutex=window_?window_->mutex:metrics_mutex;auto& metrics=window_?window_->samples:viewer_mf::metrics;std::lock_guard lock(mutex);if(metrics.frames==0){ComPtr<IDXGIResource1> shared;hr=texture.As(&shared);HANDLE handle=nullptr;if(SUCCEEDED(hr))hr=shared->CreateSharedHandle(nullptr,DXGI_SHARED_RESOURCE_READ,nullptr,&handle);metrics.direct_shared=hr;if(handle)CloseHandle(handle);metrics.bind=desc.BindFlags;metrics.misc=desc.MiscFlags;metrics.array=desc.ArraySize;}metrics.frames++;metrics.d3d11=true;record(metrics.decode_ms,decode,metrics.frames);record(metrics.readback_ms,readback,metrics.frames);}
@@ -339,6 +459,7 @@ class Decoder final:public webrtc::VideoDecoder {
   RgbaCallback rgba_callback_;
   ComPtr<IMFTransform> transform_;ComPtr<IMFDXGIDeviceManager> manager_;ComPtr<ID3D11Device> device_;ComPtr<ID3D11DeviceContext> context_;
   std::array<Stage, 2> staging_{};
+  CachedNV12 nv12_;
   size_t stage_index_ = 0;
   std::array<UINT, 6> vp_geometry_{};
   ComPtr<ID3D11VideoDevice> video_device_;

@@ -6,6 +6,165 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn classify_io_error(label: &str, error: std::io::Error) -> String {
+    if [std::io::ErrorKind::TimedOut, std::io::ErrorKind::WouldBlock].contains(&error.kind()) {
+        format!("{label}超时，请重试")
+    } else if error.kind() == std::io::ErrorKind::ConnectionRefused {
+        "后台服务未运行".into()
+    } else {
+        format!("网络不可用：{error}")
+    }
+}
+
+fn decode_chunked_body(body: &[u8]) -> Result<Option<(Vec<u8>, usize)>, String> {
+    let mut offset = 0;
+    let mut decoded = Vec::new();
+    loop {
+        let Some(line_end) = body[offset..].windows(2).position(|s| s == b"\r\n") else {
+            return Ok(None);
+        };
+        let line_end = offset + line_end;
+        let size_text = std::str::from_utf8(&body[offset..line_end])
+            .map_err(|_| "分块长度无效")?
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim();
+        let size = usize::from_str_radix(size_text, 16).map_err(|_| "分块长度无效")?;
+        offset = line_end + 2;
+        if size == 0 {
+            if body.len() < offset + 2 {
+                return Ok(None);
+            }
+            if &body[offset..offset + 2] == b"\r\n" {
+                return Ok(Some((decoded, offset + 2)));
+            }
+            let Some(trailer_end) = body[offset..].windows(4).position(|s| s == b"\r\n\r\n") else {
+                return Ok(None);
+            };
+            return Ok(Some((decoded, offset + trailer_end + 4)));
+        }
+        if body.len() < offset + size + 2 {
+            return Ok(None);
+        }
+        if &body[offset + size..offset + size + 2] != b"\r\n" {
+            return Err("分块响应无效".into());
+        }
+        decoded.extend_from_slice(&body[offset..offset + size]);
+        if decoded.len() > 4 * 1024 * 1024 {
+            return Err("本地响应超过 4 MiB".into());
+        }
+        offset += size + 2;
+    }
+}
+
+fn read_framed_reply(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let mut reply = Vec::new();
+    let mut buffer = [0u8; 8192];
+    let header_end = loop {
+        if reply.len() > 4 * 1024 * 1024 {
+            return Err("本地响应超过 4 MiB".into());
+        }
+        if let Some(n) = reply.windows(4).position(|w| w == b"\r\n\r\n") {
+            break n + 4;
+        }
+        let timeout = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| format!("{label}超时，请重试"))?;
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| classify_io_error(label, e))?;
+        let n = stream.read(&mut buffer).map_err(|e| classify_io_error(label, e))?;
+        if n == 0 {
+            return Err("本地响应缺少 HTTP 头".into());
+        }
+        reply.extend_from_slice(&buffer[..n]);
+    };
+    let head = std::str::from_utf8(&reply[..header_end - 4]).map_err(|_| "HTTP 头无效")?;
+    let chunked = head.lines().any(|line| {
+        line.split_once(':')
+            .is_some_and(|(name, value)| {
+                name.eq_ignore_ascii_case("Transfer-Encoding")
+                    && value.split(',').any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+            })
+    });
+    let content_length = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("Content-Length").then(|| value.trim().parse::<usize>().ok()).flatten()
+    });
+    let mut body = reply.split_off(header_end);
+    if chunked {
+        loop {
+            if let Some((_decoded, consumed)) = decode_chunked_body(&body)? {
+                let mut framed = reply;
+                // Keep the original framing for parse_reply, which also
+                // validates the terminator and trailer boundary.
+                framed.extend_from_slice(&body[..consumed]);
+                return Ok(framed);
+            }
+            if body.len() > 4 * 1024 * 1024 {
+                return Err("本地响应超过 4 MiB".into());
+            }
+            let timeout = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(|| format!("{label}超时，请重试"))?;
+            stream
+                .set_read_timeout(Some(timeout))
+                .map_err(|e| classify_io_error(label, e))?;
+            let n = stream.read(&mut buffer).map_err(|e| classify_io_error(label, e))?;
+            if n == 0 {
+                return Err("分块响应被截断".into());
+            }
+            body.extend_from_slice(&buffer[..n]);
+        }
+    }
+    if let Some(length) = content_length {
+        if length > 4 * 1024 * 1024 {
+            return Err("本地响应超过 4 MiB".into());
+        }
+        while body.len() < length {
+            let timeout = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(|| format!("{label}超时，请重试"))?;
+            stream
+                .set_read_timeout(Some(timeout))
+                .map_err(|e| classify_io_error(label, e))?;
+            let n = stream.read(&mut buffer).map_err(|e| classify_io_error(label, e))?;
+            if n == 0 {
+                return Err("本地响应被截断".into());
+            }
+            body.extend_from_slice(&buffer[..n]);
+        }
+        body.truncate(length);
+        let mut framed = reply;
+        framed.extend_from_slice(&body);
+        return Ok(framed);
+    }
+    loop {
+        let timeout = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| format!("{label}超时，请重试"))?;
+        stream
+            .set_read_timeout(Some(timeout))
+            .map_err(|e| classify_io_error(label, e))?;
+        let n = stream.read(&mut buffer).map_err(|e| classify_io_error(label, e))?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&buffer[..n]);
+        if body.len() > 4 * 1024 * 1024 {
+            return Err("本地响应超过 4 MiB".into());
+        }
+    }
+    let mut framed = reply;
+    framed.extend_from_slice(&body);
+    Ok(framed)
+}
+
 // A deliberately narrow loopback transport. No DNS, proxy or redirect support.
 #[derive(Clone)]
 pub struct Bridge {
@@ -101,27 +260,18 @@ impl Bridge {
                 .checked_duration_since(Instant::now())
                 .ok_or_else(|| format!("{label}超时，请重试"))
         };
-        let io_error = |e: std::io::Error| {
-            if [std::io::ErrorKind::TimedOut, std::io::ErrorKind::WouldBlock].contains(&e.kind()) {
-                format!("{label}超时，请重试")
-            } else if e.kind() == std::io::ErrorKind::ConnectionRefused {
-                "后台服务未运行".into()
-            } else {
-                format!("网络不可用：{e}")
-            }
-        };
         let origin = format!("http://127.0.0.1:{}", self.port);
         let data = serde_json::to_vec(body).map_err(|e| e.to_string())?;
         let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
         let mut stream =
             TcpStream::connect_timeout(&addr, remaining()?.min(Duration::from_secs(5)))
-                .map_err(io_error)?;
+                .map_err(|e| classify_io_error(label, e))?;
         stream
             .set_read_timeout(Some(remaining()?))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| classify_io_error(label, e))?;
         stream
             .set_write_timeout(Some(remaining()?))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| classify_io_error(label, e))?;
         let headers = session_headers(body)?;
         let head = format!(
             "POST /api HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: {origin}\r\nAuthorization: Bearer {}\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -132,25 +282,8 @@ impl Bridge {
         stream
             .write_all(head.as_bytes())
             .and_then(|_| stream.write_all(&data))
-            .map_err(|e| format!("本地请求发送失败：{e}"))?;
-        let mut reply = Vec::new();
-        let mut buffer = [0u8; 8192];
-        loop {
-            stream
-                .set_read_timeout(Some(remaining()?))
-                .map_err(io_error)?;
-            let n = stream.read(&mut buffer).map_err(io_error)?;
-            if n == 0 {
-                break;
-            }
-            reply.extend_from_slice(&buffer[..n]);
-            if reply.len() > 4 * 1024 * 1024 {
-                return Err("本地响应超过 4 MiB".into());
-            }
-        }
-        if reply.len() > 4 * 1024 * 1024 {
-            return Err("本地响应超过 4 MiB".into());
-        }
+            .map_err(|e| format!("本地请求发送失败：{}", classify_io_error(label, e)))?;
+        let reply = read_framed_reply(&mut stream, deadline, label)?;
         parse_reply(&reply).map_err(|e| auth_error(action,&e))
     }
 }
@@ -205,33 +338,16 @@ fn parse_reply(reply: &[u8]) -> Result<Value, String> {
         .parse::<u16>()
         .map_err(|_| "状态码无效")?;
     let mut body = reply[n + 4..].to_vec();
-    if head
-        .lines()
-        .any(|s| s.eq_ignore_ascii_case("Transfer-Encoding: chunked"))
+    if head.lines().any(|s| {
+        s.split_once(':').is_some_and(|(name, value)| {
+            name.eq_ignore_ascii_case("Transfer-Encoding")
+                && value.split(',').any(|part| part.trim().eq_ignore_ascii_case("chunked"))
+        })
+    })
     {
-        let mut rest = body.as_slice();
-        let mut decoded = Vec::new();
-        loop {
-            let n = rest
-                .windows(2)
-                .position(|s| s == b"\r\n")
-                .ok_or("分块响应无效")?;
-            let len = usize::from_str_radix(
-                std::str::from_utf8(&rest[..n]).map_err(|_| "分块长度无效")?,
-                16,
-            )
-            .map_err(|_| "分块长度无效")?;
-            rest = &rest[n + 2..];
-            if len == 0 {
-                break;
-            }
-            if rest.len() < len + 2 || &rest[len..len + 2] != b"\r\n" {
-                return Err("分块响应被截断".into());
-            }
-            decoded.extend_from_slice(&rest[..len]);
-            rest = &rest[len + 2..];
-        }
-        body = decoded;
+        body = decode_chunked_body(&body)?
+            .ok_or("分块响应被截断")?
+            .0;
     } else if let Some(line) = head
         .lines()
         .find(|s| s.to_ascii_lowercase().starts_with("content-length:"))
@@ -263,6 +379,12 @@ fn parse_reply(reply: &[u8]) -> Result<Value, String> {
             Some(e) => e.into(),
             None => format!("本地接口 HTTP {code}"),
         });
+    }
+    if v["ok"].as_bool() == Some(false) {
+        return Err(v["error"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| "本地接口未确认操作成功".into()));
     }
     Ok(v)
 }
@@ -399,6 +521,16 @@ mod tests {
             )
             .unwrap(),
             serde_json::json!({})
+        );
+        assert_eq!(
+            parse_reply(b"HTTP/1.1 200 OK\r\nContent-Length: 29\r\n\r\n{\"ok\":false,\"error\":\"denied\"}")
+                .unwrap_err(),
+            "denied"
+        );
+        assert_eq!(
+            parse_reply(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{}")
+                .unwrap_err(),
+            "会话请求被拒绝 (HTTP 403)"
         );
     }
 }

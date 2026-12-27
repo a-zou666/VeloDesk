@@ -37,24 +37,11 @@ static DWORD WINAPI control(DWORD code,DWORD eventType,void* data,void*){
     case SERVICE_CONTROL_SHUTDOWN:
       return SetEvent(stop_event.h)?NO_ERROR:GetLastError();
     case SERVICE_CONTROL_SESSIONCHANGE:{
-      DWORD retiring=0;
-      switch(eventType){
-        case WTS_CONSOLE_DISCONNECT:
-        case WTS_SESSION_LOGOFF:
-        case WTS_SESSION_LOGON:{
-          const auto* info=static_cast<const WTSSESSION_NOTIFICATION*>(data);
-          retiring=info && info->cbSize>=sizeof(*info) && valid_console_id(info->dwSessionId)
-            ?info->dwSessionId:MAXDWORD;
-          break;
-        }
-        case WTS_CONSOLE_CONNECT:
-        case WTS_SESSION_LOCK:
-        case WTS_SESSION_UNLOCK:
-          // A desktop switch alone must not interrupt an authorized host.
-          break;
-        default:return NO_ERROR;
-      }
-      session_changes.notify(retiring,GetTickCount64());
+      const auto change=session_change(eventType);
+      if(change==Change::ignore)return NO_ERROR;
+      const auto* info=static_cast<const WTSSESSION_NOTIFICATION*>(data);
+      const DWORD session=info && info->cbSize>=sizeof(*info)?info->dwSessionId:0;
+      session_changes.notify(session,GetTickCount64(),change);
       return SetEvent(session_event.h)?NO_ERROR:GetLastError();
     }
     case SERVICE_CONTROL_INTERROGATE:return NO_ERROR;
@@ -134,9 +121,9 @@ static Local management_security(const string& owner){
     canonical_sid(owner);
     dacl+=L"(A;;0x12008b;;;"+wstring(owner.begin(),owner.end())+L")";
   }else{
-    // Before first-time enrollment, allow the interactive console user to
+    // Before enrollment, allow interactive users (including local RDP logons) to
     // connect with client-only rights (no FILE_CREATE_PIPE_INSTANCE). Image
-    // path, console session, and owner-SID checks run on every request.
+    // path, exact session, and owner-SID checks run on every request.
     dacl+=L"(A;;0x12008b;;;IU)";
   }
   return descriptor(dacl+L"S:(ML;;NW;;;ME)");
@@ -325,9 +312,12 @@ static bool desktop_bridge(HANDLE process){
   return argc>1 && (wstring(argv[1])==L"--desktop" || wstring(argv[1])==L"-desktop");
 }
 static void desktop_processes(const Path& dir,bool signalOnly){
-  DWORD session=0;
-  check(ProcessIdToSessionId(GetCurrentProcessId(),&session),"installer session");
-  if(!valid_console_id(session))return; // Never target the session-zero agent.
+  if(!dir.is_absolute())fail("invalid desktop directory",ERROR_INVALID_PARAMETER);
+  if(!present(dir))return; // The per-user legacy installation is optional.
+  Handle self;
+  check(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&self.h),"installer identity");
+  const auto owner=user_sid(self.h);
+  const bool machine=same_path(dir,known_folder(FOLDERID_ProgramFiles)/L"RDPPlus");
   Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0));
   if(!snapshot)fail("snapshot desktop processes");
   PROCESSENTRY32W entry{sizeof(entry)};
@@ -335,17 +325,27 @@ static void desktop_processes(const Path& dir,bool signalOnly){
   check(Process32FirstW(snapshot.h,&entry),"list desktop processes");
   do{
     const bool tray=_wcsicmp(entry.szExeFile,L"RDPPlus.exe")==0;
-    if(!tray && (signalOnly || _wcsicmp(entry.szExeFile,L"rdpplus-signal.exe")!=0))continue;
-    DWORD other=0;
-    if(!ProcessIdToSessionId(entry.th32ProcessID,&other) || session!=other)continue;
-    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE|(signalOnly?0:PROCESS_TERMINATE),
-                               FALSE,entry.th32ProcessID));
+    const bool bridge=_wcsicmp(entry.szExeFile,L"rdpplus-signal.exe")==0;
+    const bool host=_wcsicmp(entry.szExeFile,L"rdpplus-host.exe")==0;
+    if(!tray && (signalOnly || (!bridge && !host)))continue;
+    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,entry.th32ProcessID));
     if(!process){
       if(GetLastError()==ERROR_INVALID_PARAMETER)continue;
       fail("open desktop process");
     }
     if(WaitForSingleObject(process.h,0)==WAIT_OBJECT_0 ||
-       !same_path(image_path(process.h),dir/entry.szExeFile) || (!tray && !desktop_bridge(process.h)))continue;
+       !same_path(image_path(process.h),dir/entry.szExeFile))continue;
+    // Match the install and the user across sessions. Never take over a
+    // service child, another user's desktop, or a non-desktop signal process.
+    Handle identity;
+    if(!OpenProcessToken(process.h,TOKEN_QUERY,&identity.h)){
+      const DWORD error=GetLastError();
+      if(WaitForSingleObject(process.h,0)==WAIT_OBJECT_0)continue;
+      fail("query desktop identity",error);
+    }
+    if(!valid_console_id(token_session(identity.h)) || user_sid(identity.h)!=owner)continue;
+    if(machine)trusted_client_image(process.h,dir);
+    if(bridge && !desktop_bridge(process.h))continue;
     children.push_back(std::move(process));
   }while(Process32NextW(snapshot.h,&entry));
   if(GetLastError()!=ERROR_NO_MORE_FILES)fail("enumerate desktop processes");
@@ -372,11 +372,17 @@ static void desktop_processes(const Path& dir,bool signalOnly){
     if(WaitForSingleObject(child.h,now>=deadline?0:DWORD(deadline-now))==WAIT_FAILED)fail("wait for desktop");
   }
   if(signalOnly)return;
-  // Both owner and bridge got the entire shared deadline before any kill.
+  // Keep the validated handle pinned until the last-resort kill. Request
+  // termination rights only for a surviving, validated desktop process.
   for(const auto& child:children){
     if(WaitForSingleObject(child.h,0)==WAIT_OBJECT_0)continue;
-    log_error("Desktop shutdown timed out, terminating PID "+std::to_string(GetProcessId(child.h)));
-    if(!TerminateProcess(child.h,ERROR_PROCESS_ABORTED) && WaitForSingleObject(child.h,0)!=WAIT_OBJECT_0)
+    const auto pid=GetProcessId(child.h);
+    Handle target(OpenProcess(PROCESS_TERMINATE,FALSE,pid));
+    const DWORD error=GetLastError();
+    if(WaitForSingleObject(child.h,0)==WAIT_OBJECT_0)continue;
+    if(!target)fail("open stuck desktop",error);
+    log_error("Desktop shutdown timed out, terminating PID "+std::to_string(pid));
+    if(!TerminateProcess(target.h,ERROR_PROCESS_ABORTED) && WaitForSingleObject(child.h,0)!=WAIT_OBJECT_0)
       fail("terminate stuck desktop");
     if(WaitForSingleObject(child.h,2000)!=WAIT_OBJECT_0)fail("desktop did not exit",ERROR_TIMEOUT);
   }
@@ -428,6 +434,54 @@ static void start_service(SC_HANDLE service){
   if(!StartServiceW(service,0,nullptr) && GetLastError()!=ERROR_SERVICE_ALREADY_RUNNING)fail("start helper");
   wait_service(service,SERVICE_RUNNING);
 }
+// Setup runs --stop and --install/--rollback in separate processes. Preserve
+// both SCM properties before temporarily disabling startup for file replacement.
+struct ServiceSnapshot {
+  DWORD startup;
+  bool running;
+  static ServiceSnapshot capture(SC_HANDLE service){
+    SERVICE_STATUS status{};
+    check(QueryServiceStatus(service,&status),"query helper before upgrade");
+    return {startup_type(service),status.dwCurrentState==SERVICE_RUNNING ||
+                                  status.dwCurrentState==SERVICE_START_PENDING};
+  }
+  void save() const{
+    State state;
+    state.prepare();
+    atomic_write(state.upgrade,std::to_string(startup)+(running?"1":"0"));
+  }
+  static ServiceSnapshot previous(SC_HANDLE service,DWORD startup){
+    State state;
+    if(!present(state.upgrade)){
+      // Direct installs (without Setup's --stop) still have live SCM state.
+      auto current=capture(service);
+      if(startup)current.startup=startup;
+      return current;
+    }
+    state.prepare();
+    const auto data=read_state(state.upgrade);
+    require(data.size()==2 && string("234").find(data[0])!=string::npos && (data[1]=='0' || data[1]=='1'));
+    const DWORD saved=data[0]-'0';
+    require(!startup || startup==saved);
+    return {saved,data[1]=='1'};
+  }
+  void restore(SC_HANDLE service) const{
+    if(!running){
+      stop_service(service);
+      set_start(service,startup);
+      return;
+    }
+    // A running service can have had startup disabled after it started.
+    set_start(service,startup==SERVICE_DISABLED?SERVICE_DEMAND_START:startup);
+    try{
+      start_service(service);
+    }catch(...){
+      if(startup==SERVICE_DISABLED)set_start(service,startup);
+      throw;
+    }
+    if(startup==SERVICE_DISABLED)set_start(service,startup);
+  }
+};
 static void rollback_install(DWORD previous){
   ServiceHandle scm(OpenSCManagerW(nullptr,nullptr,SC_MANAGER_CONNECT));
   if(!scm.h)fail("open rollback SCM");
@@ -441,19 +495,21 @@ static void rollback_install(DWORD previous){
     check(DeleteService(service.h),"roll back new helper");
     return;
   }
-  set_start(service.h,previous);
-  if(previous==SERVICE_AUTO_START)start_service(service.h);
+  ServiceSnapshot::previous(service.h,previous).restore(service.h);
+  State{}.clear_upgrade();
 }
 static void install(DWORD previous=0){
   const auto binary=L"\""+(installed_directory()/L"rdpplus-service.exe").wstring()+L"\"";
   ServiceHandle scm(OpenSCManagerW(nullptr,nullptr,SC_MANAGER_CONNECT|SC_MANAGER_CREATE_SERVICE));
   if(!scm.h)fail("open SCM");
   constexpr auto title=L"VeloDesk 无人值守服务";
+  ServiceSnapshot desired{SERVICE_AUTO_START,true};
   ServiceHandle service(CreateServiceW(scm.h,kHelperService,title,SERVICE_ALL_ACCESS,SERVICE_WIN32_OWN_PROCESS,
     SERVICE_DISABLED,SERVICE_ERROR_NORMAL,binary.c_str(),nullptr,nullptr,nullptr,L"LocalSystem",nullptr));
   if(!service.h && GetLastError()==ERROR_SERVICE_EXISTS){
     service.h=OpenServiceW(scm.h,kHelperService,SERVICE_ALL_ACCESS);
     if(!service.h)fail("open installed helper");
+    desired=ServiceSnapshot::previous(service.h,previous);
     stop_service(service.h);
     check(ChangeServiceConfigW(service.h,SERVICE_WIN32_OWN_PROCESS,SERVICE_DISABLED,SERVICE_ERROR_NORMAL,
           binary.c_str(),nullptr,nullptr,nullptr,L"LocalSystem",nullptr,title),"upgrade helper");
@@ -466,11 +522,8 @@ static void install(DWORD previous=0){
   check(ChangeServiceConfig2W(service.h,SERVICE_CONFIG_FAILURE_ACTIONS,&recovery),"set helper recovery");
   SERVICE_FAILURE_ACTIONS_FLAG failures{TRUE};
   check(ChangeServiceConfig2W(service.h,SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,&failures),"enable failure recovery");
-  // Fresh installs start automatically. Preserve deliberate manual/disabled
-  // policies from before Setup's --stop, not the temporary disabled value.
-  const DWORD startup=previous?previous:SERVICE_AUTO_START;
-  set_start(service.h,startup);
-  if(startup!=SERVICE_DISABLED)start_service(service.h);
+  desired.restore(service.h);
+  State{}.clear_upgrade();
 }
 // Only run in the uninstalling user's process, after SCM has acknowledged
 // agent.stop (including the agent's bounded /v1/unregister cleanup). The Go
@@ -668,6 +721,8 @@ static DWORD uninstall_enrollment(State& state){
     }
   }
   state.clear_authorization();
+  state.remove_quarantines();
+  state.clear_upgrade();
   return result;
 }
 static DWORD stop_or_uninstall(bool remove){
@@ -685,10 +740,11 @@ static DWORD stop_or_uninstall(bool remove){
   }
   ServiceHandle scm(OpenSCManagerW(nullptr,nullptr,SC_MANAGER_CONNECT));
   if(!scm.h)fail("open SCM");
-  ServiceHandle service(OpenServiceW(scm.h,kHelperService,SERVICE_STOP|SERVICE_QUERY_STATUS|
+  ServiceHandle service(OpenServiceW(scm.h,kHelperService,SERVICE_STOP|SERVICE_START|SERVICE_QUERY_STATUS|
                                      SERVICE_QUERY_CONFIG|SERVICE_CHANGE_CONFIG|(remove?DELETE:0)));
   if(!service.h && GetLastError()!=ERROR_SERVICE_DOES_NOT_EXIST)fail("open helper");
-  const auto previous=service.h?startup_type(service.h):0;
+  const auto previous=service.h?ServiceSnapshot::capture(service.h):ServiceSnapshot{0,false};
+  if(service.h && !remove)previous.save();
   try{
     if(service.h)stop_service(service.h);
     if(!remove)return ERROR_SUCCESS;
@@ -702,7 +758,10 @@ static DWORD stop_or_uninstall(bool remove){
       fail("remove helper");
     return result;
   }catch(...){
-    if(service.h)set_start(service.h,previous);
+    if(service.h){
+      previous.restore(service.h);
+      if(!remove)State{}.clear_upgrade();
+    }
     throw;
   }
 }
@@ -829,10 +888,10 @@ static void test_retirement(){
   changes.mediaSession=7;
   changes.notify(8,1000);
   require(WaitForSingleObject(child.h,0)==WAIT_TIMEOUT);
-  require(!changes.consume_retirement(7));
+  require(!changes.take_retirements().contains(7));
   changes.notify(7,1100);
   // No management poll, no agent stop file, and the job is still open.
-  require(WaitForSingleObject(child.h,1000)==WAIT_OBJECT_0 && changes.consume_retirement(7));
+  require(WaitForSingleObject(child.h,1000)==WAIT_OBJECT_0 && changes.take_retirements().contains(7));
   changes.unpublish(launch.group.h);
   std::cout<<"Media job retired directly from console notification\n";
 }
@@ -929,7 +988,9 @@ static void test_files(){
   fixture.quarantine_enrollment();
   require(fixture.recovery && !fixture.enabled() && !present(fixture.enrollment) &&
           !present(fixture.status) && read(fixture.quarantine)=="broken");
-  erase_file(fixture.quarantine);
+  fixture.archive_quarantine();
+  atomic_write(fixture.quarantine,"broken");
+  fixture.remove_quarantines();
   require(fs::remove(fixture.session) && fs::remove(fixture.root) && fs::remove(dir));
   std::cout<<"Status and log handles, hard link and junction rejection, enrollment quarantine passed\n";
 }
@@ -941,15 +1002,15 @@ static void test_sessions(){
     require(control(SERVICE_CONTROL_SESSIONCHANGE,event,&note,nullptr)==NO_ERROR);
     require(WaitForSingleObject(session_event.h,0)==WAIT_OBJECT_0);
   };
-  for(auto event:{WTS_SESSION_LOCK,WTS_SESSION_UNLOCK,WTS_CONSOLE_CONNECT}){
+  for(auto event:{WTS_SESSION_LOCK,WTS_SESSION_UNLOCK,WTS_CONSOLE_CONNECT,WTS_REMOTE_CONNECT,WTS_REMOTE_DISCONNECT}){
     send(event);
-    require(!session_changes.consume_retirement(7));
+    require(!session_changes.take_retirements().contains(7));
   }
   for(auto event:{WTS_CONSOLE_DISCONNECT,WTS_SESSION_LOGOFF,WTS_SESSION_LOGON}){
     send(event);send(WTS_CONSOLE_CONNECT);
-    require(session_changes.consume_retirement(7) && !session_changes.consume_retirement(7));
+    require(session_changes.take_retirements().contains(7) && session_changes.take_retirements().empty());
     send(event);
-    require(!session_changes.consume_retirement(8));
+    require(!session_changes.take_retirements().contains(8));
   }
   ConsoleChanges changes;
   changes.notify(0,1000);changes.notify(0,1600);
@@ -963,7 +1024,7 @@ static void test_sessions(){
   Backoff retry;
   for(int i=0;i<20;++i)retry.failed(1000);
   require(retry.due==31000);
-  std::cout<<"Six session events, debounce, invalid consoles and capped restart delay passed\n";
+  std::cout<<"Session events, debounce, invalid consoles and capped restart delay passed\n";
 }
 } // namespace supervisor
 

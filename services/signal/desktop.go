@@ -329,14 +329,22 @@ type desktopRequest struct {
 }
 
 func (d *desktopBridge) action(in desktopRequest) (any, error) {
-	if d.exiting && in.Action != "status" && in.Action != "tray-status" {
-		return nil, errors.New("RDPPlus 正在退出")
-	}
-	// Network actions must snapshot the bridge state before making any remote
-	// request.  handleAction already routes these here, while this guard keeps
-	// direct callers of action safe as well.
+	return d.handleAction(in)
+}
+
+func (d *desktopBridge) handleAction(in desktopRequest) (any, error) {
 	if isViewerNetworkAction(in.Action) {
 		return d.handleViewerNetworkAction(in)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.actionLocked(in)
+}
+
+// actionLocked requires d.mu. Viewer network requests are dispatched before locking.
+func (d *desktopBridge) actionLocked(in desktopRequest) (any, error) {
+	if d.exiting && in.Action != "status" && in.Action != "tray-status" {
+		return nil, errors.New("RDPPlus 正在退出")
 	}
 	if in.Action == "shutdown" {
 		d.exiting = true
@@ -768,55 +776,6 @@ func (d *desktopBridge) action(in desktopRequest) (any, error) {
 			return nil, errors.New("会话已关闭")
 		}
 		return d.viewerInfo(in.Handle, pair)
-	case "answer":
-		return viewerAnswer(d.viewers[in.Handle], d.sessions[in.Handle], in.Prefer)
-	case "offer", "disconnect", "reconnect":
-		pair := d.viewers[in.Handle]
-		if pair == nil {
-			return nil, errors.New("会话已关闭")
-		}
-		if in.Action == "disconnect" || in.Action == "reconnect" {
-			sessionID := d.sessions[in.Handle]
-			code, out := 204, ""
-			if sessionID != "" {
-				var e error
-				code, out, e = pair.request("DELETE", "/v1/session?id="+url.QueryEscape(sessionID), "")
-				if e != nil {
-					return nil, errors.New("信令连接失败")
-				}
-				if code == 409 {
-					code, out = 204, ""
-				}
-			}
-			if in.Action == "disconnect" {
-				pair.remote.client.CloseIdleConnections()
-				delete(d.viewers, in.Handle)
-				delete(d.sessions, in.Handle)
-			} else {
-				delete(d.sessions, in.Handle)
-			}
-			if code >= 400 {
-				return nil, fmt.Errorf("连接失败 (%d)，请确认电脑正在共享且没有其他连接", code)
-			}
-			return map[string]any{"status": code, "body": out}, nil
-		}
-		if d.sessions[in.Handle] != "" {
-			return nil, errors.New("已经发送连接请求")
-		}
-		code, out, e := pair.request("POST", "/v1/offer", in.SDP)
-		if e != nil {
-			return nil, errors.New("信令连接失败")
-		}
-		if code == 201 {
-			if !capabilityPattern.MatchString(out) {
-				return nil, errors.New("会话标识无效")
-			}
-			d.sessions[in.Handle] = out
-		}
-		if code >= 400 {
-			return nil, fmt.Errorf("连接失败 (%d)，请确认电脑正在共享且没有其他连接", code)
-		}
-		return map[string]any{"status": code, "body": out}, nil
 	case "qr":
 		if d.host == nil || d.host.exited() {
 			return nil, errors.New("请先允许连接")
@@ -1131,15 +1090,6 @@ func (d *desktopBridge) handleViewerNetworkAction(in desktopRequest) (any, error
 		return d.resumeConnect(in, pair, &pairSnapshot, session, remote, profilePath)
 	}
 	return nil, errors.New("未知操作")
-}
-
-func (d *desktopBridge) handleAction(in desktopRequest) (any, error) {
-	if isViewerNetworkAction(in.Action) {
-		return d.handleViewerNetworkAction(in)
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.action(in)
 }
 
 func (d *desktopBridge) newViewer(link string) (any, error) {

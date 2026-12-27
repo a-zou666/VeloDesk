@@ -21,34 +21,77 @@ internal class CameraUplink(
     var track: VideoTrack? = null; private set
     var frontFacing = true; private set
 
+    private fun disposeStartupResources() {
+        try {
+            capturer?.stopCapture()
+        } finally {
+            try {
+                capturer?.dispose()
+            } finally {
+                try {
+                    track?.dispose()
+                } finally {
+                    try {
+                        source?.dispose()
+                    } finally {
+                        try {
+                            helper?.dispose()
+                        } finally {
+                            capturer = null
+                            helper = null
+                            source = null
+                            track = null
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fun start(front: Boolean = true, onError: ((String) -> Unit)? = null): VideoTrack? {
         check(capturer == null)
-        val enumerator = Camera2Enumerator(context)
-        val names = enumerator.deviceNames
-        if (names.isEmpty()) return null
-        val chosen = names.firstOrNull { if (front) enumerator.isFrontFacing(it) else enumerator.isBackFacing(it) }
-            ?: names.first()
-        frontFacing = enumerator.isFrontFacing(chosen)
-        val events = object : CameraVideoCapturer.CameraEventsHandler {
-            override fun onCameraError(errorDescription: String?) { onError?.invoke(errorDescription ?: "error") }
-            override fun onCameraDisconnected() { onError?.invoke("disconnected") }
-            override fun onCameraFreezed(errorDescription: String?) {}
-            override fun onCameraOpening(cameraName: String?) {}
-            override fun onFirstFrameAvailable() {}
-            override fun onCameraClosed() {}
+        try {
+            val enumerator = Camera2Enumerator(context)
+            val names = enumerator.deviceNames
+            if (names.isEmpty()) return null
+            val chosen = names.firstOrNull { if (front) enumerator.isFrontFacing(it) else enumerator.isBackFacing(it) }
+                ?: names.first()
+            val events = object : CameraVideoCapturer.CameraEventsHandler {
+                override fun onCameraError(errorDescription: String?) { onError?.invoke(errorDescription ?: "error") }
+                override fun onCameraDisconnected() { onError?.invoke("disconnected") }
+                override fun onCameraFreezed(errorDescription: String?) {}
+                override fun onCameraOpening(cameraName: String?) {}
+                override fun onFirstFrameAvailable() {}
+                override fun onCameraClosed() {}
+            }
+            val cap = enumerator.createCapturer(chosen, events) ?: return null
+            // Assign ownership as each resource is created so partial startup can roll back.
+            capturer = cap
+            val texHelper = SurfaceTextureHelper.create("RdptCam", egl)
+            if (texHelper == null) {
+                disposeStartupResources()
+                onError?.invoke("camera_helper_unavailable")
+                return null
+            }
+            helper = texHelper
+            val src = factory.createVideoSource(cap.isScreencast)
+            source = src
+            cap.initialize(texHelper, context.applicationContext, src.capturerObserver)
+            cap.startCapture(1280, 720, 30)
+            val vt = factory.createVideoTrack("tablet-cam", src)
+            if (vt == null) {
+                disposeStartupResources()
+                onError?.invoke("camera_track_unavailable")
+                return null
+            }
+            track = vt
+            frontFacing = enumerator.isFrontFacing(chosen)
+            return vt
+        } catch (error: Exception) {
+            disposeStartupResources()
+            onError?.invoke(error.message ?: "camera_start_failed")
+            return null
         }
-        val cap = enumerator.createCapturer(chosen, events) ?: return null
-        // Assign ownership as we go so even partial startup is released on the worker.
-        capturer = cap
-        val texHelper = SurfaceTextureHelper.create("RdptCam", egl) ?: return null
-        helper = texHelper
-        val src = factory.createVideoSource(cap.isScreencast)
-        source = src
-        cap.initialize(texHelper, context.applicationContext, src.capturerObserver)
-        cap.startCapture(1280, 720, 30)
-        val vt = factory.createVideoTrack("tablet-cam", src)
-        track = vt
-        return vt
     }
 
     fun switchCamera(onDone: ((Boolean) -> Unit)? = null, onError: ((String) -> Unit)? = null): Boolean {
@@ -68,10 +111,6 @@ internal class CameraUplink(
     /** Called once, after the sender is detached and ownership has moved off main. */
     fun stop() {
         check(android.os.Looper.myLooper() !== android.os.Looper.getMainLooper())
-        capturer?.stopCapture()
-        capturer?.dispose()
-        track?.dispose()
-        source?.dispose()
-        helper?.dispose()
+        disposeStartupResources()
     }
 }

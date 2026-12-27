@@ -226,6 +226,42 @@ pub struct Stats {
     pub generation: u64,
     pub idle_revision: u64,
 }
+#[derive(Clone, Debug)]
+pub struct LifecycleSnapshot {
+    pub state_code: u32,
+    pub phase: String,
+    pub status: String,
+    pub last_error: String,
+    pub reconnect_attempts: usize,
+    pub generation: u64,
+    pub metadata: Value,
+    pub timeline: Vec<String>,
+}
+impl LifecycleSnapshot {
+    fn phase_for(state_code: u32) -> &'static str {
+        match state_code {
+            0 => "connecting",
+            1 => "connected",
+            2 => "reconnecting",
+            3 => "failed",
+            _ => "ended",
+        }
+    }
+    fn new(state_code: u32, status: String, metadata: Value, generation: u64) -> Self {
+        let phase = Self::phase_for(state_code).to_owned();
+        let last_error = (state_code == 3).then(|| status.clone()).unwrap_or_default();
+        Self {
+            state_code,
+            phase,
+            status,
+            last_error,
+            reconnect_attempts: 0,
+            generation,
+            metadata,
+            timeline: Vec::new(),
+        }
+    }
+}
 type FrameWake = Arc<dyn Fn() + Send + Sync>;
 pub struct Shared {
     diagnostics_upload: crate::diagnostics::Upload,
@@ -237,6 +273,8 @@ pub struct Shared {
     pub state: Mutex<Option<(u32, String)>>,
     pub stream: Mutex<Option<(String, String)>>,
     pub stats: Mutex<Option<Stats>>,
+    pub lifecycle: Mutex<Option<LifecycleSnapshot>>,
+    pub last_diagnostics: Mutex<Option<String>>,
     pub stats_dirty: std::sync::atomic::AtomicBool,
     pub wire: Mutex<Vec<Vec<u8>>>,
     pub clipboard: Mutex<Option<String>>,
@@ -259,6 +297,52 @@ impl Shared {
         self.stats.lock().expect("stats mutex").take();
         self.wire.lock().expect("wire mutex").clear();
         self.clipboard.lock().expect("clipboard mutex").take();
+    }
+
+    pub fn update_lifecycle(
+        &self,
+        state_code: u32,
+        status: impl Into<String>,
+        last_error: impl Into<String>,
+        reconnect_attempts: usize,
+        metadata: Value,
+    ) {
+        let status = status.into();
+        let last_error = last_error.into();
+        let generation = self.generation();
+        let mut slot = self.lifecycle.lock().expect("lifecycle mutex");
+        let snapshot = slot.get_or_insert_with(|| {
+            LifecycleSnapshot::new(state_code, status.clone(), metadata.clone(), generation)
+        });
+        let changed = snapshot.state_code != state_code
+            || snapshot.status != status
+            || snapshot.last_error != last_error
+            || snapshot.reconnect_attempts != reconnect_attempts
+            || snapshot.generation != generation;
+        snapshot.state_code = state_code;
+        snapshot.phase = LifecycleSnapshot::phase_for(state_code).to_owned();
+        snapshot.status = status.clone();
+        snapshot.last_error = last_error;
+        snapshot.reconnect_attempts = reconnect_attempts;
+        snapshot.generation = generation;
+        if !metadata.is_null() && metadata != serde_json::json!({}) {
+            snapshot.metadata = metadata;
+        }
+        if changed {
+            snapshot.timeline.push(format!(
+                "state_code={state_code} phase={} status={status}",
+                snapshot.phase
+            ));
+            if snapshot.timeline.len() > 64 {
+                snapshot.timeline.remove(0);
+            }
+        }
+    }
+
+    pub fn record_failure(&self, reason: impl Into<String>) {
+        let reason = reason.into();
+        *self.last_diagnostics.lock().expect("last diagnostics mutex") = Some(reason.clone());
+        self.update_lifecycle(3, reason.clone(), reason, 0, serde_json::json!({}));
     }
 
     pub fn set_frame_wake(&self, f: impl Fn() + Send + Sync + 'static) {
@@ -289,17 +373,22 @@ unsafe extern "C" fn on_stream(u: *mut c_void, generation: u64, quality: Bytes, 
 }
 unsafe extern "C" fn on_state(u: *mut c_void, s: u32, e: Bytes) {
     let owner = unsafe { shared(u) };
+    let data = unsafe { e.owned() };
+    let value = String::from_utf8_lossy(&data).into_owned();
+    // Persist the terminal state before any live transport state is cleared.
+    // The last media sample remains available for post-failure diagnostics.
+    owner.update_lifecycle(s, value.clone(), (s == 3).then_some(value.clone()).unwrap_or_default(), 0, serde_json::json!({}));
+    if !value.is_empty() {
+        *owner.last_diagnostics.lock().expect("last diagnostics mutex") = Some(value.clone());
+    }
     if s == 3 || s == 4 {
         owner.frame.lock().expect("frame mutex").take();
         owner.clear_frame_wake_pending();
-        owner.stats.lock().expect("stats mutex").take();
         owner.clipboard.lock().expect("clipboard mutex").take();
         owner.wire.lock().expect("wire mutex").clear();
     }
     owner.diagnostics_upload.record(format!("VIEWER_STATE state={s}"), true);
-    let data = unsafe { e.owned() };
-    let value = String::from_utf8(data).unwrap_or_else(|_| "core 返回无效错误文本".into());
-    *unsafe { shared(u) }.state.lock().expect("state mutex") = Some((s, value));
+    *owner.state.lock().expect("state mutex") = Some((s, value));
 }
 unsafe extern "C" fn on_signal(u: *mut c_void, r: *const Signal) {
     let r = unsafe { &*r };
@@ -307,6 +396,14 @@ unsafe extern "C" fn on_signal(u: *mut c_void, r: *const Signal) {
     if s.signals.send((r.id, unsafe { r.action.owned() })).is_err() {
         *s.state.lock().expect("state mutex") = Some((3, "信令线程已退出".into()));
     }
+}
+fn bridge_error_status(error: &str) -> u32 {
+    error
+        .rsplit_once("HTTP ")
+        .and_then(|(_, code)| code.trim_end_matches(')').parse::<u16>().ok())
+        .filter(|code| (100..=599).contains(code))
+        .map(u32::from)
+        .unwrap_or(500)
 }
 unsafe extern "C" fn on_frame(u: *mut c_void, f: *mut c_void) {
     unsafe { rpv_frame_retain(f) };
@@ -382,8 +479,7 @@ unsafe extern "C" fn on_stats(u: *mut c_void, b: *const CStats) {
     let b = unsafe { &*b };
     let s = unsafe { shared(u) };
     if b.generation != s.generation() { return; }
-    let diagnostics =
-        String::from_utf8(unsafe { b.diagnostics.owned() }).expect("core UTF-8 diagnostics");
+    let diagnostics = String::from_utf8_lossy(&unsafe { b.diagnostics.owned() }).into_owned();
     s.diagnostics_upload.record(format!(
         "VIEWER_MEDIA_SAMPLE rtt_ms={} fps={} mbps={} jitter_ms={} decode_ms={} input_ms={} lost={} packets={} dropped={} received={} presented={} width={} height={} path={} {}",
         crate::diagnostics::metric(b.rtt), crate::diagnostics::metric(b.fps), crate::diagnostics::metric(b.mbps),
@@ -391,7 +487,8 @@ unsafe extern "C" fn on_stats(u: *mut c_void, b: *const CStats) {
         b.lost,b.packets,b.dropped,b.received,b.presented,b.width,b.height,if b.relayed!=0 {"relay"} else {"unknown"},
         audio_metrics(&diagnostics)
     ), false);
-    let path = String::from_utf8(unsafe { b.path.owned() }).expect("core UTF-8 path");
+    let path = String::from_utf8_lossy(&unsafe { b.path.owned() }).into_owned();
+    *s.last_diagnostics.lock().expect("last diagnostics mutex") = Some(diagnostics.clone());
     if s.commands.send(Command::Diagnostic(diagnostics.clone())).is_err() {
         eprintln!("session diagnostic writer has ended");
     }
@@ -479,6 +576,8 @@ impl Manager {
             state: Mutex::new(None),
             stream: Mutex::new(None),
             stats: Mutex::new(None),
+            lifecycle: Mutex::new(None),
+            last_diagnostics: Mutex::new(None),
             stats_dirty: std::sync::atomic::AtomicBool::new(false),
             wire: Mutex::new(Vec::new()),
             clipboard: Mutex::new(None),
@@ -486,6 +585,13 @@ impl Manager {
             commands: tx.clone(),
             ui_dropped: std::sync::atomic::AtomicU64::new(0),
         });
+        shared.update_lifecycle(
+            0,
+            "正在连接…",
+            "",
+            0,
+            serde_json::json!({"view_only": view_only, "audio_enabled": audio_enabled}),
+        );
         let owner_shared = shared.clone();
         let reply_tx = tx.clone();
         let bridge = admission.bridge.clone();
@@ -502,6 +608,7 @@ impl Manager {
             let (width, height, dpi) = match dimensions {
                 Ok(size) => size,
                 Err(reason) => {
+                    owner_shared.record_failure(reason.clone());
                     *owner_shared.state.lock().expect("state mutex") = Some((3, reason));
                     return;
                 }
@@ -513,7 +620,9 @@ impl Manager {
             let mut diagnostics_file = match std::fs::OpenOptions::new().create_new(true).write(true).open(&log_path) {
                 Ok(file) => file,
                 Err(e) => {
-                    *owner_shared.state.lock().expect("state mutex")=Some((3,format!("诊断日志创建失败：{e}")));
+                    let reason = format!("诊断日志创建失败：{e}");
+                    owner_shared.record_failure(reason.clone());
+                    *owner_shared.state.lock().expect("state mutex")=Some((3,reason));
                     return;
                 }
             };
@@ -542,11 +651,13 @@ impl Manager {
             let mut session = std::ptr::null_mut();
             let result = unsafe { rpv_create(&c, &mut session) };
             if result != 0 {
+                let reason = format!("viewer 初始化失败（{result}）");
                 let mut state = owner_shared.state.lock().expect("state mutex");
                 if !matches!(&*state, Some((3, reason)) if !reason.is_empty()) {
-                    *state = Some((3, format!("viewer 初始化失败（{result}）")));
+                    *state = Some((3, reason.clone()));
                 }
                 drop(state);
+                owner_shared.record_failure(reason);
                 diagnostics_upload.finish();
                 return;
             }
@@ -572,7 +683,7 @@ impl Manager {
                     let (status, body) = match result {
                         Ok(v) => (200, serde_json::to_vec(&v).expect("bridge JSON")),
                         Err(e) => (
-                            500,
+                            bridge_error_status(&e),
                             serde_json::to_vec(&serde_json::json!({"error":e}))
                                 .expect("error JSON"),
                         ),
@@ -582,8 +693,11 @@ impl Manager {
                     }
                 }
             });
-            unsafe {
-                rpv_start(session);
+            let start_result = unsafe { rpv_start(session) };
+            if start_result != 0 {
+                let reason = format!("viewer 启动失败（{start_result}）");
+                owner_shared.record_failure(reason.clone());
+                *owner_shared.state.lock().expect("state mutex") = Some((3, reason));
             }
             while let Ok(cmd) = rx.recv() {
                 let code = unsafe {
@@ -625,8 +739,9 @@ impl Manager {
                     }
                 };
                 if code != 0 {
-                    *owner_shared.state.lock().expect("state mutex") =
-                        Some((3, format!("viewer 操作失败（{code}）")));
+                    let reason = format!("viewer 操作失败（{code}）");
+                    owner_shared.record_failure(reason.clone());
+                    *owner_shared.state.lock().expect("state mutex") = Some((3, reason));
                 }
             }
             unsafe {
@@ -686,6 +801,13 @@ mod tests {
         let unknown = "audio_packets_received=- audio_samples_received=- audio_energy=- audio_playout=-";
         assert_eq!(audio_metrics(""), unknown);
         assert_eq!(audio_metrics("audio_packets_received=bad audio_samples_received=-1 audio_energy=NaN audio_playout=2"), unknown);
+    }
+
+    #[test]
+    fn bridge_status_is_preserved_for_signal_replies() {
+        assert_eq!(bridge_error_status("会话请求被拒绝 (HTTP 401)"), 401);
+        assert_eq!(bridge_error_status("会话请求被拒绝 (HTTP 403)"), 403);
+        assert_eq!(bridge_error_status("网络不可用：连接重置"), 500);
     }
 
     #[test]

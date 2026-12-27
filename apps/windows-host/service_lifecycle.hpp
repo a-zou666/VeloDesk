@@ -2,6 +2,7 @@
 #include "service_state.hpp"
 #include <atomic>
 #include <mutex>
+#include <set>
 #include <wtsapi32.h>
 #include "system_relay.hpp"
 
@@ -31,58 +32,150 @@ inline DWORD token_session(HANDLE token){
   return session;
 }
 
-inline DWORD authorized_console(const string& ownerSid,bool allowPreLogin){
-  const DWORD id=WTSGetActiveConsoleSessionId();
-  if(!valid_console_id(id))return 0;
+enum class Station { unknown,console,rdp };
+struct Session {
+  DWORD id=0;
+  WTS_CONNECTSTATE_CLASS state=WTSDown;
+  Station station=Station::unknown;
+  string sid;
+  bool empty=false;
+  constexpr bool owned_by(const string& owner) const{
+    return valid_console_id(id) && !owner.empty() && sid==owner;
+  }
+  constexpr bool connected_console() const{
+    return valid_console_id(id) && station==Station::console && (state==WTSActive || state==WTSConnected);
+  }
+};
+
+inline bool console_station(DWORD id){
+  LPWSTR name=nullptr;
+  DWORD bytes=0;
+  if(!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE,id,WTSWinStationName,&name,&bytes))return false;
+  std::unique_ptr<void,decltype(&WTSFreeMemory)> release(name,WTSFreeMemory);
+  return name && bytes>=sizeof(L"console") && _wcsnicmp(name,L"console",8)==0;
+}
+
+inline Session inspect_session(DWORD id){
+  Session result;
+  if(!valid_console_id(id))return result;
+  result.id=id;
+  const auto state=session_field<WTS_CONNECTSTATE_CLASS>(id,WTSConnectState);
+  if(!state)return result;
+  result.state=*state;
+  if(console_station(id))result.station=Station::console;
+  else if(rdp_session(id))result.station=Station::rdp;
   Handle user;
-  if(WTSQueryUserToken(id,&user.h))
-    return token_session(user.h)==id && user_sid(user.h)==ownerSid && WTSGetActiveConsoleSessionId()==id?id:0;
-  // Treat an unavailable WTS service or a user switch as unknown, never as
-  // pre-login. Only Winlogon without an associated user is eligible here.
-  if(!allowPreLogin || GetLastError()!=ERROR_NO_TOKEN)return 0;
-  wchar_t* state=nullptr;DWORD size=0;
-  if(!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE,id,WTSConnectState,&state,&size))return 0;
-  auto connection=reinterpret_cast<WTS_CONNECTSTATE_CLASS*>(state);
-  bool connected=connection && size>=sizeof(*connection) && (*connection==WTSActive || *connection==WTSConnected);
-  WTSFreeMemory(state);
-  if(!connected)return 0;
-  wchar_t* name=nullptr;
-  if(!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE,id,WTSUserName,&name,&size))return 0;
-  bool empty=name && size>=sizeof(wchar_t) && !name[0];
-  WTSFreeMemory(name);
-  return empty && WTSGetActiveConsoleSessionId()==id?id:0;
+  if(WTSQueryUserToken(id,&user.h)){
+    if(token_session(user.h)==id)result.sid=user_sid(user.h);
+  }else if(GetLastError()==ERROR_NO_TOKEN && result.connected_console()){
+    // A failed query or a user switch must never look like empty Winlogon.
+    result.empty=session_field<wchar_t>(id,WTSUserName)==L'\0';
+  }
+  return result;
+}
+
+// Attended launches and enrollment are tied to the pipe client's exact
+// session. Only an already running host may wait in disconnected RDP.
+inline constexpr DWORD interactive_session(const Session& session,const string& owner,DWORD physical,bool keep=false){
+  if(!session.owned_by(owner))return 0;
+  if(session.station==Station::rdp)
+    return session.state==WTSActive || (keep && session.state==WTSDisconnected)?session.id:0;
+  return session.station==Station::console && session.id==physical && session.state==WTSActive?session.id:0;
+}
+inline DWORD authorized_session(DWORD id,const string& owner,bool keep=false){
+  const auto session=inspect_session(id);
+  const auto physical=session.station==Station::console?stable_console_session():0;
+  return interactive_session(session,owner,physical,keep);
+}
+
+inline constexpr DWORD select_unattended_target(const string& owner,const Session& physical,
+                                     const std::vector<Session>& remotes,bool allowPreLogin){
+  if(physical.station==Station::console && physical.state==WTSActive && physical.owned_by(owner))
+    return physical.id;
+  // Prefer active RDP, breaking ties deterministically across WTS enumerations.
+  for(auto state:{WTSActive,WTSDisconnected}){
+    DWORD best=0;
+    for(const auto& session:remotes){
+      if(session.station==Station::rdp && session.state==state && session.id!=physical.id &&
+         session.owned_by(owner) && (!best || session.id<best))best=session.id;
+    }
+    if(best)return best;
+  }
+  return allowPreLogin && physical.connected_console() && physical.empty && physical.sid.empty()?physical.id:0;
+}
+inline DWORD unattended_target(const string& owner,bool allowPreLogin){
+  const DWORD id=stable_console_session();
+  const auto physical=inspect_session(id);
+  std::vector<Session> remotes;
+  if(!select_unattended_target(owner,physical,remotes,false)){
+    WTS_SESSION_INFOW* sessions=nullptr;
+    DWORD count=0;
+    if(!WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE,0,1,&sessions,&count))return 0;
+    std::unique_ptr<void,decltype(&WTSFreeMemory)> release(sessions,WTSFreeMemory);
+    for(DWORD i=0;i<count;++i){
+      const auto& session=sessions[i];
+      if(session.SessionId==id || !valid_console_id(session.SessionId) ||
+         (session.State!=WTSActive && session.State!=WTSDisconnected))continue;
+      remotes.push_back(inspect_session(session.SessionId));
+    }
+  }
+  const auto target=select_unattended_target(owner,physical,remotes,allowPreLogin);
+  return id==stable_console_session()?target:0;
+}
+
+enum class Change { ignore,refresh,pending_disconnect,retire };
+inline constexpr Change session_change(DWORD event){
+  switch(event){
+    case WTS_REMOTE_DISCONNECT:return Change::pending_disconnect;
+    case WTS_CONSOLE_DISCONNECT:
+    case WTS_SESSION_LOGOFF:
+    case WTS_SESSION_LOGON:return Change::retire;
+    case WTS_REMOTE_CONNECT:
+    case WTS_CONSOLE_CONNECT:
+    case WTS_SESSION_LOCK:
+    case WTS_SESSION_UNLOCK:return Change::refresh;
+    default:return Change::ignore;
+  }
 }
 
 // Serialize publication and retirement with ResumeThread. SCM can revoke
 // media even while the supervisor is waiting for the agent or doing disk I/O.
-// The supervisor alone owns/closes the job and reaps the process.
 struct ConsoleChanges {
   std::mutex guard;
   HANDLE mediaJob=nullptr;
   DWORD mediaSession=0;
   std::atomic<ULONGLONG> settleUntil{0};
-  std::atomic<DWORD> retired{0};
-  void notify(DWORD retiring,ULONGLONG now){
+  std::set<DWORD> retired;
+  DWORD disconnectSession=0;
+  ULONGLONG disconnectUntil=0;
+  void notify(DWORD session,ULONGLONG now,Change change=Change::retire){
     std::lock_guard lock(guard);
     settleUntil.store(now+750);
-    if(!retiring)return;
-    DWORD previous=0;
-    if(!retired.compare_exchange_strong(previous,retiring) && previous!=retiring)
-      retired.store(MAXDWORD); // Multiple sessions changed before the next poll.
-    if(mediaJob && (retired.load()==MAXDWORD || retiring==mediaSession)){
+    if(!valid_console_id(session))return;
+    if(change==Change::pending_disconnect && session==mediaSession){
+      disconnectSession=session;
+      disconnectUntil=now+3000;
+    }
+    if(change!=Change::retire)return;
+    retired.insert(session);
+    if(mediaJob && session==mediaSession){
       if(!TerminateJobObject(mediaJob,ERROR_ACCESS_DENIED))
         log_error("Immediate media retirement failed: "+std::to_string(GetLastError()));
     }
   }
+  bool pending_disconnect(DWORD session,ULONGLONG now){
+    std::lock_guard lock(guard);
+    return session && disconnectSession==session && now<disconnectUntil && !retired.count(session);
+  }
   void unpublish(HANDLE job){
     std::lock_guard lock(guard);
-    if(mediaJob==job){mediaJob=nullptr;mediaSession=0;}
+    if(mediaJob==job){mediaJob=nullptr;mediaSession=disconnectSession=0;}
   }
-  bool consume_retirement(DWORD session){
-    const DWORD id=retired.exchange(0);
-    return valid_console_id(session) && (id==session || id==MAXDWORD);
+  std::set<DWORD> take_retirements(){
+    std::lock_guard lock(guard);
+    return std::exchange(retired,{});
   }
-  bool settled(ULONGLONG now) const{return now>=settleUntil.load() && !retired.load();}
+  bool settled(ULONGLONG now) const{return now>=settleUntil.load();}
 };
 
 struct ConsoleTarget {
@@ -91,7 +184,8 @@ struct ConsoleTarget {
   bool allowPreLogin;
   ConsoleChanges& changes;
   bool current() const{
-    return valid_console_id(id) && authorized_console(owner,allowPreLogin)==id && changes.settled(GetTickCount64());
+    if(!valid_console_id(id) || !changes.settled(GetTickCount64()))return false;
+    return (allowPreLogin?unattended_target(owner,true):authorized_session(id,owner))==id;
   }
 };
 
@@ -185,13 +279,12 @@ struct Child {
       DWORD actual=0;
       check(ProcessIdToSessionId(pi.dwProcessId,&actual),"verify suspended host session");
       if(!valid_console_id(actual) || actual!=console->id)fail("host in wrong session",ERROR_ACCESS_DENIED);
-      if(!console->current())return false;
     }
     std::unique_lock<std::mutex> lock;
     if(console){
       lock=std::unique_lock(console->changes.guard);
-      if(!console->changes.settled(GetTickCount64()) || WTSGetActiveConsoleSessionId()!=console->id)return false;
       if(console->changes.mediaJob)fail("another media job is active",ERROR_BUSY);
+      if(!console->current())return false;
     }
     const DWORD suspended=ResumeThread(thread.h);
     if(suspended==DWORD(-1))fail("resume child");
@@ -199,6 +292,7 @@ struct Child {
     job=std::move(launch.group);process=std::move(child);session=console?console->id:0;started=GetTickCount64();
     if(console){
       notifications=&console->changes;
+      notifications->retired.erase(session); // Earlier notifications predate this validated launch.
       notifications->mediaJob=job.h;
       notifications->mediaSession=session;
     }
@@ -236,25 +330,78 @@ struct Child {
 };
 
 enum class CallerImage { unknown,management,wrapper };
-struct Caller {
+struct CallerIdentity {
   string sid;
   bool admin=false;
   CallerImage image=CallerImage::unknown;
-  DWORD session=0,pid=0;
+  DWORD session=0;
+};
+struct Caller : CallerIdentity {
+  DWORD pid=0;
   Handle process;
 };
 
-// Pure policy seams used by the lifecycle regression tests. The caller's
-// session is compared with the already-validated console session supplied by
-// authorized_console, so tests do not need to impersonate a pipe client.
-inline bool first_time_enrollment_allowed(const Caller& caller,const Enrollment& next,bool recovery,DWORD console){
-  return !caller.admin && !recovery && next.ownerSid==caller.sid && valid_console_id(caller.session) &&
-    console==caller.session;
+inline constexpr bool can_enroll(const CallerIdentity& caller,const Enrollment* current,bool recovery,DWORD interactive){
+  return caller.image==CallerImage::management && (caller.admin ||
+    (!recovery && valid_console_id(caller.session) && interactive==caller.session &&
+     (!current || current->ownerSid==caller.sid)));
 }
-inline bool attended_must_suspend_unattended(bool enabled,bool agentRunning,bool hostRunning){
+inline constexpr bool first_time_enrollment_allowed(const CallerIdentity& caller,const Enrollment& next,bool recovery,DWORD interactive){
+  return !caller.admin && next.ownerSid==caller.sid && can_enroll(caller,nullptr,recovery,interactive);
+}
+inline constexpr bool enrollment_successor(const Enrollment& current,const Enrollment& next){
+  return current.ownerSid==next.ownerSid && current.device==next.device && current.server==next.server &&
+         current.pin==next.pin && next.revision>current.revision;
+}
+
+inline constexpr bool reattach_authorized(const CallerIdentity& caller,const Session& source,const Enrollment* enrolled,
+                                const string& attendedOwner,DWORD attendedSession){
+  if(caller.image!=CallerImage::wrapper || caller.session!=source.id ||
+     !valid_console_id(source.id) || source.sid.empty())return false;
+  const bool owner=enrolled && source.owned_by(enrolled->ownerSid);
+  if(caller.sid=="S-1-5-18")
+    return owner || (source.id==attendedSession && source.owned_by(attendedOwner));
+  return source.owned_by(caller.sid) && (!enrolled || owner);
+}
+
+inline string connect_console(const Caller& caller,const Enrollment* enrolled,
+                              const string& attendedOwner,DWORD attendedSession){
+  const DWORD source=caller.session; // Authenticated GetNamedPipeClientSessionId, never request data.
+  const auto before=inspect_session(source);
+  if(before.state==WTSActive)return R"({"error":"rdp_active"})";
+  if(before.state!=WTSDisconnected)return R"({"error":"reattach_failed"})";
+  if(!reattach_authorized(caller,before,enrolled,attendedOwner,attendedSession))
+    return R"({"error":"owner_mismatch"})";
+
+  const DWORD target=stable_console_session();
+  if(!valid_console_id(target) || source==target)return R"({"error":"reattach_failed"})";
+  const auto physical=inspect_session(target);
+  if(!physical.sid.empty() && physical.sid!=before.sid)return R"({"error":"console_busy"})";
+  if(!physical.connected_console() || (!physical.empty && !physical.owned_by(before.sid)))
+    return R"({"error":"reattach_failed"})";
+  const auto confirmed=inspect_session(source);
+  if(confirmed.state==WTSActive)return R"({"error":"rdp_active"})";
+  if(confirmed.sid!=before.sid)return R"({"error":"owner_mismatch"})";
+  if(confirmed.state!=WTSDisconnected || WTSGetActiveConsoleSessionId()!=target)
+    return R"({"error":"reattach_failed"})";
+
+  wchar_t emptyBuf[]=L"";
+  if(!WTSConnectSessionW(source,target,emptyBuf,FALSE))return R"({"error":"reattach_failed"})";
+  const auto deadline=GetTickCount64()+2500;
+  for(;;){
+    const auto after=inspect_session(source);
+    if(!after.sid.empty() && after.sid!=before.sid)return R"({"error":"owner_mismatch"})";
+    if(after.state==WTSActive && after.station==Station::console && after.sid==before.sid &&
+       WTSGetActiveConsoleSessionId()==source)return R"({"ok":true})";
+    const auto now=GetTickCount64();
+    if(now>=deadline)return R"({"error":"reattach_failed"})";
+    Sleep(DWORD(std::min<ULONGLONG>(50,deadline-now)));
+  }
+}
+inline constexpr bool attended_must_suspend_unattended(bool enabled,bool agentRunning,bool hostRunning){
   return enabled||agentRunning||hostRunning;
 }
-inline bool unattended_restore_ready(bool enabled,bool wrapperRunning,bool agentRunning,bool hostRunning){
+inline constexpr bool unattended_restore_ready(bool enabled,bool wrapperRunning,bool agentRunning,bool hostRunning){
   return enabled&&!wrapperRunning&&!agentRunning&&!hostRunning;
 }
 
@@ -369,25 +516,29 @@ struct Supervisor {
       }
     }
     result+=ready?",\"unattendedReady\":true":",\"unattendedReady\":false";
-    const bool interactive=caller && caller->image==CallerImage::management && valid_console_id(caller->session) &&
-      authorized_console(caller->sid,false)==caller->session;
-    const bool canEnroll=caller && caller->image==CallerImage::management &&
-      (caller->admin || (!state.record && interactive));
+    const bool canEnroll=caller && can_enroll(*caller,state.record?&*state.record:nullptr,state.recovery,
+      caller->admin || state.recovery?0:authorized_session(caller->session,caller->sid));
     return result+",\"hostPhase\":"+quote(phase)+",\"canEnroll\":"+(canEnroll?"true":"false")+"}";
   }
   string manage(Caller& caller,const Value& request){
     const string action=request.at("action").str();
+    if(action=="reattach-console"){
+      require(request.members.size()==1);
+      if(caller.image!=CallerImage::wrapper)return R"({"error":"denied"})";
+      if(state.recovery)return R"({"error":"recovery_required"})";
+      return connect_console(caller,state.record?&*state.record:nullptr,attendedOwner,attendedSession);
+    }
     if(caller.image==CallerImage::wrapper)return attended(caller,request,action);
     if(caller.image!=CallerImage::management)return "{\"error\":\"denied\"}";
     if(action=="status")return status(&caller);
     if(action=="enable" && request.members.size()!=1){
       Enrollment next=Enrollment::decode(request,false,caller.sid);
-      const bool interactive_first=!state.record && first_time_enrollment_allowed(
-        caller,next,false,authorized_console(caller.sid,false));
-      if(!caller.admin && !interactive_first)return "{\"error\":\"elevation_required\"}";
-      if(next.ownerSid!=caller.sid && !authorized_console(next.ownerSid,false))return "{\"error\":\"owner\"}";
-      if(state.record && (state.record->ownerSid!=next.ownerSid || state.record->device!=next.device ||
-         state.record->server!=next.server || state.record->pin!=next.pin || next.revision<=state.record->revision))
+      const DWORD interactive=authorized_session(caller.session,caller.sid);
+      const bool allowed=state.record?can_enroll(caller,&*state.record,state.recovery,interactive):
+        first_time_enrollment_allowed(caller,next,state.recovery,interactive);
+      if(!caller.admin && !allowed)return "{\"error\":\"elevation_required\"}";
+      if(next.ownerSid!=caller.sid && !authorized_session(caller.session,next.ownerSid))return "{\"error\":\"owner\"}";
+      if(state.record && !enrollment_successor(*state.record,next))
         return "{\"error\":\"enrollment_conflict\"}";
       if(wrapper)return "{\"error\":\"busy\"}";
       host.terminate_media();
@@ -412,13 +563,19 @@ struct Supervisor {
     return status(&caller);
   }
 
+  bool awaiting_disconnect(const string& owner){
+    // WTS can drop the station name before publishing WTSDisconnected.
+    // Only bridge that window while the same user still owns the session.
+    return changes.pending_disconnect(host.session,GetTickCount64()) &&
+      inspect_session(host.session).owned_by(owner);
+  }
   void tick(){
-    const bool retired=changes.consume_retirement(host.session);
+    const bool retired=changes.take_retirements().contains(host.session);
     if(retired)host.terminate_media();
     if(present(state.revoked) || (state.record && !present(state.enrollment))){revoke();return;}
     if(wrapper){
       if(retired || WaitForSingleObject(wrapper.h,0)!=WAIT_TIMEOUT || !host.alive() ||
-         authorized_console(attendedOwner,false)!=attendedSession){
+         (!authorized_session(attendedSession,attendedOwner,true) && !awaiting_disconnect(attendedOwner))){
         host.terminate_media();
         stop_all();
       }
@@ -443,9 +600,8 @@ struct Supervisor {
       }
       return;
     }
-    DWORD id=authorized_console(state.record->ownerSid,true);
-    // Revoke immediately. Debounce only starts, never a loss of authorization.
-    if(host.process && host.session!=id)host.terminate_media();
+    DWORD id=unattended_target(state.record->ownerSid,true);
+    if(host.process && host.session!=id && !awaiting_disconnect(state.record->ownerSid))host.terminate_media();
     if(host.process && !host.alive())host.exited("media host");
     if(!present(state.config)){
       if(host.process)host.terminate_media();

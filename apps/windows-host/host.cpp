@@ -182,6 +182,8 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
     capture_cv_.notify_one();
   }
   void RequestRefreshFrame() override { refresh_ = true; }
+  void request_keyframe(){keyframe_requested_.store(true,std::memory_order_release);events->notify();}
+  bool take_keyframe_request(){return keyframe_requested_.exchange(false,std::memory_order_acq_rel);}
   void AddOrUpdateSink(webrtc::VideoSinkInterface<webrtc::VideoFrame>* sink,
                        const webrtc::VideoSinkWants& wants) override {
     webrtc::VideoTrackSource::AddOrUpdateSink(sink, wants);
@@ -457,8 +459,56 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
       if(deadline<current)deadline=current;
       wait_capture(deadline);
     };
-    auto retry_after_failure=[&](const char* operation,DWORD error,bool desktop_issue=false){
-      record_capture_failure(operation,error,desktop_issue);
+    struct SessionSignature {
+      DWORD process_session_id=WTS_CURRENT_SESSION;
+      bool remote=false;
+      WTS_CONNECTSTATE_CLASS wts_state=WTSDisconnected;
+      bool wts_succeeded=false;
+      DWORD console_session_id=0xFFFFFFFFu;
+    };
+    auto query_signature=[&]{
+      SessionSignature result;
+      ProcessIdToSessionId(GetCurrentProcessId(),&result.process_session_id);
+      result.remote=GetSystemMetrics(SM_REMOTESESSION)!=0;
+      const auto wts=query_wts_connect_state();
+      result.wts_state=wts.state;result.wts_succeeded=wts.succeeded;
+      if(wts.succeeded)result.process_session_id=wts.session_id;
+      result.console_session_id=WTSGetActiveConsoleSessionId();
+      return result;
+    };
+    SessionSignature last_signature=query_signature();
+    bool was_remote_or_disconnected=last_signature.remote||
+      (last_signature.wts_succeeded&&last_signature.wts_state==WTSDisconnected);
+    auto last_signature_poll=std::chrono::steady_clock::now();
+    struct BitBltOutage {
+      bool active=false;
+      DWORD first_error=ERROR_SUCCESS,retry_error=ERROR_SUCCESS;
+      uint64_t total_failures=0,suppressed=0;
+      std::chrono::steady_clock::time_point last_log{};
+    } bitblt_outage;
+    auto summarize_bitblt_failure=[&](DWORD first_error,DWORD retry_error,bool retry_failed){
+      const auto now=std::chrono::steady_clock::now();
+      if(!bitblt_outage.active){
+        bitblt_outage.active=true;bitblt_outage.first_error=first_error;bitblt_outage.total_failures=0;
+        bitblt_outage.suppressed=0;bitblt_outage.last_log={};
+      }
+      bitblt_outage.retry_error=retry_error;
+      bitblt_outage.total_failures+=1+(retry_failed?1:0);
+      last_wts_state_=query_wts_connect_state();
+      note_capture_failure();
+      if(bitblt_outage.last_log==std::chrono::steady_clock::time_point{}||
+         now-bitblt_outage.last_log>=std::chrono::seconds(5)){
+        std::cerr<<"CAPTURE_GDI_OUTAGE first_error="<<bitblt_outage.first_error
+                 <<" retry_error="<<bitblt_outage.retry_error
+                 <<" wts_state="<<(last_wts_state_.succeeded?wts_connect_state_name(last_wts_state_.state):"query_failed")
+                 <<" session_id="<<last_wts_state_.session_id
+                 <<" total_failures="<<bitblt_outage.total_failures
+                 <<" suppressed="<<bitblt_outage.suppressed<<'\n';
+        bitblt_outage.last_log=now;bitblt_outage.suppressed=0;
+      }else ++bitblt_outage.suppressed;
+    };
+    auto retry_after_failure=[&](const char* operation,DWORD error,bool desktop_issue=false,bool bitblt_reported=false){
+      if(!bitblt_reported)record_capture_failure(operation,error,desktop_issue);
       const auto& wts=last_wts_state_;
       const bool remote=GetSystemMetrics(SM_REMOTESESSION)!=0;
       const bool connected=wts.succeeded&&(wts.state==WTSActive||wts.state==WTSConnected);
@@ -476,6 +526,22 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
       return true;
     };
     while(!stopping_){
+      const auto signature_now=std::chrono::steady_clock::now();
+      if(signature_now-last_signature_poll>=std::chrono::milliseconds(250)){
+        last_signature_poll=signature_now;
+        last_signature=query_signature();
+        const bool active_console=!last_signature.remote&&last_signature.wts_succeeded&&
+          last_signature.wts_state==WTSActive&&
+          last_signature.console_session_id==last_signature.process_session_id;
+        if(was_remote_or_disconnected&&active_console){
+          gdi.reset_all();
+          request_keyframe();
+          std::cout<<"CAPTURE backend_switch=console process_session="<<last_signature.process_session_id<<'\n';
+          return true;
+        }
+        was_remote_or_disconnected=last_signature.remote||
+          (last_signature.wts_succeeded&&last_signature.wts_state==WTSDisconnected);
+      }
       if(!follow_input_desktop(system_host))note_desktop_rebind_failure();
       const int ox=GetSystemMetrics(SM_XVIRTUALSCREEN),oy=GetSystemMetrics(SM_YVIRTUALSCREEN);
       const int sw=GetSystemMetrics(SM_CXVIRTUALSCREEN),sh=GetSystemMetrics(SM_CYVIRTUALSCREEN);
@@ -534,19 +600,20 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
         ok=BitBlt(gdi.mem_dc,0,0,sw,sh,screen_dc,ox,oy,SRCCOPY|CAPTUREBLT)!=FALSE;
         if(!ok){
           const DWORD first_error=GetLastError();
-          record_capture_failure("BitBlt(SRCCOPY|CAPTUREBLT)",first_error);
           SetLastError(ERROR_SUCCESS);
           ok=BitBlt(gdi.mem_dc,0,0,sw,sh,screen_dc,ox,oy,SRCCOPY)!=FALSE;
           if(!ok){
             const DWORD retry_error=GetLastError();
+            summarize_bitblt_failure(first_error,retry_error,true);
             ReleaseDC(nullptr,screen_dc);gdi.reset_all();
             if(system_host&&reattach_disconnected_session_to_console(true)){
               std::this_thread::sleep_for(std::chrono::milliseconds(300));
               return true;
             }
-            if(!retry_after_failure("BitBlt(SRCCOPY)",retry_error))return false;
+            if(!retry_after_failure("BitBlt(SRCCOPY)",retry_error,false,true))return false;
             continue;
           }
+          summarize_bitblt_failure(first_error,ERROR_SUCCESS,false);
         }
       }else{
         ReleaseDC(nullptr,screen_dc);
@@ -557,6 +624,7 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
       GdiFlush();
       emit_bgra_frame(static_cast<const uint8_t*>(gdi.bits),sw*4,sw,sh,ox,oy,false);
       note_capture_success();
+      bitblt_outage={};
       pace();
     }
     return false;
@@ -698,7 +766,7 @@ class DesktopSource : public webrtc::VideoTrackSource, public webrtc::DesktopCap
   std::condition_variable capture_cv_;
   std::mutex capture_mutex_;
   bool capture_requested_ = false;
-  std::atomic<bool> refresh_{false};
+  std::atomic<bool> refresh_{false},keyframe_requested_{false};
   const bool nvenc_available_;
   // The encoded size follows the send rate (see scale_ladder.hpp); capture thread only.
   int scale_step(int base_width,int base_height){
@@ -899,23 +967,39 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     if(open(channel_))channel_->Send(webrtc::DataBuffer(webrtc::CopyOnWriteBuffer(notice.data(),notice.size()),false));
   }
   void close_with_reason(const std::string& reason,bool notify_peer){
-    if(notify_peer&&open(channel_)){
+    if(!notify_peer){fail(reason);return;}
+    if(close_pending_.active)return;
+    close_pending_.active=true;close_pending_.reason=reason;close_pending_.started=now_ms();close_pending_.ack=false;
+    close_pending_.sent=false;
+    if(open(channel_)){
       const std::string notice="session-closed:"+reason;
-      channel_->Send(webrtc::DataBuffer(webrtc::CopyOnWriteBuffer(notice.data(),notice.size()),false));
-      const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(150);
-      while(open(channel_)&&channel_->buffered_amount()>0&&std::chrono::steady_clock::now()<deadline)
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      close_pending_.sent=channel_->Send(webrtc::DataBuffer(webrtc::CopyOnWriteBuffer(notice.data(),notice.size()),false));
     }
-    fail(reason);
+    desktop_->events->notify();
   }
   void update_ice(const IceConfig& ice){ice_=ice;}
   std::string answer(){std::lock_guard lock(answer_mutex_);return answer_;}
   void tick(){
+    if(close_pending_.active){
+      const auto elapsed=std::max<int64_t>(0,now_ms()-close_pending_.started);
+      if(close_pending_.ack||!open(channel_)||elapsed>=800){
+        std::cout<<"SESSION_CLOSE_NOTICE sent="<<(close_pending_.sent?1:0)
+                 <<" ack="<<(close_pending_.ack?1:0)<<" elapsed_ms="<<elapsed<<'\n';
+        const auto reason=close_pending_.reason;close_pending_.active=false;
+        fail(reason);
+        if(channel_)channel_->Close();
+        if(pc_)pc_->Close();
+      }
+      return;
+    }
     // Apply sender parameters after SDP's completion callback has unwound.
     // Calling the synchronous sender proxy from that callback can deadlock.
     if(parameters_ready_.exchange(false)){
       if(media_test_host)std::cout<<"TEST_PHASE sender parameters\n";
       if(!apply_quality(pc_,sender_))fail("session_processing_failed");
+    }
+    if(desktop_->take_keyframe_request()&&!pause_webrtc_video()){
+      if(!apply_quality(pc_,sender_,0,true))fail("keyframe_request_failed");
     }
     clipboard_.tick();
     if(virtual_cam_)virtual_cam_->tick();
@@ -976,7 +1060,12 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
           cursor_locked_=cursor_lock_detector_.update(showing,clip_valid,clip,virtual_rect,ci.ptScreenPos,now_ms());
           if(cursor_locked_!=was_locked)std::cerr<<"CURSOR_LOCK "<<(cursor_locked_?"on":"off")<<" host="<<kHostVersion<<'\n';
           bool visible=showing&&!desktop_->cursor_embedded;
-          if(cursor_subscribed_ && ci.hCursor)send_cursor_image(ci.hCursor,geometry);
+          bool image_ready=false;
+          if(cursor_subscribed_&&ci.hCursor)image_ready=send_cursor_image(ci.hCursor,geometry);
+          if(shape==uint8_t(rp::CursorShape::custom)){
+            if(image_ready)cursor_wire_shape_=shape;
+            else shape=cursor_wire_shape_;
+          }else cursor_wire_shape_=shape;
           if(!ci.hCursor)cursor_handle_=nullptr;
           auto caps=cursor_capabilities_with_focus(capabilities_,ime_focus_detector_.editable(shape));
           if(cursor_locked_)caps=uint16_t(caps|rp::kCapabilityCursorLocked);
@@ -997,8 +1086,15 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   }
   void OnMessage(const webrtc::DataBuffer& buffer)override{
     std::lock_guard lock(input_mutex_);
-    if(!buffer.binary && failed && std::string(reinterpret_cast<const char*>(buffer.data.data()),buffer.data.size())=="session-takeover-ack") {
-      takeover_ack=true;desktop_->events->notify();return;
+    if(!buffer.binary){
+      const std::string text(reinterpret_cast<const char*>(buffer.data.data()),buffer.data.size());
+      if(text=="session-closed-ack"){
+        if(close_pending_.active){close_pending_.ack=true;desktop_->events->notify();}
+        return;
+      }
+      if(failed && text=="session-takeover-ack") {
+        takeover_ack=true;desktop_->events->notify();return;
+      }
     }
     auto msg=rp::decode(std::span<const uint8_t>(buffer.data.data(),buffer.data.size()));
     if(failed)return;
@@ -1204,7 +1300,13 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     const auto ack=rp::encode(rp::Type::pong,epoch_,msg->sequence,p.subspan(8,8));
     dc->Send(webrtc::DataBuffer(webrtc::CopyOnWriteBuffer(ack.data(),ack.size()),true));
   }
-  void OnStateChange()override{desktop_->events->notify();if(channel_&&channel_->state()==webrtc::DataChannelInterface::kClosed)fail("input_channel_closed");}
+  void OnStateChange()override{
+    desktop_->events->notify();
+    if(channel_&&channel_->state()==webrtc::DataChannelInterface::kClosed){
+      if(close_pending_.active)return;
+      fail("input_channel_closed");
+    }
+  }
   void OnBufferedAmountChange(uint64_t)override{}
   void OnSignalingChange(webrtc::PeerConnectionInterface::SignalingState)override{}
   void OnDataChannel(webrtc::scoped_refptr<webrtc::DataChannelInterface> channel)override{
@@ -1343,9 +1445,15 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   void release_all(){
     ime_focus_detector_.reset();
     touch_tap_.reset();
-    for(auto code:keys_)key(code,false);
-    keys_.clear();
-    for(unsigned i=0;i<5;++i)if(buttons_[i]){mouse_button(i,false);buttons_[i]=false;}
+    follow_input_desktop(system_host);
+    for(auto code:keys_)pending_release_keys_.insert(code);
+    std::vector<uint16_t> released_keys;
+    for(auto code:pending_release_keys_)if(key(code,false))released_keys.push_back(code);
+    for(auto code:released_keys){pending_release_keys_.erase(code);keys_.erase(code);}
+    for(unsigned i=0;i<5;++i)if(buttons_[i])pending_release_buttons_.insert(i);
+    std::vector<unsigned> released_buttons;
+    for(auto index:pending_release_buttons_)if(mouse_button(index,false))released_buttons.push_back(index);
+    for(auto index:released_buttons){pending_release_buttons_.erase(index);buttons_[index]=false;}
     touch_fallback_.reset();
     touch_injector_.cancel_all(system_host,[]{return follow_input_desktop();});
   }
@@ -1366,6 +1474,53 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   // Converts a Windows cursor (color, alpha or monochrome/inverting) with
   // WebRTC's helper, which outlines inverting pixels so they stay visible.
  public:
+  using CursorMaskSignature=std::array<uint8_t,16*16>;
+  static std::optional<WORD> cursor_resource_id(HCURSOR handle){
+    if(!handle)return {};
+    ICONINFOEXW info{};info.cbSize=sizeof(info);
+    if(!GetIconInfoExW(handle,&info))return {};
+    const WORD id=info.wResID;
+    if(info.hbmColor)DeleteObject(info.hbmColor);
+    if(info.hbmMask)DeleteObject(info.hbmMask);
+    return id?std::optional<WORD>(id):std::nullopt;
+  }
+  static std::optional<CursorMaskSignature> normalized_cursor_mask(HCURSOR handle){
+    if(!handle)return {};
+    ICONINFOEXW info{};info.cbSize=sizeof(info);
+    if(!GetIconInfoExW(handle,&info))return {};
+    if(info.hbmColor){
+      DeleteObject(info.hbmColor);
+      if(info.hbmMask)DeleteObject(info.hbmMask);
+      return {};
+    }
+    BITMAP bitmap{};
+    const bool valid=info.hbmMask&&GetObjectW(info.hbmMask,sizeof(bitmap),&bitmap)==sizeof(bitmap);
+    if(!valid||bitmap.bmWidth<1||bitmap.bmHeight<1||bitmap.bmWidth>4096||bitmap.bmHeight>8192){
+      if(info.hbmColor)DeleteObject(info.hbmColor);if(info.hbmMask)DeleteObject(info.hbmMask);return {};
+    }
+    const int height=bitmap.bmHeight/2;
+    const int stride=bitmap.bmWidthBytes>0?bitmap.bmWidthBytes:((bitmap.bmWidth+31)/32)*4;
+    const size_t bytes=size_t(stride)*bitmap.bmHeight;
+    std::vector<uint8_t> raw(bytes);
+    const bool copied=GetBitmapBits(info.hbmMask,LONG(bytes),raw.data())==LONG(bytes);
+    CursorMaskSignature result{};
+    if(copied&&height>0){
+      for(int y=0;y<16;++y){
+        const int sy=std::min(height-1,(y*height)/16);
+        const auto* and_row=raw.data()+size_t(sy)*stride;
+        const auto* xor_row=raw.data()+size_t(sy+height)*stride;
+        for(int x=0;x<16;++x){
+          const int sx=std::min(bitmap.bmWidth-1,(x*bitmap.bmWidth)/16);
+          const uint8_t and_bit=(and_row[sx>>3]>>(7-(sx&7)))&1;
+          const uint8_t xor_bit=uint8_t((xor_row[sx>>3]>>(7-(sx&7)))&1);
+          result[size_t(y)*16+x]=uint8_t(and_bit|(xor_bit<<1));
+        }
+      }
+    }
+    if(info.hbmColor)DeleteObject(info.hbmColor);if(info.hbmMask)DeleteObject(info.hbmMask);
+    if(!copied||height<=0)return {};
+    return result;
+  }
   static uint8_t cursor_shape_from_hcursor(HCURSOR handle){
     if(!handle)return uint8_t(rp::CursorShape::arrow);
     static const std::pair<LPCTSTR,rp::CursorShape> table[]={
@@ -1384,13 +1539,31 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
       {IDC_NO,rp::CursorShape::no},
       {IDC_HELP,rp::CursorShape::help},
     };
+    if(const auto id=cursor_resource_id(handle)){
+      for(const auto& [resource,shape]:table){
+        if(*id==LOWORD(reinterpret_cast<ULONG_PTR>(resource)))return uint8_t(shape);
+      }
+    }
     for(const auto& [id,shape]:table){
       if(handle==LoadCursor(nullptr,id))return uint8_t(shape);
+    }
+    if(const auto mask=normalized_cursor_mask(handle)){
+      for(const auto& [id,shape]:table){
+        if(const auto standard=normalized_cursor_mask(LoadCursor(nullptr,id));standard&&*standard==*mask)
+          return uint8_t(shape);
+      }
     }
     return uint8_t(rp::CursorShape::custom);
   }
   static bool cursor_image(HCURSOR handle,const rp::DisplayGeometry& geometry,rp::CursorImage& out){
     if(!handle)return false;
+    bool monochrome=false;
+    ICONINFOEXW icon{};icon.cbSize=sizeof(icon);
+    if(GetIconInfoExW(handle,&icon)){
+      monochrome=icon.hbmColor==nullptr;
+      if(icon.hbmColor)DeleteObject(icon.hbmColor);
+      if(icon.hbmMask)DeleteObject(icon.hbmMask);
+    }
     HDC dc=GetDC(nullptr);
     if(!dc)return false;
     std::unique_ptr<webrtc::MouseCursor> cursor(webrtc::CreateMouseCursorFromHCursor(dc,handle));
@@ -1401,39 +1574,45 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
     const int tw=std::clamp(int(std::lround(w/shrink)),1,rp::cursor_max_side),th=std::clamp(int(std::lround(h/shrink)),1,rp::cursor_max_side);
     out.width=tw;out.height=th;out.bgra.assign(size_t(tw)*th*4,0);
     if(tw==w&&th==h)for(int y=0;y<h;++y)memcpy(&out.bgra[size_t(y)*w*4],frame->data()+size_t(y)*frame->stride(),size_t(w)*4);
-    else if(libyuv::ARGBScale(frame->data(),frame->stride(),w,h,out.bgra.data(),tw*4,tw,th,libyuv::kFilterBox)!=0)return false;
+    else if(libyuv::ARGBScale(frame->data(),frame->stride(),w,h,out.bgra.data(),tw*4,tw,th,monochrome?libyuv::kFilterNone:libyuv::kFilterBox)!=0)return false;
     // The wire format is premultiplied; never let a color channel exceed alpha.
     for(size_t i=0;i<out.bgra.size();i+=4)for(int c=0;c<3;++c)out.bgra[i+c]=std::min(out.bgra[i+c],out.bgra[i+3]);
-    out.hot_x=std::clamp(int(cursor->hotspot().x()/shrink),0,tw-1);out.hot_y=std::clamp(int(cursor->hotspot().y()/shrink),0,th-1);
+    out.hot_x=std::clamp(int(std::lround(double(cursor->hotspot().x())/shrink)),0,tw-1);out.hot_y=std::clamp(int(std::lround(double(cursor->hotspot().y())/shrink)),0,th-1);
     out.scale_q10=std::clamp(int(std::lround(1024.0*shrink*geometry.width/std::max(1,geometry.native_width))),64,8192);
     out.id=rp::cursor_id(out);return true;
   }
  private:
-  void send_cursor_image(HCURSOR handle,const rp::DisplayGeometry& geometry){
+  bool send_cursor_image(HCURSOR handle,const rp::DisplayGeometry& geometry){
     const auto now=now_ms();
-    if(handle==cursor_handle_ && now<cursor_refresh_at_)return;
-    if(backlog()+rp::header_size+rp::cursor_header_size>24576)return;
+    if(handle==cursor_handle_ && now<cursor_refresh_at_)return cursor_selected_!=0;
+    if(backlog()+rp::header_size+rp::cursor_header_size>24576)return cursor_selected_!=0;
     rp::CursorImage image;
     if(!cursor_image(handle,geometry,image)){
-      // Unconvertible cursor: id 0 returns the client to its built-in shapes.
-      if(cursor_selected_)send(rp::Type::cursor_image,rp::cursor_select_payload(0));
-      cursor_selected_=0;
       cursor_handle_=handle;
       cursor_refresh_at_=now+100;
-      return;
+      return cursor_selected_!=0;
     }
+    auto send_cursor_payload=[&](const std::vector<uint8_t>& payload){
+      if(!open(channel_)||channel_->buffered_amount()>32768)return false;
+      send(rp::Type::cursor_image,payload);
+      return !failed;
+    };
     if(image.id!=cursor_selected_){
-      if(cursor_cache_.contains(image.id))send(rp::Type::cursor_image,rp::cursor_select_payload(image.id));
+      if(cursor_cache_.contains(image.id)){
+        if(!send_cursor_payload(rp::cursor_select_payload(image.id)))return cursor_selected_!=0;
+      }
       else{
         auto chunks=rp::cursor_image_payloads(image);size_t bytes=0;for(auto& c:chunks)bytes+=c.size()+rp::header_size;
         // Images are optional; retry on a later tick rather than risk the input backlog limit.
-        if(backlog()+bytes>24576)return;
-        for(auto& c:chunks)send(rp::Type::cursor_image,c);cursor_cache_.insert(image.id);
+        if(backlog()+bytes>24576)return cursor_selected_!=0;
+        for(auto& c:chunks)if(!send_cursor_payload(c))return cursor_selected_!=0;
+        cursor_cache_.insert(image.id);
       }
       cursor_selected_=image.id;
     }
     cursor_handle_=handle;
     cursor_refresh_at_=now+1000;
+    return true;
   }
   // All control messages use the original relay connection.
   void send(rp::Type type,const std::vector<uint8_t>& payload){
@@ -1578,13 +1757,14 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   rp::PointerSequence pointer_sequence_;
   webrtc::scoped_refptr<webrtc::DataChannelInterface> pointer_;
   std::vector<uint8_t> cursor_sent_;int64_t cursor_sent_at_=0;
-  bool cursor_subscribed_=false;HCURSOR cursor_handle_=nullptr;uint32_t cursor_selected_=0;rp::CursorCacheMirror cursor_cache_;
+  bool cursor_subscribed_=false;HCURSOR cursor_handle_=nullptr;uint32_t cursor_selected_=0;uint8_t cursor_wire_shape_=uint8_t(rp::CursorShape::arrow);rp::CursorCacheMirror cursor_cache_;
   int64_t cursor_refresh_at_=0;
   int64_t relative_exited_at_=0,inject_denied_since_=0;
   struct TouchFallback { uint16_t id=0; int32_t down_x=0,down_y=0,last_x=0,last_y=0; bool scrolled=false; };
-  bool welcomed_=false,silence_released_=false,relative_mode_=false,cursor_locked_=false,buttons_[5]={};std::optional<TouchFallback> touch_fallback_;rp::DisplayGeometry geometry_;std::set<uint16_t> keys_;int64_t last_received_=0;
+  bool welcomed_=false,silence_released_=false,relative_mode_=false,cursor_locked_=false,buttons_[5]={};std::optional<TouchFallback> touch_fallback_;rp::DisplayGeometry geometry_;std::set<uint16_t> keys_,pending_release_keys_;std::set<unsigned> pending_release_buttons_;int64_t last_received_=0;
   CursorLockDetector cursor_lock_detector_;
   bool caps_logged_=false,relative_logged_=false;
+  struct ClosePending { bool active=false,sent=false,ack=false; int64_t started=0; std::string reason; } close_pending_;
   std::mutex reason_mutex_;std::string first_reason_;
 };
 
@@ -1615,7 +1795,7 @@ static bool run_custom_cursor_check(){
   if(!resize)return false;
   const auto resize_shape=HostSession::cursor_shape_from_hcursor(resize);
   rp::CursorImage resize_image;
-  const bool resize_valid=resize_shape==uint8_t(rp::CursorShape::custom) &&
+   const bool resize_valid=resize_shape==uint8_t(rp::CursorShape::size_nwse) &&
       HostSession::cursor_image(resize,{800,600,0,0,800,600},resize_image) &&
       rp::valid_cursor_image(resize_image) && !rp::cursor_image_payloads(resize_image).empty();
   DestroyCursor(resize);
@@ -1805,8 +1985,10 @@ int main(int argc,char** argv){
           quality=rp::quality_from_offer(pending.substr(split+1));
           clamp_quality_for_mf(quality,has_nvenc);
           quality.bitrate=std::min(quality.bitrate,12000000);
-          if(!media_test_host&&system_host&&reattach_disconnected_session_to_console(true))
+          if(!media_test_host&&is_session_disconnected()){
+            reattach_disconnected_session_to_console(system_host);
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
+          }
           if(!media_test_host){
             auto requested=rp::requested_display(std::string_view(pending).substr(split+1),quality.width,quality.height);
             if(!display || requested!=display_request || !display->can_reuse()){
@@ -1888,6 +2070,11 @@ int main(int argc,char** argv){
             signal->BlockingCall([&]{session->close_with_reason(reason,true);});
           }else if(!controller.active()){
             signal->BlockingCall([&]{session->close_with_reason("host_stopped",true);});
+          }
+          const auto close_deadline=now_ms()+900;
+          while(session&&!session->failed&&now_ms()<close_deadline){
+            signal->BlockingCall([&]{session->tick();});
+            desktop->events->wait(10ms);
           }
           signal->BlockingCall([&]{session.reset();});
         }

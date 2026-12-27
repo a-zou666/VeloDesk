@@ -110,6 +110,10 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 Filename: "{sys}\regsvr32.exe"; Parameters: "/u /s ""{app}\virtual-av\obs-virtualcam\obs-virtualcam-module64.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterObsCam64"
 Filename: "{syswow64}\regsvr32.exe"; Parameters: "/u /s ""{app}\virtual-av\obs-virtualcam\obs-virtualcam-module32.dll"""; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterObsCam32"
 #endif
+
+[UninstallDelete]
+Type: files; Name: "{commonappdata}\VeloDesk\Host\enrollment.dat.corrupt"
+Type: files; Name: "{commonappdata}\VeloDesk\Host\enrollment.dat.corrupt.*"
 #endif
 
 #ifndef LifecycleTest
@@ -167,26 +171,27 @@ begin
 end;
 
 function StopDesktop(const Helper, Control: String): String;
-var Directory: String;
+var Directory, LegacyDirectory: String;
 begin
   Result := StillRunning;
   Directory := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  LegacyDirectory := RemoveBackslashUnlessRoot(OldDir());
   { Signal all tray owners before addressing any bridge they could respawn. }
   if not DesktopControl(Control, '--shutdown-tray', Directory) then Exit;
-  if not IsUninstaller then
-    if not DesktopControl(Control, '--shutdown-tray', OldDir()) then Exit;
+  if DirExists(LegacyDirectory) then
+    if not DesktopControl(Control, '--shutdown-tray', LegacyDirectory) then Exit;
   if not DesktopCommand(Helper, 'shutdown', ClientDir()) then
     Log('Desktop bridge did not confirm shutdown, waiting for process exit');
-  if not IsUninstaller then
-    if not DesktopCommand(Helper, 'shutdown', OldDir() + '\client') then
+  if DirExists(LegacyDirectory) then
+    if not DesktopCommand(Helper, 'shutdown', LegacyDirectory + '\client') then
       Log('Legacy bridge did not confirm shutdown, waiting for process exit');
   { Native wait covers both images before terminating pinned stragglers. }
   if not DesktopControl(Control, '--wait-desktop', Directory) then Exit;
-  if not IsUninstaller then
-    if not DesktopControl(Control, '--wait-desktop', OldDir()) then Exit;
+  if DirExists(LegacyDirectory) then
+    if not DesktopControl(Control, '--wait-desktop', LegacyDirectory) then Exit;
   if not DesktopStopped(Helper, Directory, ClientDir()) then Exit;
-  if not IsUninstaller then
-    if not DesktopStopped(Helper, OldDir(), OldDir() + '\client') then Exit;
+  if DirExists(LegacyDirectory) then
+    if not DesktopStopped(Helper, LegacyDirectory, LegacyDirectory + '\client') then Exit;
   Result := '';
 end;
 
@@ -204,7 +209,8 @@ begin
   Result := StopDesktop(ExpandConstant('{tmp}\rdpplus-shutdown.exe'), ExpandConstant('{tmp}\rdpplus-control.exe'));
   if Result <> '' then Exit;
 #ifndef LifecycleTest
-  { Stop only RDPPlusHelper. Upgrade must never call --uninstall or delete enrollment.dat. }
+  { --stop snapshots both the Start value and prior running state in upgrade.dat.
+    Upgrade must never call --uninstall or delete enrollment.dat. }
   if RestorePending then Exit;
   PreviousStart := 0;
   if RegKeyExists(HKLM, HelperKey) then begin

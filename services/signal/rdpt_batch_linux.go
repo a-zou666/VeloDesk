@@ -176,9 +176,7 @@ func (r *relayBatchReader) readDemux(d *relayDemux, p []byte) (int, netip.AddrPo
 				d.relay.handle(d.PacketConn, addr, packet)
 				continue
 			}
-			if len(packet) <= len(p) {
-				return copy(p, packet), addr, true, nil
-			}
+			return copy(p, packet), addr, true, nil
 		}
 		d.relay.forwardBatch(r.inputs[:count], r)
 	}

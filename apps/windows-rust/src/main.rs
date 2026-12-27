@@ -118,6 +118,19 @@ fn connect(bridge: bridge::Bridge, payload: &Value) -> Result<(viewer::Admission
     };
     Ok((viewer::Admission::new(bridge, &info)?, info))
 }
+fn unattended_action_error(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("elevation")
+        || lower.contains("administrator")
+        || error.contains("管理员")
+        || error.contains("权限")
+        || error.contains("uac")
+    {
+        "首次启用无人值守需要管理员权限，请重新操作并批准 Windows 管理员提示。".into()
+    } else {
+        error.into()
+    }
+}
 
 #[test]
 fn connection_labels_use_the_request_device_even_without_a_directory_entry() {
@@ -830,6 +843,8 @@ fn run() -> Result<()> {
     let command_ops=operations.clone();let command_inflight=inflight.clone();
     let sessions = Rc::new(RefCell::new(Vec::<session::Panel>::new()));
     let command_sessions = sessions.clone();
+    let unattended_before = Rc::new(std::cell::Cell::new(ui.get_unattended_enabled()));
+    let command_unattended_before = unattended_before.clone();
     ui.on_command(move|action,param|{
         let u=weak.unwrap();let a=action.as_str();u.set_feedback("".into());u.set_feedback_error(false);u.set_modal_error("".into());
         if a.starts_with("confirm-"){let action=&a[8..];let selected=c.borrow().selected_device.clone();c.borrow_mut().confirm=Some(json!({"action":action,"grant":param.as_str(),"device":selected,"admin":u.get_admin()}));u.set_modal_text(if action=="rotate-code"{"更换验证码会停止当前连接，并重新开启远程协助。确认继续？"}else if action=="logout"{"退出登录会停止本机远程协助。确认退出？"}else if action=="forget"{"仅从常用列表移除，不撤销远端授权。"}else if action=="delete-device"{"删除后，这台设备将从账号设备列表移除。确认删除？"}else if action=="grant-revoke"{"确认撤销授权？此设备下次连接需要重新验证。"}else{"确认撤销授权？"}.into());u.set_modal("confirm".into());return;}
@@ -874,7 +889,7 @@ fn run() -> Result<()> {
                 json!({"action":"configure","config":{"server":server,"pin":normalized_pin,"enrollmentToken":token}})
             },
             "share"=>json!({"action":"share","admin":u.get_admin()}),
-            "unattended-set"=>json!({"action":"unattended-set","enabled":param == "1"}),
+            "unattended-set"=>{command_unattended_before.set(param != "1");json!({"action":"unattended-set","enabled":param == "1"})},
             "prefs"=>json!({"action":"prefs","quality":quality_catalog()["tiers"][u.get_quality_index() as usize]["value"],"network":(["auto","fixed","cellular"][u.get_network_index() as usize])}),
             "clear-recent"=>json!({"action":"clear-recent"}),
             "grants"=>{if param.is_empty(){c.borrow_mut().selected_device=String::new();}u.set_grants(rows(vec![]));u.set_modal_text("正在读取授权…".into());u.set_modal("grants".into());json!({"action":a,"device":c.borrow().selected_device})},
@@ -929,8 +944,15 @@ fn run() -> Result<()> {
         }
     });
     let weak = ui.as_weak();
+    let close_tx = tx.clone();
     ui.window().on_close_requested(move || {
-        weak.unwrap().hide().expect("hide workbench");
+        let u = weak.unwrap();
+        if live {
+            u.set_busy(true);
+            close_tx.send(Request::Shutdown).expect("shutdown worker");
+        } else {
+            slint::quit_event_loop().expect("close fixture");
+        }
         slint::CloseRequestResponse::KeepWindowShown
     });
     if !tray_only {
@@ -1033,8 +1055,8 @@ let size=u.window().size();let scale=u.window().scale_factor();u.set_compact(siz
             }
             Reply::Action(a,key,result)=>match result {
                 Err(e)=>{if a=="unattended-set" {
-                    if let Some(s)=&c.borrow().snapshot {u.set_unattended_enabled(s.host.unattended_enabled);}
-                }tick_ops.borrow_mut().finish(&key);sync_busy(&u,&tick_ops.borrow());u.set_feedback_error(true);let message=if a=="upload-diagnostics"{format!("已上传部分/失败: {e}")}else{e.clone()};u.set_feedback(message.into());u.set_modal_error(e.into());if a=="prefs"{let old=c.borrow().snapshot.clone();if let Some(s)=old{c.borrow_mut().snapshot=None;apply(&u,&s,&mut c.borrow_mut()).expect("restore known prefs");}}},
+                    u.set_unattended_enabled(unattended_before.get());
+                }tick_ops.borrow_mut().finish(&key);sync_busy(&u,&tick_ops.borrow());u.set_feedback_error(true);let error=if a=="unattended-set"{unattended_action_error(&e)}else{e.clone()};let message=if a=="upload-diagnostics"{format!("已上传部分/失败: {error}")}else{error.clone()};u.set_feedback(message.into());u.set_modal_error(error.into());if a=="prefs"{let old=c.borrow().snapshot.clone();if let Some(s)=old{c.borrow_mut().snapshot=None;apply(&u,&s,&mut c.borrow_mut()).expect("restore known prefs");}}},
                 Ok(v)=>{
                     let feedback=match a.as_str(){"upload-diagnostics"=>if v["ok"].as_bool()==Some(true){v["uploaded"].as_u64().map(|n|format!("已上传 {n} 条日志")).ok_or_else(||"上传响应缺少 uploaded 数量".to_owned())}else{Err(format!("已上传部分/失败: {}",v["error"].as_str().unwrap_or("服务未确认上传成功")))},"diagnostics"=>v["text"].as_str().ok_or_else(||"诊断缺少 text".to_owned()).and_then(|s|clipboard_win::set_clipboard_string(s).map_err(|_|"复制诊断失败".to_owned())).map(|_|"已复制诊断".to_owned()),"qr"=>qr(&v).map(|image|{u.set_qr_image(image);"二维码已生成".to_owned()}).map_err(|_|"二维码解析失败".to_owned()),"grants"=>{match serde_json::from_value::<Vec<state::Grant>>(v["grants"].clone()){Ok(items)=>{u.set_modal_text(if items.is_empty(){"尚无授权"}else{"已授权的设备"}.into());u.set_grants(rows(items.iter().map(|g|DeviceRow{id:"".into(),name:g.name.clone().into(),state:"".into(),online:false,local:false,grant:g.id.clone().into(),detail:format!("上次连接：{} · 到期：{}",state::date(g.last_connected),state::date(g.expires)).into(),busy:false,hidden:false}).collect()));Ok("授权已更新".to_owned())},Err(_)=>Err("grants 字段无效".to_owned())}},_=>{u.set_modal("".into());Ok("已完成".to_owned())}};
                     match feedback{Ok(m)=>{u.set_feedback_error(false);u.set_feedback(m.into());u.set_modal_error("".into());},Err(e)=>{if a=="upload-diagnostics"{u.set_feedback_error(true);u.set_feedback(e.clone().into());}u.set_modal_error(e.into())}}

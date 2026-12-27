@@ -165,9 +165,13 @@ impl Reconnect {
             self.stable_since = Some(now);
         }
     }
-    /// Any state report from the core after a reconnect request: the request was taken.
-    pub fn progressed(&mut self) {
-        self.waiting_since = None;
+    /// A state report only counts as progress once the core explicitly reports
+    /// `Connected`. `Connecting` and `Reconnecting` can remain stalled forever,
+    /// so neither state is allowed to erase the stuck timer.
+    pub fn progressed(&mut self, phase: Phase) {
+        if phase == Phase::Connected {
+            self.waiting_since = None;
+        }
     }
     /// The core reported a failure. Returns the delay before the next automatic attempt,
     /// or `None` when the failure must be shown to the user.
@@ -337,7 +341,11 @@ mod tests {
         r.manual(t0);
         assert!(r.pending() && !r.stuck(t0));
         assert!(r.stuck(t0 + RECONNECT_STUCK));
-        r.progressed();
+        r.progressed(Phase::Reconnecting);
+        assert!(r.stuck(t0 + RECONNECT_STUCK));
+        r.progressed(Phase::Connecting);
+        assert!(r.stuck(t0 + RECONNECT_STUCK));
+        r.progressed(Phase::Connected);
         assert!(!r.stuck(t0 + RECONNECT_STUCK));
         r.cancel();
         assert!(!r.pending());

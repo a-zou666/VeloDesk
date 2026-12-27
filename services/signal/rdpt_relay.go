@@ -520,7 +520,7 @@ func (d *relayDemux) ReadFrom(p []byte) (int, net.Addr, error) {
 				return n, nil, err
 			}
 			addr = netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
-			if !d.relay.handle(udp, addr, d.buf[:n]) && n <= len(p) {
+			if !d.relay.handle(udp, addr, d.buf[:n]) {
 				return copy(p, d.buf[:n]), net.UDPAddrFromAddrPort(addr), nil
 			}
 		}

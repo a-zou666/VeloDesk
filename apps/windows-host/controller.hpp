@@ -19,9 +19,11 @@ class LauncherController {
       if(!ProcessIdToSessionId(GetCurrentProcessId(),&session) || !valid_console_id(session))
         throw std::runtime_error("Managed media requires an interactive session");
       if(!policy.empty()){
-        if(policy!=L"1" || WTSGetActiveConsoleSessionId()!=session)
+        const DWORD physical=stable_console_session();
+        if(policy!=L"1" || (physical!=session && !rdp_session(session)))
           throw std::runtime_error("Managed console changed during startup");
-        console_=session;
+        session_=session;
+        on_console_=physical==session;
       }
     }
     if(!parent.empty()) {
@@ -42,9 +44,16 @@ class LauncherController {
   LauncherController(const LauncherController&)=delete;
   LauncherController& operator=(const LauncherController&)=delete;
   bool active() const {
-    if(console_ && (retired_ || WTSGetActiveConsoleSessionId()!=console_)){
-      retired_=true;
-      return false;
+    if(session_){
+      if(retired_)return false;
+      // An RDP host stays in its own session through disconnect. Once it
+      // reaches the console, losing that console retires it permanently.
+      const DWORD physical=stable_console_session();
+      if(physical==session_)on_console_=true;
+      else if(on_console_){
+        retired_=true;
+        return false;
+      }
     }
     if(!stop_path_.empty()) {
       if(GetFileAttributesW(stop_path_.c_str())!=INVALID_FILE_ATTRIBUTES)return false;
@@ -65,7 +74,7 @@ class LauncherController {
     DWORD actual=GetEnvironmentVariableW(name,value.data(),length);
     if(!actual||actual>=length)return {};value.resize(actual);return value;
   }
-  DWORD console_=0;
-  mutable bool retired_=false;
+  DWORD session_=0;
+  mutable bool on_console_=false,retired_=false;
   HANDLE stop_=nullptr,parent_=nullptr;std::wstring status_path_,stop_path_;std::string last_;
 };

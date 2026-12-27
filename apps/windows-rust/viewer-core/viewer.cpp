@@ -1,6 +1,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <bcrypt.h>
+#include <mmdeviceapi.h>
 #include <atomic>
 #include <chrono>
 #include <deque>
@@ -8,6 +9,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <thread>
 #include <vector>
@@ -75,6 +77,49 @@ struct Stats:webrtc::RTCStatsCollectorCallback {
  std::function<void(const webrtc::RTCStatsReport&)> done;explicit Stats(std::function<void(const webrtc::RTCStatsReport&)> f):done(std::move(f)){}
  void OnStatsDelivered(const webrtc::scoped_refptr<const webrtc::RTCStatsReport>& r)override{done(*r);}
 };
+struct RenderStatus {
+ bool ready=false,playing=false;
+ std::string error;
+};
+// Used only on the WebRTC worker. Endpoint IDs stay local to the worker.
+struct RenderDevice {
+ std::wstring endpoint;
+ RenderStatus poll(webrtc::AudioDeviceModule& audio,bool want_playout){
+   auto failed=[&](const char* operation,long result){
+     endpoint.clear(); // retry even when the same device returns
+     return RenderStatus{false,audio.Playing(),std::string(operation)+"("+std::to_string(result)+")"};
+   };
+   const HRESULT init=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+   if(FAILED(init)&&init!=RPC_E_CHANGED_MODE)return failed("CoInitializeEx",init);
+   struct Apartment { bool owned;~Apartment(){if(owned)CoUninitialize();} } apartment{SUCCEEDED(init)};
+   Microsoft::WRL::ComPtr<IMMDeviceEnumerator> enumerator;
+   HRESULT hr=CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&enumerator));
+   if(FAILED(hr))return failed("MMDeviceEnumerator",hr);
+   Microsoft::WRL::ComPtr<IMMDevice> device;
+   hr=enumerator->GetDefaultAudioEndpoint(eRender,eConsole,&device);
+   if(FAILED(hr))return failed("GetDefaultAudioEndpoint",hr);
+   LPWSTR id=nullptr;
+   hr=device->GetId(&id);
+   std::unique_ptr<WCHAR,decltype(&CoTaskMemFree)> storage(id,CoTaskMemFree);
+   if(FAILED(hr))return failed("GetId",hr);
+   if(endpoint!=id){
+     if(audio.Playing()||audio.PlayoutIsInitialized()){
+       if(auto rc=audio.StopPlayout())return failed("StopPlayout",rc);
+     }
+     if(auto rc=audio.SetPlayoutDevice(webrtc::AudioDeviceModule::kDefaultDevice))
+       return failed("SetPlayoutDevice",rc);
+     if(auto rc=audio.InitSpeaker())return failed("InitSpeaker",rc);
+     // Unplugging a device can clear both ADM flags before the next poll.
+     // Restore playout from the enabled remote track, even in that case.
+     if(want_playout){
+       if(auto rc=audio.InitPlayout())return failed("InitPlayout",rc);
+       if(auto rc=audio.StartPlayout())return failed("StartPlayout",rc);
+     }
+     endpoint=id;
+   }
+   return {true,audio.Playing(),{}};
+ }
+};
 struct rpv_session {
  std::shared_ptr<viewer_mf::MetricsWindow> metrics=std::make_shared<viewer_mf::MetricsWindow>();rpv_callbacks cb{};std::string handle,quality,network_mode="auto",access_ticket,owner_device,grant,exchange_id;
  std::string pending_quality;
@@ -87,15 +132,21 @@ struct rpv_session {
  std::map<uint64_t,std::string> requests;std::map<int,std::unique_ptr<Peer>> peers;
  struct Watched{webrtc::scoped_refptr<webrtc::DataChannelInterface> dc;std::unique_ptr<Channel> observer;int peer;};std::vector<Watched> channels;
  webrtc::scoped_refptr<webrtc::DataChannelInterface> input,pointer,clip;
+ webrtc::scoped_refptr<webrtc::DataChannelInterface> ack_channel;
+ int64_t ack_deadline=0;
+ enum class AfterAck { retire, reconnect, close } after_ack=AfterAck::retire;
  std::unique_ptr<webrtc::Thread> net,worker,signaling;webrtc::scoped_refptr<webrtc::PeerConnectionFactoryInterface> factory;webrtc::scoped_refptr<webrtc::AudioDeviceModule> adm;
  webrtc::WinsockInitializer sockets;std::atomic<bool> clock_stop{false};std::mutex clock_mutex;std::condition_variable clock_cv;std::thread clock;std::shared_ptr<std::atomic<bool>> lifetime=std::make_shared<std::atomic<bool>>(true);
- std::mutex frame_mutex;rpv_frame* latest=nullptr;bool frame_pending=false;std::atomic<int> active_video{0};std::atomic<uint64_t> video_generation{0},received{0},dropped{0};uint64_t presented=0,last_frames=0,last_bytes=0;int64_t last_stats_at=0;
+ std::mutex frame_mutex;rpv_frame* latest=nullptr;std::optional<uint64_t> frame_pending;
+ std::atomic<int> active_video{0};std::atomic<uint64_t> video_generation{0},received{0},dropped{0};uint64_t presented=0,last_frames=0,last_bytes=0,frames_at_start=0;int64_t last_stats_at=0;
  viewer_rdpt::FrameWatermark frame_watermark;
  int displayed_peer=0;
  // Commit desktop transport before the first renderer submission and keep it for the session.
  static constexpr int rdpt_peer=0x7FFF0001;
  bool rdpt_channel_retry=false, poll_answer=false;
- bool rdpt_channel_created=false,rdpt_attempted=false,rdpt_committed=false,rdpt_recovering=false;int64_t rdpt_channel_at=0;uint64_t rdpt_last_bytes=0;
+ bool rdpt_attempted=false,rdpt_committed=false,rdpt_recovering=false;
+ static constexpr int64_t rdpt_start_timeout_ms=10000;
+ int64_t rdpt_start_deadline=0;uint64_t rdpt_last_bytes=0;
  uint64_t prior_session_bytes=0,accounted_transport_bytes=0,rdpt_prev_packets=0,rdpt_prev_lost=0;
  bool have_rdpt_loss_sample=false;
  std::atomic<bool> rdpt_direct_delivery{false};
@@ -120,6 +171,7 @@ struct rpv_session {
  }
  // The one place that turns a stop reason into the sentence the user reads.
  static std::string rdpt_message(const std::string& r){
+   if(r=="startup_timeout")return "已收到主机欢迎消息，但 RDPT 控制通道在 10 秒内未能启动，请检查主机版本和网络。";
    if(r=="no_candidates"||r=="socket")return "本机网络无法创建 UDP 通道，无法使用抗丢包线路。";
    if(r=="no_path"||r=="host_no_path")return "无法建立 UDP 通道：服务器中转不通，当前网络可能屏蔽了 UDP。";
    if(r=="no_answer"||r=="channel")return "主机端没有响应抗丢包线路请求，主机端可能版本过旧。";
@@ -134,8 +186,10 @@ struct rpv_session {
    return "抗丢包线路建立失败（"+r+"）。";
  }
  void start_rdpt(){
-   if(!welcomed||rdpt_attempted||rdpt_committed||!open(rdpt_channel)||closed||state==RPV_FAILED)return;
-   rdpt_attempted=true;rdpt_channel_at=0;event("RDPT_BEGIN");rdpt_last_bytes=0;
+   if(!welcomed||rdpt||rdpt_committed||closed||state==RPV_FAILED)return;
+   if(now()>=rdpt_start_deadline){give_up_rdpt("startup_timeout");return;}
+   if(rdpt_attempted||!open(rdpt_channel))return;
+   rdpt_attempted=true;event("RDPT_BEGIN");rdpt_last_bytes=0;
    accounted_transport_bytes=0;rdpt_prev_packets=0;rdpt_prev_lost=0;have_rdpt_loss_sample=false;
    rdpt_direct_delivery.store(false,std::memory_order_release);
    if (!rdpt_channel->Send(webrtc::DataBuffer("rdpt-strict"))) { give_up_rdpt("channel"); return; }
@@ -168,8 +222,9 @@ struct rpv_session {
    rdpt_direct_delivery.store(false,std::memory_order_release);
    if(!rdpt)return;
    fold_transport_bytes();
-   auto reason=rdpt->reason();rdpt_committed=rdpt_committed||rdpt->committed();rdpt.reset();accounted_transport_bytes=0;rdpt_prev_packets=0;rdpt_prev_lost=0;have_rdpt_loss_sample=false;
-   if(closed||reason=="close"||reason=="reconnect")return;
+   auto reason=rdpt->reason();rdpt_committed=rdpt_committed||rdpt->committed();
+   // Keep the stopped transport available to the terminal diagnostics callback.
+   if(closed||reason=="close"||reason=="reconnect"){rdpt.reset();return;}
    give_up_rdpt(reason);
  }
  void stop_publication(){
@@ -177,7 +232,7 @@ struct rpv_session {
    rdpt_direct_delivery=false;
    frame_watermark.stop();
    if(latest){rpv_frame_release(latest);latest=nullptr;}
-   frame_pending=false;
+   frame_pending.reset();
  }
  void publish_frame(rpv_frame* frame){
    std::lock_guard lock(frame_mutex);
@@ -203,13 +258,41 @@ struct rpv_session {
  ~rpv_session(){shutdown();}
  static bool open(const webrtc::scoped_refptr<webrtc::DataChannelInterface>& c){return c&&c->state()==webrtc::DataChannelInterface::kOpen;}
  void event(const std::string& e){if(events.size()==48)events.erase(events.begin());events.push_back(std::to_string(now()-connect_at)+"ms "+e);}
- void notify(rpv_state s,const std::string& e=""){state=s;event(e.empty()?"STATE "+std::to_string(s):e);if(s==RPV_FAILED)std::cerr<<"VIEWER_FAILED elapsed_ms="<<now()-connect_at<<" reason="<<e<<'\n';if(cb.on_state)cb.on_state(cb.user,s,bytes(e));}
+ void notify(rpv_state s,const std::string& e=""){
+   state=s;
+   if(s==RPV_FAILED)std::cerr<<"VIEWER_FAILED elapsed_ms="<<now()-connect_at<<" reason="<<e<<'\n';
+   else event(e.empty()?"STATE "+std::to_string(s):e);
+   if(cb.on_state)cb.on_state(cb.user,s,bytes(e));
+ }
  void stream_status(const std::string& error={}){
    if(cb.on_stream)cb.on_stream(cb.user,video_generation.load(),bytes(quality),bytes(error));
  }
  void clear_clipboard(){
    has_pending_clipboard=false;
    pending_clipboard.clear();
+ }
+ void acknowledge(const webrtc::scoped_refptr<webrtc::DataChannelInterface>& channel,const char* ack){
+   if(!open(channel)||!channel->Send(webrtc::DataBuffer(ack))){
+     event(std::string(ack)+" send_failed");
+     return;
+   }
+   event(std::string(ack)+" sent");
+   ack_channel=channel;
+   ack_deadline=now()+200;
+   after_ack=AfterAck::retire;
+ }
+ bool draining_ack(){
+   if(!open(ack_channel)||!ack_channel->buffered_amount())return false;
+   if(now()<ack_deadline)return true;
+   event("SESSION_ACK drain_timeout");
+   return false;
+ }
+ void finish_failure(){
+   if(draining_ack())return; // The signaling clock retries without blocking SCTP callbacks.
+   ack_channel=nullptr;
+   if(after_ack==AfterAck::close)close();
+   else if(after_ack==AfterAck::reconnect)reconnect();
+   else retire_transport("failed");
  }
  void fail(const std::string& e){
    if(closed||state==RPV_FAILED)return;
@@ -219,13 +302,15 @@ struct rpv_session {
    epoch=0;welcomed=false;pending_release_all=false;
    poll_answer=false;requests.clear();pending_quality.clear();
    clear_clipboard();clipboard_opened=false;
-   active_video=0;
    stop_publication();
+   event("SESSION_FAILED reason="+e);
+   emit_stats(nullptr);
+   active_video=0;
    notify(RPV_FAILED,e);
    // A data-channel or SDP observer may be on the stack. Defer destruction
    // until it has returned, and never tear down a subsequent peer.
    post([this,generation=video_generation.load()]{
-     if(state==RPV_FAILED && generation==video_generation.load())retire_transport("failed");
+     if(state==RPV_FAILED && generation==video_generation.load())finish_failure();
    });
  }
   void post(std::function<void()> f){auto live=lifetime;signaling->PostTask([this,live,f=std::move(f)]{if(!live->load()||closed)return;try{f();}catch(const std::exception& e){fail(e.what());}});}
@@ -258,6 +343,31 @@ struct rpv_session {
    result.rdpt.password=ice.front().password;
    return result;
  }
+ RenderDevice render_device;
+ RenderStatus render;
+ int64_t next_render_poll=0;
+ bool render_poll_pending=false;
+ void update_render(RenderStatus status){
+   if(!status.error.empty()&&status.error!=render.error){
+     event("AUDIO_RENDER_ERROR "+status.error);
+     std::cerr<<"VIEWER_AUDIO error="<<status.error<<'\n';
+   }else if(status.ready&&!render.ready&&started)event("AUDIO_RENDER default");
+   render=std::move(status);
+ }
+ void poll_render(int64_t t){
+   if(!worker||!adm||render_poll_pending||t<next_render_poll)return;
+   next_render_poll=t+1000;
+   render_poll_pending=true;
+   const auto peer=peers.find(active_video.load());
+   const bool enabled=audio_enabled&&peer!=peers.end()&&peer->second->audio;
+   worker->PostTask([this,enabled]{
+     auto status=render_device.poll(*adm,enabled);
+     post([this,status=std::move(status)]{
+       render_poll_pending=false;
+       update_render(status);
+     });
+   });
+ }
  void init(const rpv_config& c){
  cb=c.callbacks;quality=copy(c.quality);if(quality.empty())quality="smooth";if(c.quality.size>32)throw std::runtime_error("Invalid quality");clipboard=c.clipboard_enabled;audio_enabled=c.audio_enabled;view_only=c.view_only;
    auto info=j::parse(copy(c.viewer_info_json));handle=info.at("handle").str();relay=true;if(info.has("ownerDevice"))owner_device=info.at("ownerDevice").str();if(info.has("grant"))grant=info.at("grant").str();if(info.has("network"))network_mode=info.at("network").str();if(info.has("accessTicket"))access_ticket=info.at("accessTicket").str();else if(info.has("access"))access_ticket=info.at("access").str();
@@ -279,11 +389,7 @@ struct rpv_session {
  // M144 Windows Core Audio defaults to kDefaultCommunicationDevice, which can
  // route silently to a headset/Bluetooth profile on Surface ARM64. Explicitly
  // select the system default render device on the worker thread.
- worker->BlockingCall([this]{
-   const int32_t dev_res=adm->SetPlayoutDevice(webrtc::AudioDeviceModule::kDefaultDevice);
-   const int32_t spk_res=adm->InitSpeaker();
-   std::cout<<"VIEWER_AUDIO playout_device=default set_res="<<dev_res<<" init_speaker_res="<<spk_res<<'\n';
- });
+ update_render(worker->BlockingCall([this]{return render_device.poll(*adm,false);}));
   clock=std::thread([this]{std::unique_lock lock(clock_mutex);while(!clock_stop.load()){clock_cv.wait_for(lock,20ms,[this]{return clock_stop.load();});if(!clock_stop.load())post([this]{tick();});}});
  }
  std::string sdp_attributes(std::string s){
@@ -331,13 +437,14 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
  void begin_peer(bool resume) {
    {std::lock_guard lock(frame_mutex);frame_watermark.begin(++video_generation);}
    stream_status();
+   frames_at_start=received.load();
    connect_at=now(); next_ping=next_stats=connect_at+1000;
    epoch=sequence=0; welcomed=false; cursor_subscribed=pointer_created=false; pointer_sequence=0;
    active_media_connected=false; idle_epoch_seen=0; idle_revision_seen=0;
    notify(RPV_CONNECTING,resume ? "正在重新连接" : "正在建立加密连接");
    primary=make_peer(); active_video=primary; sync_audio();
    create_channel(primary,"rdpplus-input-v1");
-   rdpt_channel_retry=false; rdpt_channel_created=false; rdpt_channel_at=0;
+   rdpt_channel_retry=false; rdpt_start_deadline=0;
    offer(primary);
  }
  void start(){if(started)throw std::runtime_error("Session already started");started=true;begin_peer(false);}
@@ -353,7 +460,7 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
      if(open(d))start_rdpt();
      else if(d->state()==webrtc::DataChannelInterface::kClosed) {
         // Re-open the same control channel once if DCEP closes before it opens.
-        // The creation deadline is reset only for the replacement channel.
+        // The replacement shares the original welcome deadline.
        post([this,id,d]{
          if(id!=primary || d!=rdpt_channel || state==RPV_FAILED)return;
          if(!rdpt_channel_retry && !rdpt_committed &&
@@ -361,10 +468,7 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
            if(rdpt) { rdpt->stop("early_channel_close", false); rdpt.reset(); }
            rdpt_channel=nullptr; rdpt_attempted=false; rdpt_channel_retry=true;
            event("RDPT_CHANNEL_RETRY");
-           if(rdpt_channel_created) {
-              rdpt_channel_at=now();
-              create_channel(primary,"rdpplus-rdpt-v1");
-            }
+           if(welcomed)create_channel(primary,"rdpplus-rdpt-v1");
          } else if(rdpt)stop_rdpt("channel_closed",false);
          else give_up_rdpt("channel_closed");
        });
@@ -433,11 +537,26 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
   return "远端会话已关闭 (session-closed:"+safe+")";
  }
  void deliver(const webrtc::scoped_refptr<webrtc::DataChannelInterface>& d,const webrtc::DataBuffer& b){
- if(!b.binary){std::string text(b.data.cdata<char>(),b.size());if(text=="session-takeover"){d->Send(webrtc::DataBuffer("session-takeover-ack"));fail("会话已被另一台设备接管");}else if(text.starts_with("session-closed:")){fail(session_closed_reason(text.substr(std::string("session-closed:").size())));}return;}
+ if(!b.binary){
+   const std::string text(b.data.cdata<char>(),b.size());
+   if(text=="session-takeover"){
+     acknowledge(d,"session-takeover-ack");
+     fail("会话已被另一台设备接管");
+   }else if(text.starts_with("session-closed:")){
+     acknowledge(d,"session-closed-ack");
+     fail(session_closed_reason(text.substr(std::string("session-closed:").size())));
+   }
+   return;
+ }
  auto msg=rp::decode({b.data.data(),b.size()});if(!msg)return;
  if(msg->type==rp::Type::welcome){if(epoch&&epoch!=msg->epoch)throw std::runtime_error("Session epoch changed");epoch=msg->epoch;width.store(uint32_t(rp::get(msg->payload,0,4)),std::memory_order_relaxed);height.store(uint32_t(rp::get(msg->payload,4,4)),std::memory_order_relaxed);if(!welcomed){welcomed=true;
      if(state==RPV_FAILED)return;
-     create_channel(primary,"rdpplus-clipboard-v1");
+     rdpt_start_deadline=now()+rdpt_start_timeout_ms;
+     event("RDPT_WELCOME");
+     if(!rdpt_channel)create_channel(primary,"rdpplus-rdpt-v1");
+     else start_rdpt(); // An incoming channel may already be open.
+     if(state==RPV_FAILED)return;
+     if(!clip)create_channel(primary,"rdpplus-clipboard-v1");
    }
    if(!rdpt_recovering && state!=RPV_FAILED)notify(RPV_CONNECTED);}
  if(msg->epoch!=epoch)return;
@@ -446,10 +565,8 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
  if(msg->type!=rp::Type::welcome&&msg->sequence<=last_delivered)return;last_delivered=msg->sequence;
  if(msg->type==rp::Type::cursor){uint64_t applied=rp::get(msg->payload,0,8);last_applied=applied;auto it=input_times.find(applied);if(it!=input_times.end()){input_samples.push_back(double(now()-it->second));if(input_samples.size()>1024)input_samples.pop_front();input_times.erase(input_times.begin(),std::next(it));}auto capabilities=rp::get(msg->payload,18,2);if((capabilities&16)&&!view_only&&!pointer_created){pointer_created=true;create_channel(primary,"rdpplus-pointer-v1");}if((capabilities&4)&&(view_only||cursor_images_requested)&&!cursor_subscribed){
      cursor_subscribed=send(rp::Type::cursor_subscribe,{});
-   }if(welcomed){
-     if(!(capabilities&64)){event("RDPT_GIVE_UP reason=host_no_capability");fail("这台电脑的主机端版本过旧或不支持抗丢包线路，请升级主机端。");return;}
-     if(!rdpt_channel_created){rdpt_channel_created=true;rdpt_channel_at=now();create_channel(primary,"rdpplus-rdpt-v1");}
- }}
+   }
+ }
  if(msg->type==rp::Type::pong){auto stamp=rp::get(msg->payload,0,8);auto it=pings.find(stamp);if(it!=pings.end()){latest_rtt=double(now()-it->second);pings.erase(it);}}
  if(cb.on_wire_message){std::string raw(reinterpret_cast<const char*>(b.data.data()),b.size());cb.on_wire_message(cb.user,bytes(raw));}
  }
@@ -462,14 +579,16 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
    if(!frame_watermark.active(generation)){rpv_frame_release(out);return;}
    if(latest){rpv_frame_release(latest);++dropped;}
    latest=out;
-   if(frame_pending)return;
-   frame_pending=true;
+   if(frame_pending==generation)return;
+   frame_pending=generation;
    post([this,generation]{
      rpv_frame* frame;
      {
        std::lock_guard lock(frame_mutex);
-       if(generation!=video_generation.load())return;
-       frame=latest;latest=nullptr;frame_pending=false;
+       // Only the task that owns this slot may consume or clear it.
+       if(frame_pending!=generation)return;
+       frame_pending.reset();
+       frame=latest;latest=nullptr;
      }
      if(frame){deliver_video_frame(frame);rpv_frame_release(frame);}
    });
@@ -571,6 +690,8 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
  }
  // Signaling thread only. Unregister observers before closing their channels.
  void retire_transport(const std::string& reason){
+   ack_channel=nullptr;
+   after_ack=AfterAck::retire;
    stop_publication();
    release();
    epoch=0;welcomed=false;pending_release_all=false;
@@ -581,20 +702,22 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
      rdpt->stop(reason,reason=="close");
      rdpt.reset();
    }
-   rdpt_channel=nullptr;rdpt_channel_created=false;rdpt_channel_at=0;
+   rdpt_channel=nullptr;rdpt_start_deadline=0;
    rdpt_attempted=rdpt_committed=rdpt_recovering=false;
    while(!peers.empty())retire(peers.begin()->first);
    input=pointer=clip=nullptr;clipboard_opened=false;
    input_times.clear();pings.clear();input_pongs.clear();pointer_pongs.clear();
    last_bytes=rdpt_last_bytes=accounted_transport_bytes=rdpt_prev_packets=rdpt_prev_lost=0;
    have_rdpt_loss_sample=have_packet_sample=have_video_stage_sample=false;
+   audio_packets=audio_samples=0;audio_energy=-1;
    latest_input=latest_rtt=-1;lost_at=0;last_delivered=last_applied=0;
    primary_sent=active_media_connected=false;
  }
  void reconnect(){
+   if(draining_ack()){if(after_ack!=AfterAck::close)after_ack=AfterAck::reconnect;return;}
    retire_transport("reconnect");
    // A failed state must be left before a failed resume can be reported.
-   state=RPV_CONNECTING;connect_at=now();
+   state=RPV_CONNECTING;connect_at=now();frames_at_start=received.load();
    request("resume-connect");
  }
  void set_quality(const std::string& value){
@@ -610,17 +733,48 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
    request("resume-connect");
  }
  static double percentile(std::vector<double> values,double p){if(values.empty())return -1;std::sort(values.begin(),values.end());return values[size_t(std::ceil(p*values.size()))-1];}
- void stats(const webrtc::RTCStatsReport& r,int id){if(closed||id!=active_video.load())return;rpv_stats s{};s.struct_size=sizeof(s);s.frames_received=received;s.frames_decoded=received;s.frames_presented=presented;s.frames_dropped=dropped;s.rtt_ms=latest_rtt;s.input_rtt_ms=latest_input;s.decode_ms=-1;s.jitter_buffer_ms=-1;s.width=width.load(std::memory_order_relaxed);s.height=height.load(std::memory_order_relaxed);s.view_only=view_only;s.input_applied_sequence=last_applied;s.loss_percent=-1;int64_t t=now();s.fps=last_stats_at?double(received-last_frames)*1000/std::max<int64_t>(1,t-last_stats_at):0;auto interval_ms=last_stats_at?std::max<int64_t>(1,t-last_stats_at):1000;last_frames=received;last_stats_at=t;
- double buffer_target_ms=-1,buffer_minimum_ms=-1;uint64_t nack_count=0,pli_count=0,fir_count=0;std::map<std::string,const webrtc::RTCStats*> byid;for(auto& stat:r)byid[stat.id()]=&stat;
+ uint64_t audio_packets=0,audio_samples=0;
+ double audio_energy=-1;
+ void stats(const webrtc::RTCStatsReport& report,int id){
+   if(closed||state==RPV_FAILED||!id||id!=active_video.load())return;
+   emit_stats(&report);
+ }
+ // A terminal snapshot is synchronous. The peer may already be gone and an
+ // asynchronous GetStats callback could arrive after the next generation.
+ void emit_stats(const webrtc::RTCStatsReport* report){
+   rpv_stats s{};
+   s.struct_size=sizeof(s);
+   s.frames_received=received.load();s.frames_decoded=s.frames_received;
+   s.frames_presented=presented;s.frames_dropped=dropped.load();
+   s.rtt_ms=latest_rtt;s.input_rtt_ms=latest_input;s.decode_ms=-1;s.jitter_buffer_ms=-1;
+   s.width=width.load(std::memory_order_relaxed);s.height=height.load(std::memory_order_relaxed);
+   s.view_only=view_only;s.input_applied_sequence=last_applied;s.loss_percent=-1;
+   const int64_t t=now();
+   const auto interval_ms=last_stats_at?std::max<int64_t>(1,t-last_stats_at):1000;
+   s.fps=last_stats_at?double(s.frames_received-last_frames)*1000/interval_ms:0;
+   last_frames=s.frames_received;last_stats_at=t;
+   double buffer_target_ms=-1,buffer_minimum_ms=-1;
+   uint64_t nack_count=0,pli_count=0,fir_count=0;
+   if(report){
+     const auto& r=*report;
+     audio_packets=audio_samples=0;audio_energy=-1;
+     for(auto* in:r.GetStatsOfType<webrtc::RTCInboundRtpStreamStats>())if(in->kind=="audio"){
+       if(in->packets_received)audio_packets=*in->packets_received;
+       if(in->total_samples_received)audio_samples=*in->total_samples_received;
+       if(in->total_audio_energy)audio_energy=*in->total_audio_energy;
+     }
+     std::map<std::string,const webrtc::RTCStats*> byid;for(auto& stat:r)byid[stat.id()]=&stat;
  for(auto* pair:r.GetStatsOfType<webrtc::RTCIceCandidatePairStats>())if(pair->nominated==true&&pair->state=="succeeded"){if(pair->current_round_trip_time)s.rtt_ms=*pair->current_round_trip_time*1000;bool relayed=false;for(auto& cid:{pair->local_candidate_id,pair->remote_candidate_id})if(cid&&byid.contains(*cid)){auto* candidate=byid[*cid];if(candidate->type()==webrtc::RTCLocalIceCandidateStats::kType){auto* c=static_cast<const webrtc::RTCLocalIceCandidateStats*>(candidate);if(c->candidate_type=="relay")relayed=true;}else if(candidate->type()==webrtc::RTCRemoteIceCandidateStats::kType){auto* c=static_cast<const webrtc::RTCRemoteIceCandidateStats*>(candidate);if(c->candidate_type=="relay")relayed=true;}}s.relayed=relayed;path="服务器中转";}
  for(auto* in:r.GetStatsOfType<webrtc::RTCInboundRtpStreamStats>())if(in->kind=="video"){if(in->nack_count)nack_count=*in->nack_count;if(in->pli_count)pli_count=*in->pli_count;if(in->fir_count)fir_count=*in->fir_count;if(in->packets_received)s.packets_received=*in->packets_received;if(in->packets_lost)s.packets_lost=*in->packets_lost;if(in->jitter_buffer_delay&&in->jitter_buffer_emitted_count){auto delay=*in->jitter_buffer_delay;auto count=*in->jitter_buffer_emitted_count;if(have_video_stage_sample&&count>previous_jitter_count){if(in->jitter_buffer_target_delay)buffer_target_ms=(*in->jitter_buffer_target_delay-previous_target_delay)*1000/(count-previous_jitter_count);if(in->jitter_buffer_minimum_delay)buffer_minimum_ms=(*in->jitter_buffer_minimum_delay-previous_min_delay)*1000/(count-previous_jitter_count);}if(in->jitter_buffer_target_delay)previous_target_delay=*in->jitter_buffer_target_delay;if(in->jitter_buffer_minimum_delay)previous_min_delay=*in->jitter_buffer_minimum_delay;if(have_video_stage_sample&&count>previous_jitter_count&&delay>=previous_jitter_delay)s.jitter_buffer_ms=(delay-previous_jitter_delay)*1000/(count-previous_jitter_count);previous_jitter_delay=delay;previous_jitter_count=count;}
  if(in->total_decode_time&&in->frames_decoded){auto time=*in->total_decode_time;auto count=*in->frames_decoded;if(have_video_stage_sample&&count>previous_decode_count&&time>=previous_decode_time)s.decode_ms=(time-previous_decode_time)*1000/(count-previous_decode_count);previous_decode_time=time;previous_decode_count=count;}have_video_stage_sample=true;if(in->bytes_received){s.mbps=double(*in->bytes_received-last_bytes)*8/1000/interval_ms;last_bytes=*in->bytes_received;}}
  loss_percent=-1;
  if(have_packet_sample&&s.packets_received>=previous_packets&&s.packets_lost>=previous_lost){auto good=s.packets_received-previous_packets,bad=s.packets_lost-previous_lost;if(good+bad)loss_percent=double(bad)*100/(good+bad);}
  previous_packets=s.packets_received;previous_lost=s.packets_lost;have_packet_sample=true;
+   }
  // Only RDPT contributes desktop traffic.
  uint64_t rdpt_transport_dropped=0;
- if(rdpt&&rdpt->active()){
+ const bool with_transport=rdpt&&(rdpt->active()||!report);
+ if(with_transport){
    s.rtt_ms=rdpt->rtt_ms();s.relayed=rdpt->relayed();path="抗丢包线路·服务器中转";
    auto b=rdpt->bytes();
    if(b>accounted_transport_bytes){prior_session_bytes+=(b-accounted_transport_bytes);accounted_transport_bytes=b;}
@@ -635,7 +789,7 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
    s.packets_received=rp;s.packets_lost=rl;
  }else{s.mbps=0;rdpt_last_bytes=0;}
  if(rdpt_recovering)path="抗丢包线路恢复中…";
- {s.decode_ms=-1;s.jitter_buffer_ms=-1;if(!(rdpt&&rdpt->active())){s.packets_received=s.packets_lost=0;loss_percent=-1;}}
+ {s.decode_ms=-1;s.jitter_buffer_ms=-1;if(!with_transport){s.packets_received=s.packets_lost=0;loss_percent=-1;}}
  s.total_bytes=prior_session_bytes;
  s.loss_percent=loss_percent;
  s.transport_dropped=dropped.load()+rdpt_transport_dropped;s.generation=video_generation.load();
@@ -645,23 +799,30 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
      s.idle=idle.active; s.idle_epoch=idle.epoch; s.idle_revision=idle.revision;
    }
  }
- uint64_t audio_packets=0,audio_samples=0;double audio_energy=-1;for(auto* in:r.GetStatsOfType<webrtc::RTCInboundRtpStreamStats>())if(in->kind=="audio"){if(in->packets_received)audio_packets=*in->packets_received;if(in->total_samples_received)audio_samples=*in->total_samples_received;if(in->total_audio_energy)audio_energy=*in->total_audio_energy;}
  bool video_processor=false;
  double decode50=-1,decode95=-1,read50=-1,read95=-1,convert50=-1,convert95=-1;{std::lock_guard lock(metrics->mutex);auto& m=metrics->samples;convert50=percentile(m.convert_ms,.5);convert95=percentile(m.convert_ms,.95);if(m.frames){decode50=percentile(m.decode_ms,.5);decode95=percentile(m.decode_ms,.95);read50=percentile(m.readback_ms,.5);read95=percentile(m.readback_ms,.95);s.hardware_decoder=m.d3d11;video_processor=m.video_processor;}}
  while(!input_pongs.empty()&&input_pongs.front().received<=t-5000)input_pongs.pop_front();
  std::vector<double> inputs;for(const auto& pong:input_pongs)inputs.push_back(pong.rtt);s.input_rtt_ms=inputs.empty()?-1:inputs.back();
  while(!pointer_pongs.empty()&&pointer_pongs.front().received<=t-5000)pointer_pongs.pop_front();std::vector<double> pointer_values;for(auto& pong:pointer_pongs)pointer_values.push_back(pong.rtt);
- std::vector<double> applied(input_samples.begin(),input_samples.end());std::ostringstream text;text<<std::fixed<<std::setprecision(3)<<"RTT "<<s.rtt_ms<<" ms · "<<s.fps<<" FPS · "<<s.mbps<<" Mbps · "<<width<<'x'<<height<<" · "<<path<<"\n"<<"input_rtt_p50_ms="<<percentile(inputs,.5)<<" input_rtt_p95_ms="<<percentile(inputs,.95)<<" decode_p50_ms="<<decode50<<" decode_p95_ms="<<decode95<<" readback_i420_p50_ms="<<read50<<" readback_i420_p95_ms="<<read95<<" i420_rgba_p50_ms="<<convert50<<" i420_rgba_p95_ms="<<convert95<<"\n"<<"input_rtt_samples="<<inputs.size()<<" input_applied_p50_ms="<<percentile(applied,.5)<<" input_applied_p95_ms="<<percentile(applied,.95)<<" input_applied_sequence="<<last_applied<<" loss_percent="<<loss_percent<<" video_processor="<<video_processor<<" media_mode="<<media_mode<<"\n"<<"audio_packets_received="<<audio_packets<<" audio_samples_received="<<audio_samples<<" audio_energy="<<audio_energy<<" audio_playout="<<(adm&&adm->Playing()?1:0)<<"\n"<<"frames_received="<<received<<" frames_presented="<<presented<<" frames_dropped="<<dropped<<" jitter_buffer_ms="<<s.jitter_buffer_ms<<" packets_lost="<<s.packets_lost<<" packets_received="<<s.packets_received<<"\n";
+ std::vector<double> applied(input_samples.begin(),input_samples.end());std::ostringstream text;text<<std::fixed<<std::setprecision(3)<<"RTT "<<s.rtt_ms<<" ms · "<<s.fps<<" FPS · "<<s.mbps<<" Mbps · "<<width<<'x'<<height<<" · "<<path<<"\n"<<"input_rtt_p50_ms="<<percentile(inputs,.5)<<" input_rtt_p95_ms="<<percentile(inputs,.95)<<" decode_p50_ms="<<decode50<<" decode_p95_ms="<<decode95<<" readback_i420_p50_ms="<<read50<<" readback_i420_p95_ms="<<read95<<" i420_rgba_p50_ms="<<convert50<<" i420_rgba_p95_ms="<<convert95<<"\n"<<"input_rtt_samples="<<inputs.size()<<" input_applied_p50_ms="<<percentile(applied,.5)<<" input_applied_p95_ms="<<percentile(applied,.95)<<" input_applied_sequence="<<last_applied<<" loss_percent="<<loss_percent<<" video_processor="<<video_processor<<" media_mode="<<media_mode<<"\n"<<"audio_packets_received="<<audio_packets<<" audio_samples_received="<<audio_samples
+     <<" audio_energy="<<std::setprecision(15)<<audio_energy<<std::setprecision(3)
+     <<" audio_playout="<<render.playing<<" audio_render="<<(render.ready?"default":"unavailable")
+     <<" audio_error="<<(render.error.empty()?"none":render.error)<<"\n"<<"frames_received="<<s.frames_received<<" frames_presented="<<presented<<" frames_dropped="<<dropped<<" jitter_buffer_ms="<<s.jitter_buffer_ms<<" packets_lost="<<s.packets_lost<<" packets_received="<<s.packets_received<<"\n";
+ if(!report)text<<"terminal=1 zero_frames="<<(s.frames_received==frames_at_start)<<" generation="<<s.generation<<"\n";
  text<<"input_path=primary input_p50="<<percentile(inputs,.5)<<" input_p95="<<percentile(inputs,.95)<<" input_max="<<(inputs.empty()?-1:*std::max_element(inputs.begin(),inputs.end()))<<" input_n="<<inputs.size()<<" window_ms=5000\n";
  text<<"input_path=pointer input_p50="<<percentile(pointer_values,.5)<<" input_p95="<<percentile(pointer_values,.95)<<" input_max="<<(pointer_values.empty()?-1:*std::max_element(pointer_values.begin(),pointer_values.end()))<<" input_n="<<pointer_values.size()<<" window_ms=5000 pointer_transport="<<"relay"<<"\n";if(rdpt)text<<rdpt->sample()<<"\n";text<<"TREND fps="<<s.fps<<" buffer="<<s.jitter_buffer_ms<<"ms decode="<<s.decode_ms<<"ms input_p50="<<percentile(inputs,.5)<<" input_p95="<<percentile(inputs,.95)<<"\n";
  text<<"DROP core_latest_frame_replaced="<<dropped<<" source=explicit_counters renderer_drop=unknown\n";text<<"jitter_buffer_target_ms="<<buffer_target_ms<<" jitter_buffer_minimum_ms="<<buffer_minimum_ms<<" nack_count="<<nack_count<<" pli_count="<<pli_count<<" fir_count="<<fir_count<<" playout_min_ms=0 playout_max_ms=20\n";for(auto& e:events)text<<e<<'\n';diagnostics=text.str();s.path=bytes(path);s.diagnostics=bytes(diagnostics);if(cb.on_stats)cb.on_stats(cb.user,&s);
  }
- void tick(){if(!started||state==RPV_FAILED)return;const auto t=now();
+ void tick(){
+ if(state==RPV_FAILED){if(ack_channel)finish_failure();return;}
+ if(!started)return;const auto t=now();
+ poll_render(t);
  if(poll_answer){poll_answer=false;request("answer");}
  if(pending_release_all&&epoch&&!view_only&&!closed)send(rp::Type::release_all,{});
  if(clipboard&&has_pending_clipboard&&open(clip))flush_clipboard_channel();
- if(!rdpt&&rdpt_channel_created&&!rdpt_committed&&rdpt_channel_at&&!open(rdpt_channel)&&t-rdpt_channel_at>10000){give_up_rdpt("channel_create");return;}
- if(rdpt){rdpt->tick();if(rdpt->stopped())finish_rdpt();}else if(!rdpt_attempted&&rdpt_channel_created)start_rdpt();/* also covers a channel that opened before its observer */if(state==RPV_FAILED)return;
+ if(welcomed&&!rdpt&&!rdpt_committed)start_rdpt(); // Includes the channel startup deadline.
+ if(rdpt){rdpt->tick();if(rdpt->stopped())finish_rdpt();}
+ if(state==RPV_FAILED)return;
  if(rdpt) {
    const auto idle=rdpt->idle_status();
    if(idle.epoch>=idle_epoch_seen && idle.revision>idle_revision_seen) {
@@ -681,12 +842,30 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
  }
  void close(){
    if(closed)return;
+   if(draining_ack()){after_ack=AfterAck::close;return;}
    retire_transport("close");
    clear_clipboard();
    closed=true;
    notify(RPV_CLOSED,"会话已结束");
  }
- void shutdown(){clock_stop=true;clock_cv.notify_one();if(clock.joinable())clock.join();if(signaling&&signal_started){signaling->BlockingCall([this]{close();lifetime->store(false);});}else lifetime->store(false);{std::lock_guard lock(frame_mutex);if(latest){rpv_frame_release(latest);latest=nullptr;}}factory=nullptr;adm=nullptr;if(signaling)signaling->Stop();if(worker)worker->Stop();if(net)net->Stop();if(mf_started){MFShutdown();mf_started=false;}}
+ void shutdown(){
+   clock_stop=true;clock_cv.notify_one();if(clock.joinable())clock.join();
+   if(signaling&&signal_started){
+     // Destruction can race the failed-state callback. Keep the signaling
+     // thread pumping while the final ACK drains, even after the clock stops.
+     while(!signaling->BlockingCall([this]{
+       close();
+       if(closed)lifetime->store(false);
+       return closed;
+     }))std::this_thread::sleep_for(10ms);
+   }else lifetime->store(false);
+   {std::lock_guard lock(frame_mutex);if(latest){rpv_frame_release(latest);latest=nullptr;}}
+   // No more polls can be scheduled. Drain an in-flight poll before releasing the ADM.
+   if(worker&&signal_started)worker->BlockingCall([]{});
+   factory=nullptr;adm=nullptr;
+   if(signaling)signaling->Stop();if(worker)worker->Stop();if(net)net->Stop();
+   if(mf_started){MFShutdown();mf_started=false;}
+ }
 };
 extern "C" {
 uint32_t rpv_abi_version(){return 3;}

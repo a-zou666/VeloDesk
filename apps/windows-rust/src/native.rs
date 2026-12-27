@@ -215,14 +215,20 @@ pub fn set_ime_enabled(hwnd: HWND, enabled: bool) {
 }
 pub fn touch_keyboard(hwnd: HWND) -> windows::core::Result<windows::UI::ViewManagement::InputPane> {
     use windows::{UI::ViewManagement::InputPane, Win32::System::WinRT::IInputPaneInterop};
-    const RO_INIT_MULTITHREADED: u32 = 1;
-    const RPC_E_CHANGED_MODE: u32 = 0x8001_0106;
-    let hr = unsafe { RoInitializeRaw(RO_INIT_MULTITHREADED) } as u32;
-    if hr != 0 && hr != RPC_E_CHANGED_MODE {
-        return Err(windows::core::Error::from_hresult(windows::core::HRESULT(hr as i32)));
+    const RO_INIT_SINGLETHREADED: u32 = 2;
+    const RPC_E_CHANGED_MODE: i32 = -0x7FF_EFEFA;
+    // The Slint/winit UI thread is already an apartment.  Request an STA for
+    // WinRT and accept an existing apartment with a different model instead
+    // of poisoning the UI thread with a second initialization attempt.
+    let hr = unsafe { RoInitializeRaw(RO_INIT_SINGLETHREADED) };
+    if hr < 0 && hr != RPC_E_CHANGED_MODE {
+        return Err(windows::core::Error::from_hresult(windows::core::HRESULT(hr)));
     }
     let interop = windows::core::factory::<InputPane, IInputPaneInterop>()?;
     unsafe { interop.GetForWindow(hwnd) }
+}
+pub fn is_foreground_window(hwnd: HWND) -> bool {
+    unsafe { GetForegroundWindowRaw() == hwnd.0 as isize }
 }
 pub fn is_touch_keyboard_focus_window() -> bool {
     let hwnd = unsafe { GetForegroundWindowRaw() };

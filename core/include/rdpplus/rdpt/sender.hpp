@@ -292,8 +292,16 @@ class Sender {
         // A feedback sampled while the tail was queued can arrive *after*
         // the last original leaves. Wait a round trip from the actual send,
         // including when several originals shared a successful bundle.
-        const int64_t tail_us = budget_ ? budget_->originals_finished_at(nack.frame, b) : st.capture_us;
-        if (budget_ && (tail_us < 0 || now_us - tail_us < rtt_us)) continue;
+        // A missing budget tail means the original is still in flight, or the
+        // accounting was reset by a queue flush. Use the frame's enqueue time
+        // as a conservative tail so recovery still gets a repair opportunity.
+        const int64_t measured_tail = budget_ ? budget_->originals_finished_at(nack.frame, b) : -1;
+        if (budget_ && measured_tail < 0) {
+          if (!(st.key || st.recovery)) continue;
+          if (now_us - st.capture_us < rtt_us + queue_delay_us) continue;
+        }
+        const int64_t tail_us = measured_tail >= 0 ? measured_tail : st.capture_us;
+        if (measured_tail >= 0 && now_us - tail_us < rtt_us) continue;
         const auto deadline = horizon_us + (st.key || st.recovery ? tail_us + queue_delay_us : st.capture_us);
         if (now_us > deadline) continue;
         if (now_us - st.last_repair[b] < rtt_us * 9 / 10) continue;  // the previous repair is still in flight

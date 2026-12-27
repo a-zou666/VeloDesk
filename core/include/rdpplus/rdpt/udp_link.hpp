@@ -64,6 +64,8 @@ class UnifiedPacer {
   // Earn one normal pacing slot per full window of original media, with
   // no accumulated burst and no credit for parity or retransmissions.
   static constexpr size_t sliding_window_bytes = max_window_shards * (max_shard_payload + shard_wire_overhead);
+  // Repairs are useful only while the receiver's NACK is fresh.
+  static constexpr int64_t repair_max_age_us = 180000;
   static constexpr int64_t t1_max_age_us = 120000;
   static constexpr size_t t1_backup_min_bytes = 9600;
 
@@ -72,6 +74,25 @@ class UnifiedPacer {
     enqueue_class(std::move(datagram), cls, now_us);
   }
   void enqueue_class(std::vector<uint8_t> datagram, PacedClass cls, int64_t now_us) {
+    if (cls == PacedClass::repair) {
+      auto& repairs = queues_[size_t(PacedClass::repair)];
+      const auto incoming = decode_shard(datagram.data(), datagram.size(), true);
+      // Keep the newest copy of a repair request and discard packets that can
+      // no longer arrive within the receiver's NACK horizon.
+      for (auto it = repairs.begin(); it != repairs.end();) {
+        const bool stale = now_us - it->enqueued_us > repair_max_age_us;
+        const auto existing = incoming ? decode_shard(it->bytes.data(), it->bytes.size(), true) : std::nullopt;
+        const bool duplicate = incoming && existing && incoming->frame == existing->frame &&
+            incoming->block == existing->block && incoming->index == existing->index;
+        if (stale || duplicate) {
+          queued_bytes_ -= it->wire_bytes;
+          it = repairs.erase(it);
+          ++expired_repairs_;
+        } else {
+          ++it;
+        }
+      }
+    }
     PacedPacket pkt;
     pkt.wire_bytes = rdpt_wire_bytes(datagram.size());
     pkt.bytes = std::move(datagram);
@@ -155,11 +176,23 @@ class UnifiedPacer {
     expired_t1_ += dropped;
     return dropped;
   }
+  size_t expire_stale_repairs(int64_t now_us) {
+    auto& q = queues_[size_t(PacedClass::repair)];
+    size_t dropped = 0;
+    while (!q.empty() && now_us - q.front().enqueued_us > repair_max_age_us) {
+      queued_bytes_ -= q.front().wire_bytes;
+      q.pop_front();
+      ++dropped;
+    }
+    expired_repairs_ += dropped;
+    return dropped;
+  }
   std::vector<PacedPacket> take_ready(int64_t now_us, uint32_t pacing_bps, bool pack = false,
                                       ProtectionBudget* budget = nullptr) {
     std::vector<PacedPacket> ready;
     expire_stale_swfec(now_us, pacing_bps);
     expire_stale_t1(now_us, pacing_bps, budget);
+    expire_stale_repairs(now_us);
     if (!schedule_started_) {
       next_send_us_ = now_us;
       schedule_started_ = true;
@@ -228,6 +261,7 @@ class UnifiedPacer {
   int64_t next_send_us() const { return next_send_us_; }
   uint64_t expired_swfec() const { return expired_swfec_; }
   uint64_t expired_t1() const { return expired_t1_; }
+  uint64_t expired_repairs() const { return expired_repairs_; }
 
  private:
   static bool fits_bundle(const std::vector<PacedPacket>& group, const PacedPacket& next) {
@@ -257,6 +291,7 @@ class UnifiedPacer {
   uint64_t next_order_ = 0;
   uint64_t expired_swfec_ = 0;
   uint64_t expired_t1_ = 0;
+  uint64_t expired_repairs_ = 0;
   int64_t next_send_us_ = 0;
   bool schedule_started_ = false;
 };
@@ -401,8 +436,10 @@ class UdpLink {
     return locked_ ? std::optional<Candidate>(from_sockaddr(relay_address_)) : std::nullopt;
   }
   bool relayed() const { return locked(); }
-  bool relay_bound() const { return relay_bound_.load(); }
-  bool relay_peer_bound() const { return relay_peer_bound_.load(); }
+  bool relay_bound() const { return relay_bound_.load() &&
+      relay_bound_generation_.load() == bind_generation_.load(); }
+  bool relay_peer_bound() const { return relay_peer_bound_.load() &&
+      relay_peer_bound_generation_.load() == bind_generation_.load(); }
   int relay_refused() const { return relay_refused_.load(); }
   std::string path_kind() const {
     std::lock_guard lock(peer_mutex_);
@@ -414,7 +451,7 @@ class UdpLink {
   // Feedback is unpaced. All media and repair traffic must use queue()
   // so it shares one sequence space and one transmission budget.
   bool send_now(const std::vector<uint8_t>& datagram) {
-    if (!locked_ || relay_refused_ || !running_) return false;
+    if (!relay_ready() || !running_) return false;
     const auto c = decode_common(datagram.data(), datagram.size());
     if (!c || c->type != Type::feedback || !valid_control(datagram, negotiated()) || !accept_session(c->session)) return false;
     return seal_send(datagram.data(), datagram.size(), relay_address_);
@@ -568,12 +605,30 @@ class UdpLink {
     else ++send_failures_;
     return ok;
   }
+  bool relay_ready() const {
+    const uint64_t generation = bind_generation_.load();
+    return !relay_refused_.load() && relay_bound_.load() && relay_peer_bound_.load() &&
+        relay_bound_generation_.load() == generation &&
+        relay_peer_bound_generation_.load() == generation;
+  }
   void on_relay_reply(const uint8_t* p, size_t n) {
     auto reply = decode_relay_reply(p, n);
     if (!reply || reply->token != relay_token_ || reply->role != relay_role_) return;
-    if (reply->type == RelayType::refused) { relay_refused_ = reply->value ? reply->value : 255; return; }
+    std::lock_guard lock(peer_mutex_);
+    if (reply->type == RelayType::refused) {
+      relay_bound_ = false;
+      relay_peer_bound_ = false;
+      relay_bound_generation_ = relay_peer_bound_generation_ = 0;
+      relay_refused_ = reply->value ? reply->value : 255;
+      next_bind_us_ = link_now_us() + 200000;
+      return;
+    }
+    const uint64_t generation = bind_generation_.load();
+    relay_refused_ = 0;
     relay_bound_ = true;
+    relay_bound_generation_ = generation;
     relay_peer_bound_ = reply->value != 0;
+    relay_peer_bound_generation_ = reply->value != 0 ? generation : 0;
   }
   void dispatch_packet(const uint8_t* p, size_t n, bool recovered) {
     if (has_handler_ex_.load(std::memory_order_acquire)) {
@@ -658,7 +713,7 @@ class UdpLink {
         if (!configured_ || !same_address(relay_address_, from)) continue;
       }
       if (is_relay_control(buffer, size_t(n))) { on_relay_reply(buffer, size_t(n)); continue; }
-      if (!relay_bound_ || !relay_peer_bound_ || relay_refused_) continue;
+      if (!relay_ready()) continue;
       if (loss_permille_ > 0) {
         if (dropping > 0) { --dropping; continue; }
         if (int(rng() % 1000) < loss_permille_) { dropping = loss_burst_ - 1; continue; }
@@ -686,14 +741,20 @@ class UdpLink {
   void send_binds(int64_t now) {
     if (now < next_bind_us_.load()) return;
     std::lock_guard lock(peer_mutex_);
-    if (!configured_ || relay_refused_ || now < next_bind_us_.load()) return;
+    if (!configured_ || now < next_bind_us_.load()) return;
+    if (relay_refused_.load()) {
+      ++bind_generation_;
+      relay_bound_ = false;
+      relay_peer_bound_ = false;
+      relay_bound_generation_ = relay_peer_bound_generation_ = 0;
+    }
     const auto d = encode_relay_bind(relay_role_, relay_token_, ++bind_nonce_, relay_user_, relay_pass_);
     if (!raw_send(d.data(), d.size(), relay_address_)) ++send_failures_;
     next_bind_us_ = now + (locked_ ? 5000000 : 200000);
   }
   void send_ping(int64_t now, uint32_t seq) {
     std::lock_guard lock(peer_mutex_);
-    if (!configured_ || !relay_bound_ || !relay_peer_bound_ || relay_refused_) return;
+    if (!configured_ || !relay_ready()) return;
     auto ping = encode_ping(Type::ping, 0, seq, uint32_t(now));
     if (seal_send(ping.data(), ping.size(), relay_address_))
       pending_pings_[seq % pending_pings_.size()] = Ping{seq, now};
@@ -793,7 +854,7 @@ class UdpLink {
         last_ping = now;
       }
       int64_t wait_us = 1000;
-      if (locked_ && !relay_refused_) {
+      if (locked_ && relay_ready()) {
         const uint32_t rate = pacing_bps_.load();
         std::vector<PacedPacket> ready;
         uint64_t epoch;
@@ -849,8 +910,10 @@ class UdpLink {
   uint8_t relay_role_ = relay_host;
   std::string relay_user_, relay_pass_;
   uint64_t bind_nonce_ = 0;
+  std::atomic<uint64_t> bind_generation_{0};
   std::atomic<int64_t> next_bind_us_{0};
   std::atomic<bool> relay_bound_{false}, relay_peer_bound_{false};
+  std::atomic<uint64_t> relay_bound_generation_{0}, relay_peer_bound_generation_{0};
   std::atomic<int> relay_refused_{0};
   std::atomic<double> rtt_ms_{0};
   std::atomic<int64_t> last_heard_us_{0}, relay_verified_us_{0};

@@ -325,6 +325,12 @@ func (b *broker) reply(r *http.Request, host bool, body string) (int, string) {
 		return http.StatusNoContent, ""
 	}
 	if host {
+		if b.active.answer != "" {
+			if b.active.answer != body {
+				return http.StatusConflict, "Answer already set"
+			}
+			return http.StatusNoContent, ""
+		}
 		if !validDescription(body, b.sealed) {
 			return http.StatusBadRequest, "Invalid SDP"
 		}

@@ -194,7 +194,10 @@ pub fn release_owner(owner: HWND) -> Result<(), String> {
 }
 
 pub fn set(owner: HWND, mode: Mode, tx: &Sender<Command>) -> Result<(), String> {
-    if mode == Mode::Off || unsafe { GetForegroundWindow() } != owner {
+    // Focus is an explicit session state supplied by the UI event loop.  The
+    // low-level hook must not consult the foreground window again because a
+    // transient app transition can otherwise leak a Win key-up locally.
+    if mode == Mode::Off {
         return release_owner(owner);
     }
     let mut state = HOOK.lock().expect("keyboard mutex");
@@ -258,9 +261,8 @@ fn hook_scan(vk: u32, scan: u32, flags: u32) -> Option<u16> {
 
 unsafe extern "system" fn keyboard(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
-        let foreground = unsafe { GetForegroundWindow() }.0 as usize;
         let mut hook = HOOK.lock().expect("keyboard mutex");
-        if let Some(c) = hook.owned(foreground) {
+        if let Some(c) = hook.capture.as_mut() {
             let k = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
             if let Some(scan) = hook_scan(k.vkCode, k.scanCode, k.flags.0)
                 && c.handle(scan, k.flags.0 & LLKHF_UP.0 == 0)

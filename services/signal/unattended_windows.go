@@ -33,22 +33,21 @@ func unattendedRoot() (string, error) {
 	return filepath.Join(root, "VeloDesk", "Host"), nil
 }
 
-// Enrollment is allowed to an elevated administrator or to the installed
-// management client belonging to the current interactive console owner when
-// the helper explicitly reports canEnroll=true for first-time enrollment.
+// The helper checks console eligibility for first enrollment. The enrolled
+// owner can replace a stale revision without repeating that console check.
 func helperCanEnroll(state helperStatus) bool {
-	if windows.GetCurrentProcessToken().IsElevated() {
+	if !state.Installed || state.RecoveryRequired {
+		return false
+	}
+	token := windows.GetCurrentProcessToken()
+	if token.IsElevated() {
 		return true
 	}
-	if !state.Installed || state.Enrolled || !state.CanEnroll {
-		return false
+	if !state.Enrolled {
+		return state.CanEnroll
 	}
-	var session uint32
-	if err := windows.ProcessIdToSessionId(windows.GetCurrentProcessId(), &session); err != nil {
-		return false
-	}
-	console := windows.WTSGetActiveConsoleSessionId()
-	return console != 0xffffffff && session == console
+	user, err := token.GetTokenUser()
+	return err == nil && user.User.Sid.String() == state.OwnerSID
 }
 
 func validateOwnerSID(value string) bool {
