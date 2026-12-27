@@ -107,8 +107,11 @@ inline std::optional<DWORD> relay_to_system(unsigned long parent,const std::file
   if(!launcher){reason="parent_exited";return 1;}
   auto reply=helper_exchange("{\"action\":\"attend\",\"port\":"+std::to_string(port)+",\"token\":\""+token+"\"}");
   if(reply!="{\"ok\":true}") {
-    if(!reply.empty() && reply!="{\"error\":\"denied\"}")return 1;
-    reason="helper_unavailable";return {};
+    std::cout<<"HOST_SYSTEM attend_reply="<<(reply.empty()?"empty":reply)<<'\n';
+    // Only refuse fallback if the request was sent and its outcome is unknown.
+    if(reply=="{\"error\":\"indeterminate\"}")return 1;
+    reason=reply.empty()?"helper_unavailable":reply;
+    return {};
   }
   const auto dir=config.parent_path();
   DWORD code=1;

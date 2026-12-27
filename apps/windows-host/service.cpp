@@ -133,6 +133,11 @@ static Local management_security(const string& owner){
   if(!owner.empty()){
     canonical_sid(owner);
     dacl+=L"(A;;0x12008b;;;"+wstring(owner.begin(),owner.end())+L")";
+  }else{
+    // Before first-time enrollment, allow the interactive console user to
+    // connect with client-only rights (no FILE_CREATE_PIPE_INSTANCE). Image
+    // path, console session, and owner-SID checks run on every request.
+    dacl+=L"(A;;0x12008b;;;IU)";
   }
   return descriptor(dacl+L"S:(ML;;NW;;;ME)");
 }
@@ -744,6 +749,16 @@ static void test_client(const Path& dir){
   Handle self;
   check(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&self.h),"test token");
   const string sid=user_sid(self.h);
+  auto unenrolled=management_security("");
+  BOOL uPresent=FALSE,uDefaulted=FALSE;
+  PACL uAcl=nullptr;
+  check(GetSecurityDescriptorDacl(unenrolled.get(),&uPresent,&uAcl,&uDefaulted),"test unenrolled pipe ACL");
+  require(uPresent && uAcl && uAcl->AceCount==3);
+  void* uRaw=nullptr;
+  check(GetAce(uAcl,2,&uRaw),"test unenrolled interactive ACE");
+  const auto uGrant=static_cast<ACCESS_ALLOWED_ACE*>(uRaw);
+  require(uGrant->Header.AceType==ACCESS_ALLOWED_ACE_TYPE && sid_text(&uGrant->SidStart)=="S-1-5-4" &&
+          uGrant->Mask==kHelperClientAccess);
   auto sd=management_security(sid);
   SECURITY_ATTRIBUTES sa{sizeof(sa),sd.get(),FALSE};
   const auto name=L"\\\\.\\pipe\\RDPPlus-Test-"+std::to_wstring(GetCurrentProcessId());

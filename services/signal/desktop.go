@@ -250,11 +250,7 @@ func (d *desktopBridge) startSharing(admin bool) error {
 	if hostExecutable == "" {
 		hostExecutable = filepath.Join(d.root, "rdpplus-host.exe")
 	}
-	// An installed helper owns the managed host entry point. Portable builds
-	// retain the direct child path, while an explicit attended-admin request
-	// still uses the same managed entry even without the service.
-	helperState, _ := helperExchange("status", nil)
-	if admin || helperState.Installed {
+	if admin {
 		d.host, e = launchAdminHost(hostExecutable, directory, os.Getpid())
 	} else {
 		d.host, e = launchChild(hostExecutable, directory, env, filepath.Join(directory, "host.conf"))

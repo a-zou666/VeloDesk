@@ -109,10 +109,6 @@ struct Backoff {
 struct JobStartup {
   static constexpr DWORD flags=CREATE_NO_WINDOW|CREATE_SUSPENDED|EXTENDED_STARTUPINFO_PRESENT;
   Handle group{CreateJobObjectW(nullptr,nullptr)};
-  // CREATE_NO_WINDOW does not guarantee CRT descriptors for a child. Give
-  // every child real inheritable standard handles so startup diagnostics and
-  // managed host redirection never encounter the -2 CRT sentinel.
-  Handle standard;
   STARTUPINFOEXW startup{};
   std::vector<BYTE> storage;
   std::unique_ptr<_PROC_THREAD_ATTRIBUTE_LIST,decltype(&DeleteProcThreadAttributeList)>
@@ -120,19 +116,12 @@ struct JobStartup {
   JobStartup(const JobStartup&)=delete;
   JobStartup(){
     if(!group)fail("create child job");
-    SECURITY_ATTRIBUTES standard_attributes{sizeof(standard_attributes),nullptr,TRUE};
-    standard=Handle(CreateFileW(L"NUL",GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,
-                                &standard_attributes,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr));
-    if(!standard)fail("open child standard handles");
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
     limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     check(SetInformationJobObject(group.h,JobObjectExtendedLimitInformation,&limits,sizeof(limits)),"set child job policy");
     startup.StartupInfo.cb=sizeof(startup);
-    startup.StartupInfo.dwFlags=STARTF_USESHOWWINDOW|STARTF_USESTDHANDLES;
+    startup.StartupInfo.dwFlags=STARTF_USESHOWWINDOW;
     startup.StartupInfo.wShowWindow=SW_HIDE;
-    startup.StartupInfo.hStdInput=standard.h;
-    startup.StartupInfo.hStdOutput=standard.h;
-    startup.StartupInfo.hStdError=standard.h;
     SIZE_T bytes=0;
     if(InitializeProcThreadAttributeList(nullptr,1,0,&bytes) || GetLastError()!=ERROR_INSUFFICIENT_BUFFER)
       fail("size child attributes");
@@ -185,10 +174,10 @@ struct Child {
       // Only the media process enters the console. Its capture/input threads
       // already follow OpenInputDesktop through lock, unlock and UAC changes.
       startup.lpDesktop=const_cast<wchar_t*>(L"winsta0\\default");
-      check(CreateProcessAsUserW(token.h,binary.c_str(),command.data(),nullptr,nullptr,TRUE,JobStartup::flags,
+      check(CreateProcessAsUserW(token.h,binary.c_str(),command.data(),nullptr,nullptr,FALSE,JobStartup::flags,
                                 nullptr,dir.c_str(),&startup,&pi),"start media host");
     }else{
-      check(CreateProcessW(binary.c_str(),command.data(),nullptr,nullptr,TRUE,JobStartup::flags,nullptr,
+      check(CreateProcessW(binary.c_str(),command.data(),nullptr,nullptr,FALSE,JobStartup::flags,nullptr,
                            dir.c_str(),&startup,&pi),"start unattended agent");
     }
     Handle child(pi.hProcess),thread(pi.hThread);
@@ -314,16 +303,16 @@ struct Supervisor {
     return wrapper && GetProcessId(wrapper.h)==caller.pid && WaitForSingleObject(wrapper.h,0)==WAIT_TIMEOUT;
   }
   string attended(Caller& caller,const Value& request,const string& action){
-    if(state.recovery)return "{\"error\":\"recovery_required\"}";
+    if(state.recovery){log_error("attended rejected: recovery_required");return "{\"error\":\"recovery_required\"}";}
     if(!caller.admin || caller.image!=CallerImage::wrapper)return "{\"error\":\"denied\"}";
     if(action=="attend"){
       require(request.members.size()==3);
       unsigned port=integer(request.at("port"),65535);
       const string token=request.at("token").str();
       require(port && local_secret(token));
-      if(wrapper)return "{\"error\":\"busy\"}";
+      if(wrapper){log_error("attended rejected: busy");return "{\"error\":\"busy\"}";}
       const ConsoleTarget target{caller.session,caller.sid,false,changes};
-      if(!target.current())return "{\"error\":\"console\"}";
+      if(!target.current()){log_error("attended rejected: console target invalid");return "{\"error\":\"console\"}";}
       // Attended sharing temporarily takes the console. Stop an active
       // unattended agent/host cleanly, while retaining the enrollment so the
       // normal tick path can restore it after attended-stop.
@@ -341,6 +330,7 @@ struct Supervisor {
         return "{\"error\":\"launch\"}";
       }
       if(!started){
+        log_error("attended rejected: start_host returned false");
         state.clear_session();
         return "{\"error\":\"console\"}";
       }
@@ -382,7 +372,7 @@ struct Supervisor {
     const bool interactive=caller && caller->image==CallerImage::management && valid_console_id(caller->session) &&
       authorized_console(caller->sid,false)==caller->session;
     const bool canEnroll=caller && caller->image==CallerImage::management &&
-      (caller->admin || (!state.record && !state.recovery && interactive));
+      (caller->admin || (!state.record && interactive));
     return result+",\"hostPhase\":"+quote(phase)+",\"canEnroll\":"+(canEnroll?"true":"false")+"}";
   }
   string manage(Caller& caller,const Value& request){
@@ -393,7 +383,7 @@ struct Supervisor {
     if(action=="enable" && request.members.size()!=1){
       Enrollment next=Enrollment::decode(request,false,caller.sid);
       const bool interactive_first=!state.record && first_time_enrollment_allowed(
-        caller,next,state.recovery,authorized_console(caller.sid,false));
+        caller,next,false,authorized_console(caller.sid,false));
       if(!caller.admin && !interactive_first)return "{\"error\":\"elevation_required\"}";
       if(next.ownerSid!=caller.sid && !authorized_console(next.ownerSid,false))return "{\"error\":\"owner\"}";
       if(state.record && (state.record->ownerSid!=next.ownerSid || state.record->device!=next.device ||
