@@ -276,6 +276,14 @@ struct rpv_session {
  adm=webrtc::CreateAudioDeviceModule(webrtc::CreateEnvironment(),webrtc::AudioDeviceModule::kWindowsCoreAudio);if(!adm)throw std::runtime_error("Windows audio device unavailable");
  factory=webrtc::CreatePeerConnectionFactory(net.get(),worker.get(),signaling.get(),adm,webrtc::CreateBuiltinAudioEncoderFactory(),webrtc::CreateBuiltinAudioDecoderFactory(),webrtc::CreateBuiltinVideoEncoderFactory(),std::make_unique<viewer_mf::Factory>(metrics),nullptr,nullptr);
  if(!factory)throw std::runtime_error("PeerConnectionFactory unavailable");
+ // M144 Windows Core Audio defaults to kDefaultCommunicationDevice, which can
+ // route silently to a headset/Bluetooth profile on Surface ARM64. Explicitly
+ // select the system default render device on the worker thread.
+ worker->BlockingCall([this]{
+   const int32_t dev_res=adm->SetPlayoutDevice(webrtc::AudioDeviceModule::kDefaultDevice);
+   const int32_t spk_res=adm->InitSpeaker();
+   std::cout<<"VIEWER_AUDIO playout_device=default set_res="<<dev_res<<" init_speaker_res="<<spk_res<<'\n';
+ });
   clock=std::thread([this]{std::unique_lock lock(clock_mutex);while(!clock_stop.load()){clock_cv.wait_for(lock,20ms,[this]{return clock_stop.load();});if(!clock_stop.load())post([this]{tick();});}});
  }
  std::string sdp_attributes(std::string s){

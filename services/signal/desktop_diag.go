@@ -191,7 +191,7 @@ func safeDesktopDiagnosticLine(line string) bool {
 			return false
 		}
 		switch key {
-		case "rtt", "rtt_ms", "fps", "mbps", "jitter_ms", "decode_ms", "input_ms", "lost", "packets", "dropped", "received", "presented", "width", "height", "state", "network_health", "reconnects", "frozen", "elapsed_ms", "silent_ms", "queue_ms", "frames", "active", "locked", "after_ms", "loss_pct", "discarded":
+		case "rtt", "rtt_ms", "fps", "mbps", "jitter_ms", "decode_ms", "input_ms", "lost", "packets", "dropped", "received", "presented", "width", "height", "state", "network_health", "reconnects", "frozen", "elapsed_ms", "silent_ms", "queue_ms", "frames", "active", "locked", "after_ms", "loss_pct", "discarded", "audio_packets_received", "audio_samples_received", "audio_energy", "audio_playout":
 			if value != "-" && !diagnosticNumber.MatchString(value) {
 				return false
 			}

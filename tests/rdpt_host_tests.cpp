@@ -185,6 +185,81 @@ static void admission_tests() {
   CHECK(!idle.skip(b, 400000)); // a one-pixel colour change is still visible
 }
 
+static void admission_at_85ms() {
+  using Gate = rdpt_host_detail::FrameAdmission;
+  using Decision = Gate::Decision;
+  constexpr uint32_t bps = 3000000;
+  constexpr int64_t rtt_us = 85000;
+  constexpr size_t idr_bytes = 50000;
+  Gate gate;
+  CHECK(gate.check(0, 33333, 60) == Decision::encode);
+  CHECK(gate.check(1, 33334, 60) == Decision::wait);
+  CHECK(gate.check(2, 40000, 30) == Decision::encode);
+  CHECK(gate.check(3, 40001, 30) == Decision::wait);
+  CHECK(gate.check(4, 16667, 120) == Decision::wait);
+
+  Sender sender(7);
+  Receiver rx(7);
+  sender.set_rtt_ms(rtt_us / 1000);
+  rx.set_rtt_ms(rtt_us / 1000);
+  UnifiedPacer pacer;
+  // A required startup key must drain even after a much smaller prior IDR.
+  gate.record_idr_size(12000);
+  gate.record_idr_size(idr_bytes);
+  for (auto& packet : sender.on_frame(0, 0, std::vector<uint8_t>(idr_bytes + video_header_size), true))
+    pacer.enqueue(std::move(packet), false, 0);
+  gate.keyframe_queued(0, pacer.queued_bytes());
+  const auto idr_us = gate.estimated_idr_serialization_us(bps);
+  CHECK(idr_us == Gate::delay_us(pacer.queued_bytes(), bps) && idr_us > 146000);
+  CHECK(!Gate::allow_discretionary_idr(0, idr_us, 60));
+  const auto faster = gate.estimated_idr_serialization_us(2 * bps);
+  CHECK(Gate::allow_discretionary_idr(0, faster, 60));
+  CHECK(!Gate::allow_discretionary_idr(33000, faster, 60));
+  CHECK(!Gate::allow_discretionary_idr(0, gate.estimated_idr_serialization_us(
+      2 * bps, 1920, 1080, 1280, 720), 60));
+  CHECK(!Gate::allow_discretionary_idr(0, gate.estimated_idr_serialization_us(
+      2 * bps, 1280, 720, 1280, 720, 0.5), 60));
+
+  // Saturate the actual pacer with 60 FPS input. Try a fresh IDR every
+  // half second and measure receiver progress over the fixed-delay path.
+  int capture = 1, skipped = 0, attempts = 0;
+  uint32_t sent = 1, shown = 0;
+  int64_t next_refresh = 500000, last_shown = -1, max_gap = 0;
+  for (int64_t now = 0; now <= 5200000; now += 500) {
+    if (capture <= 300 && now >= int64_t(capture) * 1000000 / 60) {
+      ++capture;
+      const auto debt = Gate::delay_us(pacer.queued_bytes(), bps);
+      gate.queue_progress(now, pacer.queued_bytes());
+      const auto decision = gate.check(now, debt, 60);
+      CHECK(decision != Decision::resync);
+      if (decision == Decision::wait) {
+        ++skipped;
+      } else {
+        CHECK(debt <= 33333);
+        const bool refresh = now >= next_refresh;
+        if (refresh) { ++attempts; next_refresh += 500000; }
+        const bool key = refresh && Gate::allow_discretionary_idr(debt, idr_us, 60);
+        const size_t bytes = (key ? idr_bytes : 6500) + video_header_size;
+        for (auto& packet : sender.on_frame(now, sent++, std::vector<uint8_t>(bytes), key))
+          pacer.enqueue(std::move(packet), false, now);
+      }
+    }
+    for (const auto& packet : pacer.take_ready(now, bps)) {
+      const auto arrival = now + rtt_us / 2;
+      for (const auto& frame : rx.on_packet(arrival, packet.bytes.data(), packet.bytes.size())) {
+        CHECK(frame.id == shown && frame.key == (shown == 0));
+        if (last_shown >= 0) max_gap = std::max(max_gap, arrival - last_shown);
+        last_shown = arrival;
+        ++shown;
+      }
+    }
+  }
+  CHECK(skipped > 0 && attempts >= 9 && shown == sent && shown > 240);
+  CHECK(max_gap < 150000 && rx.dropped_frames() == 0);
+  std::printf("RDPT_ADMISSION_85MS idr_us=%lld shown=%u max_gap_us=%lld\n",
+              static_cast<long long>(idr_us), shown, static_cast<long long>(max_gap));
+}
+
 static void resolution_budget_tests() {
   constexpr double clarity_bpp = 0.028;
   CHECK(rdpt_host_detail::should_refine_static(28, 0, 1000000, 30));
@@ -717,6 +792,7 @@ int main(int argc, char** argv) {
   relay_config_tests();
   ltr_anchor_tests();
   admission_tests();
+  admission_at_85ms();
   resolution_budget_tests();
   const char* enc_pref = std::getenv("RDPPLUS_RDPT_ENCODER");
   const bool force_mf = enc_pref && (std::string(enc_pref) == "mf" || std::string(enc_pref) == "software");

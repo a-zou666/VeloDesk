@@ -207,6 +207,7 @@ impl Frame {
     }
 }
 #[derive(Clone)]
+#[cfg_attr(test, derive(Default))]
 pub struct Stats {
     pub rtt: f64,
     pub fps: f64,
@@ -361,23 +362,43 @@ unsafe extern "C" fn on_clipboard(u: *mut c_void, b: Bytes) {
         }
     }
 }
+// The native ABI carries these four audio measurements in the diagnostics text.
+// Keep the core's precision for quiet audio and never upload free-form event text.
+fn audio_metrics(diagnostics: &str) -> String {
+    let line = diagnostics.lines().find(|line| line.starts_with("audio_packets_received="));
+    let field = |key: &str| line?.split_ascii_whitespace().find_map(|s| s.strip_prefix(key));
+    let counter = |key| field(key).and_then(|s| s.parse::<u64>().ok())
+        .map_or_else(|| "-".to_owned(), |n| n.to_string());
+    let packets = counter("audio_packets_received=");
+    let samples = counter("audio_samples_received=");
+    let energy = field("audio_energy=").and_then(|s| s.parse::<f64>().ok())
+        .filter(|n| n.is_finite() && n.abs() <= 1_000_000_000.)
+        .map_or_else(|| "-".to_owned(), |n| format!("{n:.3}"));
+    let playout = field("audio_playout=").filter(|v| matches!(*v, "0" | "1")).unwrap_or("-");
+    format!("audio_packets_received={packets} audio_samples_received={samples} audio_energy={energy} audio_playout={playout}")
+}
+
 unsafe extern "C" fn on_stats(u: *mut c_void, b: *const CStats) {
     let b = unsafe { &*b };
     let s = unsafe { shared(u) };
     if b.generation != s.generation() { return; }
-    s.diagnostics_upload.record(format!(
-        "VIEWER_MEDIA_SAMPLE rtt_ms={} fps={} mbps={} jitter_ms={} decode_ms={} input_ms={} lost={} packets={} dropped={} received={} presented={} width={} height={} path={}",
-        crate::diagnostics::metric(b.rtt), crate::diagnostics::metric(b.fps), crate::diagnostics::metric(b.mbps),
-        crate::diagnostics::metric(b.jitter), crate::diagnostics::metric(b.decode), crate::diagnostics::metric(b.input),
-        b.lost,b.packets,b.dropped,b.received,b.presented,b.width,b.height,if b.relayed!=0 {"relay"} else {"unknown"}
-    ), false);
-    let path = String::from_utf8(unsafe { b.path.owned() }).expect("core UTF-8 path");
     let diagnostics =
         String::from_utf8(unsafe { b.diagnostics.owned() }).expect("core UTF-8 diagnostics");
+    s.diagnostics_upload.record(format!(
+        "VIEWER_MEDIA_SAMPLE rtt_ms={} fps={} mbps={} jitter_ms={} decode_ms={} input_ms={} lost={} packets={} dropped={} received={} presented={} width={} height={} path={} {}",
+        crate::diagnostics::metric(b.rtt), crate::diagnostics::metric(b.fps), crate::diagnostics::metric(b.mbps),
+        crate::diagnostics::metric(b.jitter), crate::diagnostics::metric(b.decode), crate::diagnostics::metric(b.input),
+        b.lost,b.packets,b.dropped,b.received,b.presented,b.width,b.height,if b.relayed!=0 {"relay"} else {"unknown"},
+        audio_metrics(&diagnostics)
+    ), false);
+    let path = String::from_utf8(unsafe { b.path.owned() }).expect("core UTF-8 path");
     if s.commands.send(Command::Diagnostic(diagnostics.clone())).is_err() {
         eprintln!("session diagnostic writer has ended");
     }
-    *s.stats.lock().expect("stats mutex") = Some(Stats {
+    // Publish and acknowledge the dirty bit under the same lock as the sample,
+    // so a concurrent UI tick cannot count one snapshot twice.
+    let mut stats = s.stats.lock().expect("stats mutex");
+    *stats = Some(Stats {
         rtt: b.rtt,
         fps: b.fps,
         mbps: b.mbps,
@@ -656,6 +677,16 @@ pub fn wire(kind: u8, payload: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_audio_fields_preserve_precision_and_exclude_events() {
+        let audio = "audio_packets_received=42 audio_samples_received=48000 audio_energy=0.003 audio_playout=1";
+        let diagnostics = format!("RTT 85 ms\n{audio} other=123\nEVENT audio_playout=0\n");
+        assert_eq!(audio_metrics(&diagnostics), audio);
+        let unknown = "audio_packets_received=- audio_samples_received=- audio_energy=- audio_playout=-";
+        assert_eq!(audio_metrics(""), unknown);
+        assert_eq!(audio_metrics("audio_packets_received=bad audio_samples_received=-1 audio_energy=NaN audio_playout=2"), unknown);
+    }
 
     #[test]
     fn failed_native_creation_disconnects_every_admission() {

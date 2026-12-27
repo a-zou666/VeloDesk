@@ -1,5 +1,6 @@
 #include "rdpplus/rdpt/receiver.hpp"
 #include "rdpplus/rdpt/rate.hpp"
+#include "rdpplus/rdpt/sender.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -352,6 +353,98 @@ void bounded_whole_frame_gap_recovers_before_full_deadline() {
   CHECK(high_rtt.poll(286000).empty() && high_rtt.recovery_needed());
   CHECK(high_rtt.dropped_frames() == 2);
 }
+
+void disposable_loss_at_85ms() {
+  Receiver rx(7);
+  rx.set_rtt_ms(85);
+  CHECK(receive(rx, 0, shard(0, 100, 0, true)).size() == 1);
+  CHECK(receive(rx, 16000, shard(1, 3300, 0, false, false, true)).empty());
+  CHECK(receive(rx, 33000, shard(2, 100, 0, false)).empty());
+  const auto base = rx.poll(38000);
+  CHECK(base.size() == 1 && base[0].id == 2 && rx.t1_dropped() == 1);
+  CHECK(rx.feedback(38000).nacks.empty() && !rx.recovery_needed() && !rx.key_needed());
+
+  // Lose every original of frame 3. Only the sender's repair marker can
+  // establish that this hole is disposable. Charge a full RTT for the reply.
+  Sender sender(7);
+  sender.set_rtt_ms(85);
+  CHECK(sender.on_frame(50000, 3, std::vector<uint8_t>(3300), false, false, true).size() == 3);
+  CHECK(receive(rx, 67000, shard(4, 100, 0, false)).empty());
+  CHECK(rx.poll(72000).empty() && rx.recovery_needed());
+  const auto fb = rx.feedback(72000);
+  CHECK(!fb.key_request && !fb.ref_invalid && fb.nacks.size() == 1);
+  CHECK(fb.nacks[0].frame == 3 && fb.nacks[0].block == whole_frame);
+  const auto marker = sender.on_feedback(72000 + 42500, fb);
+  CHECK(marker.size() == 1);
+  const auto released = receive(rx, 72000 + 85000, marker.front());
+  CHECK(released.size() == 1 && released[0].id == 4 && rx.t1_dropped() == 2);
+  CHECK(rx.dropped_frames() == 2 && !rx.key_needed() && !rx.recovery_needed());
+}
+
+void reference_loss_at_85ms() {
+  for (bool rfi : {false, true}) {
+    Receiver rx(7, rfi);
+    rx.set_rtt_ms(85);
+    CHECK(receive(rx, 0, shard(0, 100, 0, true)).size() == 1);
+    CHECK(receive(rx, 16000, shard(1, 3300, 0, false)).empty());
+    CHECK(receive(rx, 17000, shard(1, 3300, 2, false)).empty());
+    CHECK(rx.poll(22000).empty() && rx.recovery_needed());
+    const auto nack = rx.feedback(22000);
+    CHECK(!nack.key_request && !nack.ref_invalid && nack.nacks.size() == 1);
+    CHECK(nack.nacks[0].frame == 1 && nack.nacks[0].block == 0 && nack.nacks[0].have == 2);
+    CHECK(receive(rx, 33000, shard(2, 100, 0, false, false, true)).empty());
+    CHECK(rx.poll(106000).empty() && rx.dropped_frames() == 0);
+    const auto repaired = receive(rx, 22000 + 85000, shard(1, 3300, 1, false));
+    CHECK(repaired.size() == 2 && repaired[0].id == 1 && repaired[1].id == 2);
+    CHECK(!rx.recovery_needed() && !rx.key_needed());
+
+    // Missing frame 3 has no flags. Never infer T1 from its ID or neighbors.
+    CHECK(receive(rx, 110000, shard(4, 100, 0, false)).empty());
+    CHECK(rx.poll(115000).empty() && rx.recovery_needed());
+    const auto gap = rx.feedback(115000);
+    CHECK(!gap.key_request && !gap.ref_invalid && gap.nacks.size() == 1);
+    CHECK(gap.nacks[0].frame == 3 && gap.nacks[0].block == whole_frame);
+    CHECK(rx.poll(200000).empty() && rx.dropped_frames() == 0);
+    CHECK(rx.poll(270000).empty() && rx.dropped_frames() == 2 && rx.t1_dropped() == 0);
+    const auto repair = rx.feedback(270000);
+    CHECK(repair.nacks.empty() && repair.ref_invalid == rfi && repair.key_request == !rfi);
+    const auto recovered = receive(rx, 280000, shard(5, 100, 0, !rfi, rfi));
+    CHECK(recovered.size() == 1 && recovered[0].id == 5 && !rx.recovery_needed() && !rx.key_needed());
+  }
+}
+
+void reordering_at_85ms() {
+  Receiver rx(7, true);
+  rx.set_rtt_ms(85);
+  auto arrival = [&](int64_t at, uint32_t seq, std::vector<uint8_t> packet) {
+    CHECK(set_shard_sequence(packet, seq));
+    return receive(rx, at, packet);
+  };
+  CHECK(arrival(0, 0, shard(0, 100, 0, true)).size() == 1);
+  CHECK(arrival(16000, 1, shard(1, 3300, 0, false)).empty());
+  CHECK(arrival(17000, 3, shard(1, 3300, 2, false)).empty());
+  CHECK(rx.poll(20000).empty() && !rx.recovery_needed() && rx.feedback(20000).nacks.empty());
+  CHECK(arrival(21000, 2, shard(1, 3300, 1, false)).size() == 1);
+  CHECK(arrival(34000, 5, shard(3, 100, 0, false)).empty());
+  CHECK(rx.poll(37000).empty() && !rx.recovery_needed() && rx.feedback(37000).nacks.empty());
+  const auto ordered = arrival(38000, 4, shard(2, 100, 0, false));
+  CHECK(ordered.size() == 2 && ordered[0].id == 2 && ordered[1].id == 3);
+  // A complete successor briefly overtakes the tail of either kind of frame.
+  for (uint32_t i = 0; i < 4; ++i) {
+    const uint32_t id = 4 + 2 * i, seq = 6 + 3 * i;
+    const int64_t at = 49000 + 33000 * i;
+    const bool t1 = i % 2 == 0;
+    CHECK(arrival(at, seq, shard(id, 2200, 0, false, false, t1)).empty());
+    CHECK(arrival(at + 16000, seq + 2, shard(id + 1, 100, 0, false)).empty());
+    CHECK(rx.poll(at + 18000).empty() && !rx.recovery_needed());
+    const auto fb = rx.feedback(at + 18000);
+    CHECK(fb.nacks.empty() && !fb.lost && !fb.runs && !fb.key_request && !fb.ref_invalid);
+    const auto complete = arrival(at + 19000, seq + 1, shard(id, 2200, 1, false, false, t1));
+    CHECK(complete.size() == 2 && complete[0].id == id && complete[1].id == id + 1);
+  }
+  CHECK(!rx.recovery_needed() && !rx.key_needed());
+  CHECK(rx.dropped_frames() == 0 && rx.t1_dropped() == 0);
+}
 }
 int main() {
   progressing_startup_key_with_later_delta();
@@ -368,6 +461,9 @@ int main() {
   droppable_t1_skip_and_delivery_windows();
   jitter_adapts_stale_queue_threshold();
   bounded_whole_frame_gap_recovers_before_full_deadline();
+  disposable_loss_at_85ms();
+  reference_loss_at_85ms();
+  reordering_at_85ms();
   sustained_t1_backlog_preserves_every_base_reference();
   unique_payload_across_wrap_and_synthetic_recovery();
   std::puts("rdpt_receiver_deadlines_tests passed");

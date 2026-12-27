@@ -177,36 +177,66 @@ fn format_bandwidth_usage(mbps: f64, session_bytes: u64, today_bytes: u64) -> St
     )
 }
 
-fn evaluate_smoothness(
-    connected: bool,
-    reconnecting_or_frozen: bool,
-    rtt_ms: f64,
-    fps: f64,
-    mbps: f64,
-    loss_percent: f64,
-    dropped_delta_per_sec: u64,
-) -> (i32, &'static str) {
-    if !connected {
-        return (1, "连接中");
-    }
-    if reconnecting_or_frozen {
-        return (2, "卡顿");
-    }
-    let active_motion = mbps.is_finite() && mbps >= 0.8;
-    if (rtt_ms.is_finite() && rtt_ms >= 180.0)
-        || (loss_percent.is_finite() && loss_percent >= 12.0)
-        || dropped_delta_per_sec >= 8
-        || (active_motion && fps.is_finite() && fps < 15.0)
+fn evaluate_smoothness(stats: &viewer::Stats, dropped_delta: u64) -> i32 {
+    // Desktop FPS follows screen changes. Even one large refresh can raise Mbps
+    // without sustained motion, so neither value establishes congestion.
+    if (stats.rtt.is_finite() && stats.rtt >= 180.0)
+        || (stats.loss_percent.is_finite() && stats.loss_percent >= 12.0)
+        || dropped_delta >= 8
     {
-        (2, "卡顿")
-    } else if (rtt_ms.is_finite() && rtt_ms >= 110.0)
-        || (loss_percent.is_finite() && loss_percent >= 3.0)
-        || dropped_delta_per_sec >= 3
-        || (active_motion && fps.is_finite() && fps < 28.0)
+        2
+    } else if (stats.rtt.is_finite() && stats.rtt >= 110.0)
+        || (stats.loss_percent.is_finite() && stats.loss_percent >= 3.0)
+        || dropped_delta >= 3
     {
-        (1, "一般")
+        1
     } else {
-        (0, "流畅")
+        0
+    }
+}
+
+#[derive(Default)]
+struct NetworkHealth {
+    level: i32,
+    recent: [Option<i32>; 2],
+    last_dropped: Option<(u64, u64)>,
+}
+
+impl NetworkHealth {
+    fn update(
+        &mut self,
+        connected: bool,
+        reconnecting_or_frozen: bool,
+        sample: Option<&viewer::Stats>,
+    ) -> (i32, &'static str) {
+        if reconnecting_or_frozen {
+            self.level = 2;
+            self.recent = [None; 2];
+            self.last_dropped = None;
+        } else if !connected {
+            *self = Self::default();
+            return (1, "连接中");
+        } else if let Some(stats) = sample {
+            let dropped = match self.last_dropped.replace((stats.generation, stats.dropped)) {
+                Some((generation, total)) if generation == stats.generation => stats.dropped.saturating_sub(total),
+                _ => {
+                    self.recent = [None; 2];
+                    0
+                }
+            };
+            let level = evaluate_smoothness(stats, dropped);
+            let [last, older] = self.recent;
+            // Cross a threshold only if both latest samples exceed it, or all
+            // three latest samples are below it. Timer ticks alone never count.
+            if let Some(last) = last {
+                self.level = self.level.max(level.min(last));
+                if let Some(older) = older {
+                    self.level = self.level.min(level.max(last).max(older));
+                }
+            }
+            self.recent = [Some(level), last];
+        }
+        (self.level, ["流畅", "一般", "卡顿"][self.level as usize])
     }
 }
 
@@ -895,12 +925,46 @@ fn send_wheel(tx: &mpsc::Sender<Command>, ui: &SessionWindow, (x, y): (i32, i32)
     send(tx, Command::Wire(viewer::wire(4, &p)), ui);
 }
 
+fn keyboard_mode(
+    connected: bool, focused: bool, view_only: bool, text_open: bool, captured: bool,
+) -> keyboard::Mode {
+    if !connected || !focused || view_only || text_open {
+        keyboard::Mode::Off
+    } else if captured {
+        keyboard::Mode::Full
+    } else {
+        keyboard::Mode::WinOnly
+    }
+}
+
+fn sync_keyboard(ui: &SessionWindow, tx: &mpsc::Sender<Command>) {
+    let focused = ui.window().with_winit_window(|w| w.has_focus()).unwrap_or(false);
+    let mode = keyboard_mode(
+        ui.get_connected(), focused, ui.get_view_only(), ui.get_text_open(), ui.get_captured(),
+    );
+    let hwnd = native::hwnd(ui);
+    if let Err(e) = keyboard::set(hwnd, mode, tx) {
+        eprintln!("keyboard hook update failed: {e}");
+        ui.set_status(e.into());
+    }
+    ui.set_captured(keyboard::is_full_active(hwnd));
+}
+
+fn stop_keyboard(ui: &SessionWindow) {
+    ui.set_captured(false);
+    if let Err(e) = keyboard::release_owner(native::hwnd(ui)) {
+        eprintln!("keyboard hook release failed: {e}");
+        ui.set_status(e.into());
+    }
+}
+
 fn release_all_input(
     tx: &mpsc::Sender<Command>,
     ui: &SessionWindow,
     input: &mut Input,
-    send_wire: bool,
 ) {
+    keyboard::drain(native::hwnd(ui));
+    let send_wire = ui.get_connected() && !ui.get_view_only();
     if let Some(payload) = input.touches.cancel_all() {
         if send_wire {
             send(tx, Command::Wire(viewer::wire(14, &payload)), ui);
@@ -921,6 +985,16 @@ fn release_all_input(
     }
 }
 
+fn deactivate_input(tx: &mpsc::Sender<Command>, ui: &SessionWindow, input: &mut Input) {
+    stop_keyboard(ui);
+    release_all_input(tx, ui, input);
+}
+
+fn disconnect_input(tx: &mpsc::Sender<Command>, ui: &SessionWindow, input: &mut Input) {
+    deactivate_input(tx, ui, input);
+    ui.set_connected(false);
+}
+
 fn handle_cancel_flags(
     flags: u8,
     tx: &mpsc::Sender<Command>,
@@ -937,7 +1011,7 @@ fn handle_cancel_flags(
     }
     touch_move_timer.stop();
     if flags & native::FLAG_APP_DEACTIVATE != 0 {
-        release_all_input(tx, ui, input, ui.get_connected() && !ui.get_view_only());
+        deactivate_input(tx, ui, input);
         return;
     }
     if flags & native::FLAG_POINTER_CANCEL != 0 {
@@ -957,6 +1031,7 @@ fn handle_cancel_flags(
         if had_active {
             input.buttons.fill(None);
             if ui.get_connected() && !ui.get_view_only() {
+                keyboard::drain(native::hwnd(ui));
                 send(tx, Command::Release, ui);
             }
         }
@@ -1256,6 +1331,7 @@ fn apply_local_cursor(ui: &SessionWindow, input: &Input, mx: f64, my: f64, in_vi
 }
 fn send(tx: &mpsc::Sender<Command>, c: Command, ui: &SessionWindow) {
     if tx.send(c).is_err() {
+        stop_keyboard(ui);
         ui.set_status("会话已结束".into());
         ui.set_connected(false);
     }
@@ -1624,6 +1700,12 @@ impl Panel {
         let command_target_monitor = target_monitor.clone();
         ui.on_command(move |command| {
             let u = weak.unwrap();
+            let close_editor = || {
+                if u.get_text_open() {
+                    u.set_text_open(false);
+                    sync_keyboard(&u, &command_tx);
+                }
+            };
             match command.as_str() {
                 "drag-window" => {
                     native::start_window_drag(&u);
@@ -1674,7 +1756,7 @@ impl Panel {
                         u.set_hud_visible(false);
                         u.set_quality_open(false);
                         u.set_more_open(false);
-                        u.set_text_open(false);
+                        close_editor();
                         native::sync_custom_frame(hwnd, true);
                     }
                 }
@@ -1690,14 +1772,14 @@ impl Panel {
                     u.set_hud_visible(false);
                     u.set_more_open(false);
                     u.set_quality_open(false);
-                    u.set_text_open(false);
+                    close_editor();
                     command_input.borrow_mut().keyboard.show(&u);
                 }
                 "hide-hud" => {
                     u.set_hud_visible(false);
                     u.set_more_open(false);
                     u.set_quality_open(false);
-                    u.set_text_open(false);
+                    close_editor();
                     u.set_keyboard_error("".into());
                     command_input.borrow_mut().keyboard.close(&u, true);
                     u.window().with_winit_window(|w| w.set_ime_allowed(false));
@@ -1706,6 +1788,7 @@ impl Panel {
                 "minimize" => {
                     command_render_in_flight.store(false, Ordering::Release);
                     command_touch_move_timer.stop();
+                    deactivate_input(&command_tx, &u, &mut command_input.borrow_mut());
                     command_input.borrow_mut().keyboard.close(&u, true);
                     u.set_more_open(false);
                     u.set_quality_open(false);
@@ -1719,26 +1802,16 @@ impl Panel {
                     u.set_keyboard_error("".into());
                     let mut ci = command_input.borrow_mut();
                     ci.keyboard.close(&u, true);
-                    release_all_input(&command_tx, &u, &mut ci, u.get_connected() && !u.get_view_only());
+                    release_all_input(&command_tx, &u, &mut ci);
                     drop(ci);
                     native::set_ime_enabled(native::hwnd(&u), u.get_text_open());
-                    let result = if u.get_captured() {
-                        keyboard::set(Some((native::hwnd(&u), command_tx.clone())))
-                    } else {
-                        keyboard::set(None)
-                    };
-                    if let Err(e) = result {
-                        u.set_captured(false);
-                        u.set_status(e.into());
-                    }
+                    sync_keyboard(&u, &command_tx);
                 }
                 "quality" => {
                     command_touch_move_timer.stop();
                     u.set_captured(false);
-                    if let Err(e) = keyboard::set(None) {
-                        u.set_status(e.into());
-                    }
-                    release_all_input(&command_tx, &u, &mut command_input.borrow_mut(), u.get_connected() && !u.get_view_only());
+                    release_all_input(&command_tx, &u, &mut command_input.borrow_mut());
+                    sync_keyboard(&u, &command_tx);
                     u.set_quality_pending(true);
                     u.set_quality_error("".into());
                     send(
@@ -1753,6 +1826,7 @@ impl Panel {
                     );
                 }
                 "reconnect" => {
+                    disconnect_input(&command_tx, &u, &mut command_input.borrow_mut());
                     command_retry.borrow_mut().manual(Instant::now());
                     u.set_failed(false);
                     u.set_retry_text("正在重新连接…".into());
@@ -1835,10 +1909,7 @@ impl Panel {
                     command_input.borrow_mut().keyboard.close(&u, true);
                     queue_viewer_log(&command_logger, "VIEWER_DISCONNECTED", "ended", "unknown", 0, None, None, false, command_retry.borrow().attempt(), "user_disconnect");
                     command_retry.borrow_mut().cancel();
-                    if let Err(e) = keyboard::set(None) {
-                        u.set_status(e.into());
-                    }
-                    send(&command_tx, Command::Release, &u);
+                    disconnect_input(&command_tx, &u, &mut command_input.borrow_mut());
                     command_traffic.borrow_mut().flush();
                     command_closed.set(true);
                     command_closed_signal.store(true, Ordering::Release);
@@ -1881,6 +1952,7 @@ impl Panel {
             }
             match event {
                 winit::event::WindowEvent::Focused(true) => {
+                    sync_keyboard(&u, &event_tx);
                     if let Some(ref sync) = event_clip_sync {
                         sync.borrow().flush_before_paste();
                     }
@@ -1891,7 +1963,7 @@ impl Panel {
                     move_timer.stop();
                     event_touch_move_timer.stop();
                     let mut i = event_input.borrow_mut();
-                    release_all_input(&event_tx, &u, &mut i, u.get_connected() && !u.get_view_only());
+                    deactivate_input(&event_tx, &u, &mut i);
                     let preserve_keyboard = i.keyboard.pane.is_some()
                         && TouchKeyboard::preserve_focus_loss(
                             native::is_touch_keyboard_focus_window(),
@@ -1901,18 +1973,13 @@ impl Panel {
                         i.keyboard.close(&u, false);
                     }
                     i.mouse_in_video = false;
-                    u.set_captured(false);
                     u.set_hide_local_cursor(false);
                     sync_system_cursor(&u, &i);
-                    drop(i);
-                    if let Err(e) = keyboard::set(None) {
-                        u.set_status(e.into());
-                    }
                 }
                 winit::event::WindowEvent::Ime(winit::event::Ime::Commit(text))
                     if u.get_connected()
                         && !u.get_view_only()
-                        && !u.get_captured()
+                        && !keyboard::is_full_active(native::hwnd(&u))
                         && !u.get_text_open()
                         && !text.is_empty() =>
                 {
@@ -1926,7 +1993,7 @@ impl Panel {
                 } if !*is_synthetic
                     && u.get_connected()
                     && !u.get_view_only()
-                    && !u.get_captured()
+                    && !keyboard::is_full_active(native::hwnd(&u))
                     && !u.get_text_open() =>
                 {
                     // The touch keyboard can deliver Unicode without a hardware scan code.
@@ -1942,6 +2009,8 @@ impl Panel {
                         .physical_key
                         .to_scancode()
                         .and_then(keyboard::scancode_from_winit)
+                        // Only the low-level hook can prevent the local Start menu.
+                        .filter(|&scan| !keyboard::is_win(scan))
                     {
                         let down = event.state == winit::event::ElementState::Pressed;
                         if down && (scan == 0x2F || scan == 0x152) {
@@ -1966,7 +2035,7 @@ impl Panel {
                     move_timer.stop();
                     event_touch_move_timer.stop();
                     let mut i = event_input.borrow_mut();
-                    release_all_input(&event_tx, &u, &mut i, u.get_connected() && !u.get_view_only());
+                    release_all_input(&event_tx, &u, &mut i);
                 }
                 winit::event::WindowEvent::Touch(touch) => {
                     let scale = u.window().scale_factor() as f64;
@@ -2149,10 +2218,7 @@ impl Panel {
             close_touch_move_timer.stop();
             close_input.borrow_mut().keyboard.close(&u, true);
             queue_viewer_log(&close_logger, "VIEWER_DISCONNECTED", "ended", "unknown", u.get_network_health().max(0), None, None, false, 0, "window_closed");
-            if let Err(e) = keyboard::set(None) {
-                u.set_status(e.into());
-            }
-            send(&close_tx, Command::Release, &u);
+            disconnect_input(&close_tx, &u, &mut close_input.borrow_mut());
             close_traffic.borrow_mut().flush();
             close_flag.set(true);
             close_signal.store(true, Ordering::Release);
@@ -2342,15 +2408,13 @@ impl Panel {
         let mut last_ui_bandwidth = String::new();
         let mut last_ui_smoothness = "";
         let mut last_ui_smooth_level = -1i32;
-        let mut last_dropped_total = 0u64;
-        let mut dropped_delta_per_sec = 0u64;
+        let mut health = NetworkHealth::default();
         let mut last_fs_synced = true;
         let mut last_duration_sec = u64::MAX;
         let mut last_rtt = None::<f64>;
         let mut last_fps = None::<f64>;
         let mut last_health = 0i32;
         let mut last_ui_health = -1i32;
-        let mut cached_stats: Option<viewer::Stats> = None;
         let mut idle_fence = sessioninfo::IdleFence::default();
         let mut last_accepted_idle = None::<bool>;
         let mut live_since = None::<Instant>;
@@ -2423,7 +2487,7 @@ impl Panel {
                 let mut i = input.borrow_mut();
                 handle_cancel_flags(flags, &tx, &u, &mut i, None, &touch_move_timer);
             }
-            if u.get_captured() && !keyboard::active() {
+            if u.get_captured() && !keyboard::is_full_active(native::hwnd(&u)) {
                 u.set_captured(false);
             }
             let now = Instant::now();
@@ -2450,10 +2514,9 @@ impl Panel {
                     render_in_flight.store(false, Ordering::Release);
                     touch_move_timer.stop();
                     let mut i = input.borrow_mut();
-                    release_all_input(&tx, &u, &mut i, was_connected && !u.get_view_only());
+                    disconnect_input(&tx, &u, &mut i);
                     i.touch_supported = false;
                     i.keyboard.close(&u, true);
-                    u.set_connected(false);
                     u.set_pointer_kind(0);
                     u.set_cursor_visible(false);
                     u.set_hide_local_cursor(false);
@@ -2461,7 +2524,7 @@ impl Panel {
                 } else {
                     u.set_connected(true);
                     u.set_keyboard_error("".into());
-                    if !was_connected {
+                    if !was_connected && !u.get_view_only() {
                         send(&tx, Command::Wire(viewer::wire(12, &[])), &u);
                     }
                 }
@@ -2527,22 +2590,21 @@ impl Panel {
                     queue_viewer_log(&timer_logger, event, match phase { Phase::Connecting => "connecting", Phase::Connected => "connected", Phase::Reconnecting => "reconnecting", Phase::Failed => "failed", Phase::Ended => "ended" }, &last_path, last_health, last_rtt, last_fps, false, timer_retry.borrow().attempt(), reason);
                     last_state = Some(s);
                 }
-                if s == 3 || s == 4 {
-                    u.set_captured(false);
-                    if let Err(e) = keyboard::set(None) {
-                        u.set_status(e.into());
-                    }
+                if s == 1 {
+                    sync_keyboard(&u, &tx);
                 }
             }
             timer_drain();
-            if shared.stats_dirty.swap(false, Ordering::AcqRel) {
-                cached_stats = shared.stats.lock().expect("stats mutex").clone()
-                    .filter(|stats| stats.generation == shared.generation());
-                if let Some(stats) = cached_stats.as_ref() {
+            let mut fresh_stats = None;
+            if shared.stats_dirty.load(Ordering::Acquire) {
+                fresh_stats = {
+                    let stats = shared.stats.lock().expect("stats mutex");
+                    shared.stats_dirty.store(false, Ordering::Release);
+                    stats.as_ref().filter(|s| s.generation == shared.generation()).cloned()
+                };
+                if let Some(stats) = fresh_stats.as_ref() {
                     last_rtt = Some(stats.rtt);
                     last_fps = Some(stats.fps);
-                    dropped_delta_per_sec = stats.dropped.saturating_sub(last_dropped_total);
-                    last_dropped_total = stats.dropped;
                     let today_bytes = timer_traffic.borrow_mut().update(stats.total_bytes);
                     if stats.path != last_ui_path {
                         last_ui_path = stats.path.clone();
@@ -2615,6 +2677,7 @@ impl Panel {
             {
                 let mut r = timer_retry.borrow_mut();
                 if r.take_due(now) {
+                    disconnect_input(&tx, &u, &mut input.borrow_mut());
                     u.set_retry_text(format!("正在重连 · 第 {} 次", r.attempt()).into());
                     u.set_idle(false);
                     send(&tx, Command::Reconnect, &u);
@@ -2650,26 +2713,11 @@ impl Panel {
             let recovering_picture = last_frame.is_some()
                 && matches!(phase, Phase::Connecting | Phase::Reconnecting);
             let reconnect = recovering_picture || sessioninfo::reconnect_visible(phase, frozen) || timer_retry.borrow().pending();
-            let (network_health, smooth_label) = match cached_stats.as_ref() {
-                Some(stats) => evaluate_smoothness(
-                    u.get_connected(),
-                    reconnect || phase == Phase::Reconnecting || frozen,
-                    stats.rtt,
-                    stats.fps,
-                    stats.mbps,
-                    stats.loss_percent,
-                    dropped_delta_per_sec,
-                ),
-                None => evaluate_smoothness(
-                    u.get_connected(),
-                    reconnect || phase == Phase::Reconnecting || frozen,
-                    -1.0,
-                    -1.0,
-                    -1.0,
-                    -1.0,
-                    0,
-                ),
-            };
+            let (network_health, smooth_label) = health.update(
+                u.get_connected(),
+                reconnect || phase == Phase::Reconnecting || frozen,
+                fresh_stats.as_ref(),
+            );
             if network_health != last_ui_smooth_level {
                 last_ui_smooth_level = network_health;
                 u.set_smoothness_level(network_health);
@@ -2779,6 +2827,7 @@ impl Panel {
 }
 impl Drop for Panel {
     fn drop(&mut self) {
+        stop_keyboard(&self.ui);
         self.traffic.borrow_mut().flush();
         self.closed_signal.store(true, Ordering::Release);
         native::set_window_custom_cursor(native::hwnd(&self.ui), None);
@@ -2794,6 +2843,9 @@ impl Drop for Panel {
             });
         }
         if let Some(manager) = self.manager.take() {
+            if self.ui.get_connected() && !self.ui.get_view_only() {
+                send(&manager.tx, Command::Release, &self.ui);
+            }
             manager.shared.clear_frame_wake();
             manager.finish();
         }
@@ -3075,22 +3127,89 @@ mod tests {
     }
 
     #[test]
-    fn smoothness_judgment_handles_idle_and_congestion() {
-        use super::evaluate_smoothness;
-        assert_eq!(evaluate_smoothness(false, false, 30.0, 60.0, 2.0, 0.0, 0), (1, "连接中"));
-        assert_eq!(evaluate_smoothness(true, true, 30.0, 60.0, 2.0, 0.0, 0), (2, "卡顿"));
-        // Static desktop keepalive (low FPS & low Mbps, clean RTT/loss) must read 流畅.
-        assert_eq!(evaluate_smoothness(true, false, 80.0, 2.0, 0.1, 0.0, 0), (0, "流畅"));
-        // Active motion at 60 FPS with clean RTT/loss reads 流畅.
-        assert_eq!(evaluate_smoothness(true, false, 85.0, 60.0, 4.2, 0.5, 0), (0, "流畅"));
-        // Mild RTT/FPS/loss degradation reads 一般.
-        assert_eq!(evaluate_smoothness(true, false, 125.0, 55.0, 3.0, 0.5, 0), (1, "一般"));
-        assert_eq!(evaluate_smoothness(true, false, 70.0, 24.0, 2.5, 0.5, 0), (1, "一般"));
-        // Severe RTT/loss/drop/FPS reads 卡顿.
-        assert_eq!(evaluate_smoothness(true, false, 200.0, 60.0, 3.0, 0.0, 0), (2, "卡顿"));
-        assert_eq!(evaluate_smoothness(true, false, 60.0, 60.0, 3.0, 15.0, 0), (2, "卡顿"));
-        assert_eq!(evaluate_smoothness(true, false, 60.0, 10.0, 2.0, 0.0, 0), (2, "卡顿"));
-        assert_eq!(evaluate_smoothness(true, false, 60.0, 60.0, 2.0, 0.0, 9), (2, "卡顿"));
+    fn hook_requires_focused_remote_control_and_no_local_editor() {
+        use super::{keyboard::Mode, keyboard_mode};
+        assert_eq!(keyboard_mode(true, true, false, false, false), Mode::WinOnly);
+        assert_eq!(keyboard_mode(true, true, false, false, true), Mode::Full);
+        for captured in [false, true] {
+            assert_eq!(keyboard_mode(false, true, false, false, captured), Mode::Off);
+            assert_eq!(keyboard_mode(true, false, false, false, captured), Mode::Off);
+            assert_eq!(keyboard_mode(true, true, true, false, captured), Mode::Off);
+            assert_eq!(keyboard_mode(true, true, false, true, captured), Mode::Off);
+        }
+    }
+
+    #[test]
+    fn stable_85ms_desktop_stays_healthy_across_variable_fps_and_refresh_bursts() {
+        use super::{NetworkHealth, viewer::Stats};
+        let mut health = NetworkHealth::default();
+        for (fps, mbps) in [(60., 4.2), (24., 2.5), (10., 2.), (4., 1.2), (2., 0.1), (0., 0.), (30., 5.)] {
+            let stats = Stats { rtt: 85., fps, mbps, loss_percent: 0.5, ..Stats::default() };
+            assert_eq!(health.update(true, false, Some(&stats)), (0, "流畅"));
+        }
+    }
+
+    #[test]
+    fn health_requires_two_bad_samples_and_three_good_ones() {
+        use super::{NetworkHealth, viewer::Stats};
+        let mut health = NetworkHealth::default();
+        let bad = Stats { rtt: 125., ..Stats::default() };
+        let good = Stats { rtt: 85., ..Stats::default() };
+        assert_eq!(health.update(true, false, Some(&bad)).0, 0);
+        for _ in 0..60 {
+            assert_eq!(health.update(true, false, None).0, 0);
+        }
+        assert_eq!(health.update(true, false, Some(&good)).0, 0);
+        assert_eq!(health.update(true, false, Some(&bad)).0, 0);
+        assert_eq!(health.update(true, false, Some(&bad)), (1, "一般"));
+        for sample in [&good, &good, &bad, &good, &good] {
+            assert_eq!(health.update(true, false, Some(sample)).0, 1);
+            assert_eq!(health.update(true, false, None).0, 1);
+        }
+        assert_eq!(health.update(true, false, Some(&good)), (0, "流畅"));
+    }
+
+    #[test]
+    fn health_thresholds_handle_loss_drops_and_generation_changes() {
+        use super::{NetworkHealth, viewer::Stats};
+        let mut health = NetworkHealth::default();
+        let mut stats = Stats { rtt: 85., loss_percent: 3., ..Stats::default() };
+        assert_eq!(health.update(true, false, Some(&stats)).0, 0);
+        stats.loss_percent = 15.;
+        assert_eq!(health.update(true, false, Some(&stats)).0, 1);
+        stats.loss_percent = 0.;
+        stats.rtt = 200.;
+        assert_eq!(health.update(true, false, Some(&stats)).0, 2);
+        stats.rtt = 85.;
+        for dropped in [3, 6, 9] {
+            stats.dropped = dropped;
+            health.update(true, false, Some(&stats));
+        }
+        assert_eq!(health.update(true, false, None).0, 1);
+        stats.dropped += 8;
+        assert_eq!(health.update(true, false, Some(&stats)).0, 1);
+        stats.generation += 1;
+        stats.dropped += 8;
+        assert_eq!(health.update(true, false, Some(&stats)).0, 1);
+        stats.dropped += 8;
+        assert_eq!(health.update(true, false, Some(&stats)).0, 1);
+        stats.dropped += 8;
+        assert_eq!(health.update(true, false, Some(&stats)).0, 2);
+    }
+
+    #[test]
+    fn freeze_is_immediate_but_recovery_needs_fresh_samples() {
+        use super::{NetworkHealth, viewer::Stats};
+        let mut health = NetworkHealth::default();
+        let good = Stats { rtt: 85., ..Stats::default() };
+        assert_eq!(health.update(false, false, None), (1, "连接中"));
+        assert_eq!(health.update(true, true, None), (2, "卡顿"));
+        for expected in [2, 2, 0] {
+            assert_eq!(health.update(true, false, Some(&good)).0, expected);
+        }
+        assert_eq!(health.update(false, true, None), (2, "卡顿"));
+        assert_eq!(health.update(false, false, None), (1, "连接中"));
+        assert_eq!(health.update(true, false, Some(&good)), (0, "流畅"));
     }
 
     #[test]

@@ -7,8 +7,8 @@ android {
         applicationId 'dev.rdpplus.client'
         minSdk 26
         targetSdk 36
-        versionCode 61
-        versionName '2.0.3'
+        versionCode 62
+        versionName '2.0.4'
         testInstrumentationRunner providers.gradleProperty('rdpplusTestRunner').getOrElse('dev.rdpplus.client.UiSmokeInstrumentation')
         ndk { abiFilters(*appAbis) }
     }

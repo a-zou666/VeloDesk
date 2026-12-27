@@ -16,6 +16,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -134,6 +135,61 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
   static Microsoft::WRL::ComPtr<IAudioClient> open_process_loopback() {
     return activate_process_loopback(nullptr);
   }
+  struct PreDtxMonitor {
+    static constexpr unsigned kProbeAfterSilentFrames=150; // 1.5s at 10ms/frame
+    static constexpr unsigned kProbeWindowFrames=50;       // 500ms probe window
+    static constexpr unsigned kProbeCooldownFrames=500;    // 5s cooldown on true silence
+    static constexpr int16_t kSignalThreshold=8;
+
+    uint64_t packets=0;
+    uint64_t silent_packets=0;
+    int16_t peak=0;
+    unsigned quiet_frames=0;
+    unsigned probe_cooldown=0;
+    unsigned probe_frames=0;
+    bool probing=false;
+
+    void reset_window(){
+      quiet_frames=0;
+      probe_cooldown=0;
+      probe_frames=0;
+      probing=false;
+    }
+    void observe_packet(bool silent_flag,int16_t packet_peak){
+      ++packets;
+      if(silent_flag)++silent_packets;
+      if(packet_peak>peak)peak=packet_peak;
+    }
+    void observe_frame(int16_t frame_peak_val){
+      if(frame_peak_val>kSignalThreshold){
+        quiet_frames=0;
+        probe_cooldown=0;
+        return;
+      }
+      ++quiet_frames;
+      if(probe_cooldown>0)--probe_cooldown;
+    }
+    bool should_start_probe(bool using_process_loopback)const{
+      return using_process_loopback&&!probing&&probe_cooldown==0&&quiet_frames>=kProbeAfterSilentFrames;
+    }
+    bool observe_probe(int16_t probe_peak){
+      if(!probing)return false;
+      ++probe_frames;
+      if(probe_peak>kSignalThreshold){
+        probing=false;
+        probe_frames=0;
+        quiet_frames=0;
+        probe_cooldown=0;
+        return true;
+      }
+      if(probe_frames>=kProbeWindowFrames){
+        probing=false;
+        probe_frames=0;
+        probe_cooldown=kProbeCooldownFrames;
+      }
+      return false;
+    }
+  };
  private:
   template<class T>using Com=Microsoft::WRL::ComPtr<T>;
   static Com<IAudioClient> activate_process_loopback(const std::atomic<bool>* recording) {
@@ -295,6 +351,19 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
       discard(count);
     }
   };
+  static std::string hr_hex(HRESULT hr){
+    char buf[16];
+    std::snprintf(buf,sizeof(buf),"0x%08lX",static_cast<unsigned long>(hr));
+    return buf;
+  }
+  static int16_t frame_peak(const CaptureFrame& frame){
+    int peak=0;
+    for(int sample:frame){
+      const int mag=sample<0?-sample:sample;
+      if(mag>peak)peak=mag;
+    }
+    return int16_t(std::min(peak,32767));
+  }
   void deliver(const CaptureFrame& stereo,SilenceGate& gate){
     const bool silent=gate.quiet(stereo);
     webrtc::AudioTransport* callback=nullptr;
@@ -324,38 +393,104 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
       if(--recording_callbacks_in_flight_==0)callback_cv_.notify_all();
     }
   }
+  static bool open_process_loopback_stream(const std::atomic<bool>* recording,Com<IAudioClient>& out_client,Com<IAudioCaptureClient>& out_capture){
+    out_client.Reset();out_capture.Reset();
+    const DWORD flags=AUDCLNT_STREAMFLAGS_LOOPBACK|AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM|AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    WAVEFORMATEX format{WAVE_FORMAT_PCM,2,48000,192000,4,16,0};
+    for(REFERENCE_TIME duration:{REFERENCE_TIME(0),REFERENCE_TIME(1000000)}){
+      if(recording&&!*recording)return false;
+      Com<IAudioClient> proc_client=activate_process_loopback(recording);
+      if(!proc_client){
+        std::cout<<"LOOPBACK_AUDIO process_loopback_activate_failed duration="<<long long(duration)<<'\n';
+        return false;
+      }
+      HRESULT status=proc_client->Initialize(AUDCLNT_SHAREMODE_SHARED,flags,duration,0,&format,nullptr);
+      if(FAILED(status)){
+        std::cout<<"LOOPBACK_AUDIO process_loopback_init_failed duration="<<long long(duration)<<" hr="<<hr_hex(status)<<'\n';
+        continue;
+      }
+      Com<IAudioCaptureClient> proc_capture;
+      status=proc_client->GetService(IID_PPV_ARGS(&proc_capture));
+      if(FAILED(status)||!proc_capture){
+        std::cout<<"LOOPBACK_AUDIO process_loopback_service_failed hr="<<hr_hex(status)<<'\n';
+        return false;
+      }
+      status=proc_client->Start();
+      if(FAILED(status)){
+        std::cout<<"LOOPBACK_AUDIO process_loopback_start_failed hr="<<hr_hex(status)<<'\n';
+        return false;
+      }
+      out_client=std::move(proc_client);
+      out_capture=std::move(proc_capture);
+      return true;
+    }
+    return false;
+  }
+  static bool open_render_endpoint_stream(IMMDevice* device,Com<IAudioClient>& out_client,Com<IAudioCaptureClient>& out_capture,bool log_muted){
+    out_client.Reset();out_capture.Reset();
+    if(!device)return false;
+    HRESULT status=device->Activate(__uuidof(IAudioClient),CLSCTX_ALL,nullptr,reinterpret_cast<void**>(out_client.GetAddressOf()));
+    if(FAILED(status)||!out_client){
+      std::cout<<"LOOPBACK_AUDIO endpoint_activate_failed hr="<<hr_hex(status)<<'\n';
+      return false;
+    }
+    WAVEFORMATEX format{WAVE_FORMAT_PCM,2,48000,192000,4,16,0};
+    status=out_client->Initialize(AUDCLNT_SHAREMODE_SHARED,AUDCLNT_STREAMFLAGS_LOOPBACK|AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM|AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,1000000,0,&format,nullptr);
+    if(FAILED(status)){
+      std::cout<<"LOOPBACK_AUDIO endpoint_init_failed hr="<<hr_hex(status)<<'\n';
+      out_client.Reset();return false;
+    }
+    status=out_client->GetService(IID_PPV_ARGS(&out_capture));
+    if(FAILED(status)||!out_capture){
+      std::cout<<"LOOPBACK_AUDIO endpoint_service_failed hr="<<hr_hex(status)<<'\n';
+      out_client.Reset();return false;
+    }
+    status=out_client->Start();
+    if(FAILED(status)){
+      std::cout<<"LOOPBACK_AUDIO endpoint_start_failed hr="<<hr_hex(status)<<'\n';
+      out_capture.Reset();out_client.Reset();return false;
+    }
+    if(log_muted&&!is_endpoint_audible(device)){
+      std::cout<<"LOOPBACK_AUDIO warning=endpoint_muted device="<<rdpplus::host::wide_to_utf8(device_friendly_name(device))<<'\n';
+    }
+    return true;
+  }
   void run(){
     struct Timer{Timer(){timeBeginPeriod(1);}~Timer(){timeEndPeriod(1);}} timer;
     const HRESULT com=synthetic_?E_FAIL:CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     Com<IMMDeviceEnumerator> enumerator;Com<IAudioClient> client;Com<IAudioCaptureClient> capture;std::wstring endpoint;
-    if(!synthetic_)CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,IID_PPV_ARGS(&enumerator));
+    Com<IAudioClient> probe_client;Com<IAudioCaptureClient> probe_capture;std::wstring probe_endpoint,probe_device_name;
+    auto close_probe=[&]{
+      if(probe_client)probe_client->Stop();
+      probe_capture.Reset();probe_client.Reset();probe_endpoint.clear();probe_device_name.clear();
+    };
+    int enum_retry_check=0;
+    if(!synthetic_){
+      const HRESULT hr=CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,IID_PPV_ARGS(&enumerator));
+      if(FAILED(hr))std::cout<<"LOOPBACK_AUDIO enumerator_init_failed hr="<<hr_hex(hr)<<'\n';
+    }
     SilenceGate gate{synthetic_?-1:dtx_threshold()};
     CaptureQueue pending;
+    PreDtxMonitor monitor;
     int check=0;uint64_t sample=0;auto deadline=std::chrono::steady_clock::now();
     bool logged_skip=false,using_process_loopback=false,logged_process_loopback=false;
     while(recording_){
       CaptureFrame frame;
       if(synthetic_){for(int i=0;i<480;++i){auto value=int16_t(std::sin(double(sample++)*6.283185307179586*440/48000)*6000);frame[i*2]=frame[i*2+1]=value;}}
       else{
+        if(!enumerator&&enum_retry_check++%200==0){
+          const HRESULT hr=CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_ALL,IID_PPV_ARGS(&enumerator));
+          if(FAILED(hr))std::cout<<"LOOPBACK_AUDIO enumerator_retry_failed hr="<<hr_hex(hr)<<'\n';
+        }
         if(!using_process_loopback&&check++%100==0){
           if(!capture){
-            Com<IAudioClient> proc_client=activate_process_loopback(&recording_);
-            if(!recording_)break;
-            if(proc_client){
-              WAVEFORMATEX format{WAVE_FORMAT_PCM,2,48000,192000,4,16,0};
-              const DWORD flags=AUDCLNT_STREAMFLAGS_LOOPBACK|AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM|AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-              HRESULT status=proc_client->Initialize(AUDCLNT_SHAREMODE_SHARED,flags,0,0,&format,nullptr);
-              if(FAILED(status))status=proc_client->Initialize(AUDCLNT_SHAREMODE_SHARED,flags,1000000,0,&format,nullptr);
-              Com<IAudioCaptureClient> proc_capture;
-              if(SUCCEEDED(status)&&SUCCEEDED(proc_client->GetService(IID_PPV_ARGS(&proc_capture)))&&SUCCEEDED(proc_client->Start())){
-                client=std::move(proc_client);
-                capture=std::move(proc_capture);
-                pending.clear();endpoint.clear();
-                using_process_loopback=true;
-                if(!logged_process_loopback){
-                  logged_process_loopback=true;
-                  std::cout<<"LOOPBACK_AUDIO mode=process_loopback exclude_pid="<<GetCurrentProcessId()<<'\n';
-                }
+            if(open_process_loopback_stream(&recording_,client,capture)){
+              pending.clear();endpoint.clear();
+              using_process_loopback=true;
+              monitor.reset_window();
+              if(!logged_process_loopback){
+                logged_process_loopback=true;
+                std::cout<<"LOOPBACK_AUDIO mode=process_loopback exclude_pid="<<GetCurrentProcessId()<<'\n';
               }
             }
           }
@@ -365,13 +500,8 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
             if(device&&SUCCEEDED(device->GetId(&id))){current=id;CoTaskMemFree(id);}
             if((!device&&client)||(!current.empty()&&(!client||endpoint!=current))){
               if(client)client->Stop();capture.Reset();client.Reset();pending.clear();endpoint=current;
-              if(device&&SUCCEEDED(device->Activate(__uuidof(IAudioClient),CLSCTX_ALL,nullptr,reinterpret_cast<void**>(client.GetAddressOf())))){
-                WAVEFORMATEX format{WAVE_FORMAT_PCM,2,48000,192000,4,16,0};
-                HRESULT status=client->Initialize(AUDCLNT_SHAREMODE_SHARED,AUDCLNT_STREAMFLAGS_LOOPBACK|AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM|AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,1000000,0,&format,nullptr);
-                if(FAILED(status)||FAILED(client->GetService(IID_PPV_ARGS(&capture)))||FAILED(client->Start())){capture.Reset();client.Reset();}
-                else if(!is_endpoint_audible(device.Get())){
-                  std::cout<<"LOOPBACK_AUDIO warning=endpoint_muted device="<<rdpplus::host::wide_to_utf8(device_friendly_name(device.Get()))<<'\n';
-                }
+              if(open_render_endpoint_stream(device.Get(),client,capture,true)){
+                std::cout<<"LOOPBACK_AUDIO mode=render_endpoint device="<<rdpplus::host::wide_to_utf8(device_friendly_name(device.Get()))<<'\n';
               }
             }
           }
@@ -380,22 +510,77 @@ class LoopbackAudio : public webrtc::AudioDeviceModule {
           while(recording_&&SUCCEEDED(status)&&count){BYTE* bytes=nullptr;UINT32 frames=0;DWORD flags=0;
             status=capture->GetBuffer(&bytes,&frames,&flags,nullptr,nullptr);
             if(FAILED(status)||status==AUDCLNT_S_BUFFER_EMPTY||!frames)break;
-            const auto pcm=(flags&AUDCLNT_BUFFERFLAGS_SILENT)?nullptr:reinterpret_cast<const int16_t*>(bytes);
+            const bool silent_flag=(flags&AUDCLNT_BUFFERFLAGS_SILENT)!=0;
+            const auto pcm=silent_flag?nullptr:reinterpret_cast<const int16_t*>(bytes);
+            int16_t pkt_peak=0;
+            if(pcm){
+              const size_t n=size_t(frames)*2;
+              for(size_t i=0;i<n;++i){const int mag=pcm[i]<0?-int(pcm[i]):int(pcm[i]);if(mag>pkt_peak)pkt_peak=int16_t(std::min(mag,32767));}
+            }
+            monitor.observe_packet(silent_flag,pkt_peak);
             pending.append(pcm,size_t(frames)*2);
             status=capture->ReleaseBuffer(frames);
             if(FAILED(status))break;
             status=capture->GetNextPacketSize(&count);
           }
-          if(FAILED(status)){if(client)client->Stop();capture.Reset();client.Reset();pending.clear();using_process_loopback=false;check=0;}
+          if(FAILED(status)){
+            std::cout<<"LOOPBACK_AUDIO capture_error mode="<<(using_process_loopback?"process_loopback":"render_endpoint")<<" hr="<<hr_hex(status)<<'\n';
+            if(client)client->Stop();capture.Reset();client.Reset();pending.clear();using_process_loopback=false;close_probe();monitor.reset_window();check=0;
+          }
         }
         // A delayed WASAPI poll may return silence and an onset together.
         // In DTX consume only the quiet prefix, never delay the first sound.
         do{pending.read(frame);}while(pending.size&&gate.idle()&&gate.quiet(frame));
+        monitor.observe_frame(frame_peak(frame));
+        if(monitor.should_start_probe(using_process_loopback)&&enumerator){
+          Com<IMMDevice> device=pick_real_render_device(enumerator.Get(),logged_skip);
+          LPWSTR id=nullptr;std::wstring current;
+          if(device&&SUCCEEDED(device->GetId(&id))){current=id;CoTaskMemFree(id);}
+          if(device&&open_render_endpoint_stream(device.Get(),probe_client,probe_capture,false)){
+            probe_endpoint=current;
+            probe_device_name=device_friendly_name(device.Get());
+            monitor.probing=true;
+            monitor.probe_frames=0;
+          }else{
+            monitor.probe_cooldown=PreDtxMonitor::kProbeCooldownFrames;
+          }
+        }
+        if(monitor.probing&&probe_capture){
+          int16_t probe_peak=0;UINT32 count=0;HRESULT status=probe_capture->GetNextPacketSize(&count);
+          while(recording_&&SUCCEEDED(status)&&count){BYTE* bytes=nullptr;UINT32 frames=0;DWORD flags=0;
+            status=probe_capture->GetBuffer(&bytes,&frames,&flags,nullptr,nullptr);
+            if(FAILED(status)||status==AUDCLNT_S_BUFFER_EMPTY||!frames)break;
+            if((flags&AUDCLNT_BUFFERFLAGS_SILENT)==0&&bytes){
+              const auto pcm=reinterpret_cast<const int16_t*>(bytes);
+              const size_t n=size_t(frames)*2;
+              for(size_t i=0;i<n;++i){const int mag=pcm[i]<0?-int(pcm[i]):int(pcm[i]);if(mag>probe_peak)probe_peak=int16_t(std::min(mag,32767));}
+            }
+            status=probe_capture->ReleaseBuffer(frames);
+            if(FAILED(status))break;
+            status=probe_capture->GetNextPacketSize(&count);
+          }
+          if(FAILED(status)){
+            std::cout<<"LOOPBACK_AUDIO probe_error hr="<<hr_hex(status)<<'\n';
+            close_probe();monitor.probing=false;monitor.probe_frames=0;monitor.probe_cooldown=PreDtxMonitor::kProbeCooldownFrames;
+          }else if(monitor.observe_probe(probe_peak)){
+            std::cout<<"LOOPBACK_AUDIO fallback=render_endpoint reason=silent_process_loopback device="<<rdpplus::host::wide_to_utf8(probe_device_name)<<" peak="<<probe_peak<<'\n';
+            if(client)client->Stop();
+            client=std::move(probe_client);
+            capture=std::move(probe_capture);
+            endpoint=std::move(probe_endpoint);
+            probe_device_name.clear();
+            pending.clear();
+            using_process_loopback=false;
+          }else if(!monitor.probing){
+            close_probe();
+          }
+        }
       }
       if(!recording_)break;
       deliver(frame,gate);
       deadline+=std::chrono::milliseconds(10);auto now=std::chrono::steady_clock::now();if(deadline<now)deadline=now;std::this_thread::sleep_until(deadline);
     }
+    close_probe();
     if(client)client->Stop();capture.Reset();client.Reset();enumerator.Reset();if(SUCCEEDED(com))CoUninitialize();
   }
   void play_run(){

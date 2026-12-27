@@ -256,6 +256,9 @@ class FrameAdmission {
   static int64_t delay_us(size_t bytes, uint32_t bps) {
     return int64_t(bytes) * 8000000 / std::max(1u, bps);
   }
+  static int64_t debt_limit_us(int fps) {
+    return std::min(40000, 2000000 / std::max(1, fps));
+  }
   Decision check(int64_t now, int64_t delay, int fps) {
     expire(now);
     observe_queue(now, observed_queue_bytes_);
@@ -263,8 +266,7 @@ class FrameAdmission {
     const bool delay_decreased = previous_delay >= 0 && delay < previous_delay;
     if (delay_decreased) last_delay_progress_us_ = now;
     last_delay_ = delay;
-    const auto limit = std::clamp(1000000 / std::max(1, fps), 68000, 90000);
-    if (delay <= limit) {
+    if (delay <= debt_limit_us(fps)) {
       blocked_since_ = -1;
       return Decision::encode;
     }
@@ -317,7 +319,8 @@ class FrameAdmission {
     last_rfi_bytes_ = bytes;
   }
   size_t estimated_idr_bytes(int target_w = 0, int target_h = 0, int cur_w = 0, int cur_h = 0) const {
-    size_t base = idr_ema_bytes_ > 0.0 ? size_t(idr_ema_bytes_) : last_idr_bytes_;
+    // A recent large refresh must count in full even while the EMA catches up.
+    size_t base = std::max(size_t(idr_ema_bytes_), last_idr_bytes_);
     if (base == 0 && target_w > 0 && target_h > 0) {
       base = std::max<size_t>(12000, size_t(double(target_w) * double(target_h) * 0.0225));
     }
@@ -334,19 +337,25 @@ class FrameAdmission {
     return rfi_ema_bytes_ > 0.0 ? size_t(rfi_ema_bytes_) : last_rfi_bytes_;
   }
   int64_t estimated_idr_serialization_us(uint32_t pacing_bps, int target_w = 0, int target_h = 0,
-                                         int cur_w = 0, int cur_h = 0) const {
-    return delay_us(estimated_idr_bytes(target_w, target_h, cur_w, cur_h), pacing_bps);
+                                         int cur_w = 0, int cur_h = 0, double fec_rate = 0) const {
+    using namespace rdpplus::rdpt;
+    const size_t bytes = estimated_idr_bytes(target_w, target_h, cur_w, cur_h);
+    if (!bytes || bytes > UINT32_MAX - video_header_size) return INT64_MAX;
+    const auto lay = layout(uint32_t(bytes + video_header_size));
+    if (!lay) return INT64_MAX;
+    // Match the sender's padded originals and per-block parity, before any
+    // protection budget reductions. The pacer charges headers on every shard.
+    size_t shards = lay->shards();
+    for (auto k : lay->ks) shards += size_t(std::ceil(k * fec_rate));
+    return delay_us(shards * (lay->shard_len + shard_wire_overhead), pacing_bps);
   }
   int64_t estimated_rfi_serialization_us(uint32_t pacing_bps) const {
     const size_t est = estimated_rfi_bytes();
     return est > 0 ? delay_us(est, pacing_bps) : 0;
   }
-  bool allow_upscale(uint32_t pacing_bps, size_t queued_bytes, int target_w, int target_h,
-                     int cur_w, int cur_h, int64_t max_idr_stall_us = 250000,
-                     int64_t max_debt_us = 40000) const {
-    const int64_t debt = delay_us(queued_bytes, pacing_bps);
-    if (debt > max_debt_us) return false;
-    return debt + estimated_idr_serialization_us(pacing_bps, target_w, target_h, cur_w, cur_h) <= max_idr_stall_us;
+  static bool allow_discretionary_idr(int64_t debt_us, int64_t idr_us, int fps) {
+    // Leave room below 150 ms for encode time and the next capture tick.
+    return debt_us <= debt_limit_us(fps) && idr_us <= 100000 - debt_us;
   }
   bool recovery_in_flight(int64_t now, int64_t max_window_us = 1500000) const {
     const bool key_active = keyframe_since_ >= 0 && now < keyframe_deadline_us_ && now - keyframe_since_ < max_window_us;
@@ -809,8 +818,12 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       const uint32_t target = encoder_rate(now);
       std::string rate_state_now;
       bool rate_provisional;
+      uint32_t pacing_bps;
+      double idr_fec_rate;
       const bool rate_probing_up = [&] {
         std::lock_guard lock(sender_mutex_);
+        pacing_bps = rate_.rate();
+        idr_fec_rate = sender_.fec_rate(now, true);
         rate_state_now = rate_.state();
         rate_provisional = rate_.policer_probe_active();
         return rate_.policer_probe_up();
@@ -894,6 +907,14 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
       floor_height_ = budget_size.floor_height;
       const bool source_changed = source_width_ != enc_w || source_height_ != enc_h;
       source_width_ = enc_w; source_height_ = enc_h;
+      using Admission = rdpt_host_detail::FrameAdmission;
+      const auto queued_bytes = link_.queued_bytes();
+      const auto debt = Admission::delay_us(queued_bytes, pacing_bps);
+      const auto idr_cost_us = [&](int target_w, int target_h) {
+        std::lock_guard admission_lock(admission_mutex_);
+        return admission_.estimated_idr_serialization_us(pacing_bps, target_w, target_h,
+                                                         width_, height_, idr_fec_rate);
+      };
       if (!source_changed && width_ > 0 && height_ > 0 && (budget_size.first != width_ || budget_size.second != height_)) {
         const double budget_pixels = double(target) / (resolution_bpp * eff_fps);
         const double applied_pixels = double(width_) * height_;
@@ -919,25 +940,13 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
           const int64_t min_resize_gap_us = reducing ? 2000000 : std::max<int64_t>(2000000, upscale_backoff_us_);
           const bool resize_ready = !last_resize_us_ || now - last_resize_us_ >= min_resize_gap_us;
           const bool emergency_reduce = policer_scale_active && reducing;
-          bool upscale_budget_ok = true;
-          int64_t deferred_est_idr_ms = 0;
-          if (!reducing) {
-            const uint32_t pacing_bps = current_rate();
-            const size_t queued_now = link_.queued_bytes();
-            std::lock_guard admission_lock(admission_mutex_);
-            upscale_budget_ok = admission_.allow_upscale(
-                pacing_bps, queued_now,
-                budget_size.first, budget_size.second, width_, height_);
-            if (!upscale_budget_ok) {
-              deferred_est_idr_ms = admission_.estimated_idr_serialization_us(
-                  pacing_bps, budget_size.first, budget_size.second, width_, height_) / 1000;
-            }
-          }
+          const auto idr_us = reducing ? 0 : idr_cost_us(budget_size.first, budget_size.second);
+          const bool upscale_budget_ok = reducing || Admission::allow_discretionary_idr(debt, idr_us, eff_fps);
           if (!upscale_budget_ok && (!last_upscale_gate_log_us_ || now - last_upscale_gate_log_us_ >= 5000000)) {
             last_upscale_gate_log_us_ = now;
             rdpt_host_detail::write_local_log("ADMISSION_UPSCALE_DEFERRED target=" +
                 std::to_string(budget_size.first) + "x" + std::to_string(budget_size.second) +
-                " est_idr_ms=" + std::to_string(deferred_est_idr_ms));
+                " est_idr_ms=" + std::to_string(idr_us / 1000));
           }
           if ((resize_ready || emergency_reduce) && upscale_budget_ok && now - since >= hold_us && !tiny_wobble) { enc_w = budget_size.first; enc_h = budget_size.second; }
           else { enc_w = width_; enc_h = height_; }
@@ -976,12 +985,10 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
           enc_h = h;
         }
       }
-      const auto debt = rdpt_host_detail::FrameAdmission::delay_us(link_.queued_bytes(), current_rate());
-      using Admission = rdpt_host_detail::FrameAdmission;
       Admission::Decision decision;
       {
         std::lock_guard admission_lock(admission_mutex_);
-        admission_.queue_progress(now, link_.queued_bytes());
+        admission_.queue_progress(now, queued_bytes);
         decision = admission_.check(now, debt, eff_fps);
       }
       if (decision == Admission::Decision::wait) {
@@ -1100,10 +1107,13 @@ class RdptHost : public webrtc::VideoSinkInterface<webrtc::VideoFrame>, public w
         last_rate_update_us_ = now;
       }
       const uint32_t recovery_rate = std::max<uint32_t>(1800000u, uint32_t(double(dip_min_rate_bps_) * 1.4));
+      // Budget the optional refresh before invalidating any references. A
+      // failed invalidation requires an IDR even if the link slows afterwards.
       if (due == FramePurpose::changed_content && dip_min_rate_bps_ > 0 && target >= recovery_rate &&
           debt <= 20000 && queue_ms_ < 20 &&
           now - last_idr_us_ >= 2000000 &&
-          now - last_clarity_refresh_us_ >= 3000000) {
+          now - last_clarity_refresh_us_ >= 3000000 &&
+          Admission::allow_discretionary_idr(debt, idr_cost_us(width_, height_), eff_fps)) {
         dip_min_rate_bps_ = 0;
         last_clarity_refresh_us_ = now;
         if (nvenc_ && negotiated_.rfi && has_ack_.load()) {

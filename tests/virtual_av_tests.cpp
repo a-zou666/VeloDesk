@@ -176,6 +176,38 @@ int main() {
     CoUninitialize();
   }
 
+  // 5) Pre-DTX monitor and silent process-loopback fallback policy.
+  {
+    LoopbackAudio::PreDtxMonitor mon;
+    mon.observe_packet(true, 0);
+    CHECK(mon.packets == 1 && mon.silent_packets == 1 && mon.peak == 0);
+    for (unsigned i = 0; i < LoopbackAudio::PreDtxMonitor::kProbeAfterSilentFrames - 1; ++i) {
+      mon.observe_frame(0);
+      CHECK(!mon.should_start_probe(true));
+    }
+    mon.observe_frame(0);
+    CHECK(mon.should_start_probe(true));
+    CHECK(!mon.should_start_probe(false));
+    // True silence finishes probe without switching and enters cooldown.
+    mon.probing = true;
+    for (unsigned i = 0; i < LoopbackAudio::PreDtxMonitor::kProbeWindowFrames; ++i) {
+      CHECK(!mon.observe_probe(0));
+    }
+    CHECK(!mon.probing && mon.probe_cooldown == LoopbackAudio::PreDtxMonitor::kProbeCooldownFrames);
+    CHECK(!mon.should_start_probe(true));
+    // Active render endpoint during probe switches cleanly.
+    mon.reset_window();
+    for (unsigned i = 0; i < LoopbackAudio::PreDtxMonitor::kProbeAfterSilentFrames; ++i) mon.observe_frame(0);
+    CHECK(mon.should_start_probe(true));
+    mon.probing = true;
+    CHECK(mon.observe_probe(1200));
+    CHECK(!mon.probing && mon.quiet_frames == 0);
+    // Nonzero process-loopback audio resets quiet window.
+    mon.observe_frame(0);
+    mon.observe_frame(500);
+    CHECK(mon.quiet_frames == 0 && !mon.should_start_probe(true));
+  }
+
   std::cout << "virtual_av_tests passed\n";
   return 0;
 }

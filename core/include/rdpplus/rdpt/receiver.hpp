@@ -151,6 +151,7 @@ class Receiver {
     if (b.shards.empty()) b.shards.resize(max_shards);
     if (!b.done && b.shards[h->index].empty()) {
       pf.last_us = now_us;
+      b.highest_index = std::max(b.highest_index, h->index);
       b.shards[h->index].assign(p + shard_header_size, p + shard_header_size + h->len);
       if (++b.count >= h->k) complete_block(pf, h->block);
     }
@@ -192,26 +193,34 @@ class Receiver {
     for (auto& [id, pf] : frames_) {
       if (pf.done || is_useless(pf) || f.nacks.size() >= max_nacks) continue;
       if (pf.droppable && (now_us - pf.first_us > 15000 || id < hi)) continue;
-      // A newer frame can overtake a paced block. Give the originals a
-      // reorder interval even when another frame has already arrived.
-      if (now_us - pf.last_us < settle_us) continue;
-      for (size_t b = 0; b < pf.blocks.size() && f.nacks.size() < max_nacks; ++b)
-        if (!pf.blocks[b].done) f.nacks.push_back({uint32_t(id), uint8_t(b), uint8_t(std::min(pf.blocks[b].count, 254))});
+      // A paced tail alone is not loss. Shorten the wait only for an
+      // overtaken frame or a hole inside a block, after allowing reordering.
+      const auto quiet_us = now_us - pf.last_us;
+      if (quiet_us < reorder_us) continue;
+      const bool overtaken = overtaken_after_reorder(id, now_us);
+      for (size_t b = 0; b < pf.blocks.size() && f.nacks.size() < max_nacks; ++b) {
+        const auto& block = pf.blocks[b];
+        if (block.done || (quiet_us < settle_us && !has_gap(pf, block, overtaken))) continue;
+        f.nacks.push_back({uint32_t(id), uint8_t(b), uint8_t(std::min(block.count, 254))});
+      }
     }
     if (!need_key_ && !need_recovery_) {
       int64_t gap = next_;
       for (const auto& [id, pf] : frames_) {
-        if (now_us - pf.first_us >= 5000) {
+        if (now_us - pf.first_us >= reorder_us) {
           for (; gap < id && f.nacks.size() < max_nacks; ++gap)
             f.nacks.push_back({uint32_t(gap), whole_frame, 0});
         }
         gap = id + 1;
       }
     }
+    fast_nack_ = false;
     return f;
   }
   bool key_needed() const { return need_key_; }
-  bool recovery_needed() const { return need_recovery_; }
+  // The viewer uses this to enter its 10 ms feedback cadence. Only a
+  // failed repair (need_recovery_) invalidates references on the wire.
+  bool recovery_needed() const { return need_recovery_ || fast_nack_; }
   uint64_t recovered_shards() const { return recovered_; }
   uint64_t dropped_frames() const { return dropped_; }
   uint64_t t1_dropped() const { return t1_dropped_; }
@@ -221,9 +230,14 @@ class Receiver {
   }
 
  private:
+  static constexpr int64_t reorder_us = 5000;
+  // Bridge the first normal feedback interval. Once a NACK is sent the
+  // viewer maintains repair cadence while the gap remains outstanding.
+  static bool new_gap(int64_t age_us) { return age_us >= reorder_us && age_us < 40000; }
   struct Block {
     std::vector<std::vector<uint8_t>> shards;
     int count = 0;
+    uint8_t highest_index = 0;
     bool done = false;
     std::vector<std::vector<uint8_t>> data;
   };
@@ -236,6 +250,14 @@ class Receiver {
     std::vector<Block> blocks;
     std::vector<uint8_t> data;
   };
+  static bool has_gap(const Pending& pf, const Block& block, bool overtaken) {
+    return !pf.droppable && !block.done &&
+        (overtaken || (block.count && block.highest_index >= block.count));
+  }
+  bool overtaken_after_reorder(int64_t id, int64_t now_us) const {
+    const auto later = frames_.upper_bound(id);
+    return later != frames_.end() && now_us - later->second.first_us >= reorder_us;
+  }
   void complete_block(Pending& pf, size_t block) {
     auto& b = pf.blocks[block];
     const int k = pf.layout.ks[block];
@@ -298,6 +320,7 @@ class Receiver {
     }
   }
   void deliver(int64_t now_us, std::vector<Frame>& out) {
+    fast_nack_ = false;
     if (queue_delay_ms_ > effective_stale_queue_ms()) {
       if (stale_queue_since_us_ == 0) stale_queue_since_us_ = now_us;
     } else {
@@ -313,7 +336,7 @@ class Receiver {
           !it->second.key && !it->second.recovery) {
         auto newer = frames_.upper_bound(next_);
         const bool newer_complete_aged = std::any_of(newer, frames_.end(), [&](const auto& entry) {
-          return entry.second.done && now_us - entry.second.first_us > 12000;
+          return entry.second.done && now_us - entry.second.first_us >= reorder_us;
         });
         const int64_t droppable_wait = std::min<int64_t>(25000, int64_t(rtt_ms_ * 500));
         if (newer != frames_.end() &&
@@ -370,6 +393,11 @@ class Receiver {
           drop(next_);
           continue;
         }
+        const bool overtaken = overtaken_after_reorder(next_, now_us);
+        fast_nack_ = new_gap(now_us - pf.last_us) &&
+            std::any_of(pf.blocks.begin(), pf.blocks.end(), [&](const Block& block) {
+              return has_gap(pf, block, overtaken);
+            });
         return;
       }
       auto later = frames_.upper_bound(next_);
@@ -389,6 +417,7 @@ class Receiver {
           skip_to(later->first);
           continue;
         }
+        fast_nack_ = !need_key_ && !need_recovery_ && new_gap(now_us - later->second.first_us);
       }
       return;
     }
@@ -397,6 +426,7 @@ class Receiver {
   int64_t next_ = 0, first_live_frame_ = INT64_MIN;
   bool started_ = false, delivered_any_ = false, need_key_ = true, need_recovery_ = false, rfi_enabled_ = false;
   bool key_reset_requested_ = false;
+  bool fast_nack_ = false;
   bool delivery_enabled_ = false, delivery_window_started_ = false;
   int jitter_ms_ = 0;
   double rtt_ms_ = 60.0;
