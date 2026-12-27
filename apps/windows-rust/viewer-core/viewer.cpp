@@ -128,7 +128,8 @@ struct rpv_session {
  rpv_state state=RPV_CONNECTING;uint64_t epoch=0,sequence=0,request_sequence=0,last_delivered=0,last_applied=0;int peer_sequence=0,primary=0;
  double previous_jitter_delay=0,previous_target_delay=0,previous_min_delay=0,previous_decode_time=0;uint64_t previous_jitter_count=0,previous_decode_count=0;bool have_video_stage_sample=false;
  std::string media_mode="rdpt";uint64_t previous_lost=0,previous_packets=0;bool have_packet_sample=false,primary_sent=false,active_media_connected=false;double loss_percent=-1;
- int64_t lost_at=0,connect_at=0,next_ping=0,next_stats=0;
+ static constexpr int64_t kRelayGatherSettleMs=350;
+ int64_t lost_at=0,connect_at=0,first_relay_at=0,next_ping=0,next_stats=0;
  std::map<uint64_t,std::string> requests;std::map<int,std::unique_ptr<Peer>> peers;
  struct Watched{webrtc::scoped_refptr<webrtc::DataChannelInterface> dc;std::unique_ptr<Channel> observer;int peer;};std::vector<Watched> channels;
  webrtc::scoped_refptr<webrtc::DataChannelInterface> input,pointer,clip;
@@ -257,10 +258,11 @@ struct rpv_session {
  std::atomic<uint32_t> width{0},height{0};std::deque<double> input_samples;std::map<uint64_t,int64_t> input_times,pings;std::vector<std::string> events;double latest_input=-1,latest_rtt=-1;std::string path="未取得",diagnostics;
  ~rpv_session(){shutdown();}
  static bool open(const webrtc::scoped_refptr<webrtc::DataChannelInterface>& c){return c&&c->state()==webrtc::DataChannelInterface::kOpen;}
- void event(const std::string& e){if(events.size()==48)events.erase(events.begin());events.push_back(std::to_string(now()-connect_at)+"ms "+e);}
+ void event(const std::string& e){if(events.size()==48)events.erase(events.begin());const int64_t elapsed=connect_at>0?(now()-connect_at):0;events.push_back(std::to_string(elapsed)+"ms "+e);}
  void notify(rpv_state s,const std::string& e=""){
    state=s;
-   if(s==RPV_FAILED)std::cerr<<"VIEWER_FAILED elapsed_ms="<<now()-connect_at<<" reason="<<e<<'\n';
+   const int64_t elapsed=connect_at>0?(now()-connect_at):0;
+   if(s==RPV_FAILED)std::cerr<<"VIEWER_FAILED elapsed_ms="<<elapsed<<" reason="<<e<<'\n';
    else event(e.empty()?"STATE "+std::to_string(s):e);
    if(cb.on_state)cb.on_state(cb.user,s,bytes(e));
  }
@@ -438,7 +440,7 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
    {std::lock_guard lock(frame_mutex);frame_watermark.begin(++video_generation);}
    stream_status();
    frames_at_start=received.load();
-   connect_at=now(); next_ping=next_stats=connect_at+1000;
+   connect_at=now(); first_relay_at=0; next_ping=next_stats=connect_at+1000;
    epoch=sequence=0; welcomed=false; cursor_subscribed=pointer_created=false; pointer_sequence=0;
    active_media_connected=false; idle_epoch_seen=0; idle_revision_seen=0;
    notify(RPV_CONNECTING,resume ? "正在重新连接" : "正在建立加密连接");
@@ -488,11 +490,16 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
    auto description=pc->local_description();
    if(!description)return;
    std::string s;description->ToString(&s);
+   const bool complete=pc->ice_gathering_state()==webrtc::PeerConnectionInterface::kIceGatheringComplete;
    if(s.find(" typ relay")==std::string::npos){
-     if(pc->ice_gathering_state()==webrtc::PeerConnectionInterface::kIceGatheringComplete)
-       fail("无法获取中继配置");
+     if(complete)fail("无法获取中继配置");
      return;
    }
+   if(!complete){
+     if(!first_relay_at)first_relay_at=now();
+     if(now()-first_relay_at<kRelayGatherSettleMs)return;
+   }
+   first_relay_at=0;
    primary_sent=true; request("offer",sdp_attributes(s));
  }
  void connection(int id,webrtc::PeerConnectionInterface::PeerConnectionState s){event("ICE peer="+std::to_string(id)+" state="+std::to_string(int(s)));if(id!=primary||state==RPV_FAILED)return;if(s==webrtc::PeerConnectionInterface::PeerConnectionState::kConnected){active_media_connected=true;lost_at=0;if(welcomed&&!rdpt_recovering)notify(RPV_CONNECTED);}else if(s==webrtc::PeerConnectionInterface::PeerConnectionState::kDisconnected||s==webrtc::PeerConnectionInterface::PeerConnectionState::kFailed){active_media_connected=false;if(!lost_at)lost_at=now();notify(RPV_RECOVERING,"网络中断，正在恢复");}}
@@ -711,7 +718,7 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
    have_rdpt_loss_sample=have_packet_sample=have_video_stage_sample=false;
    audio_packets=audio_samples=0;audio_energy=-1;
    latest_input=latest_rtt=-1;lost_at=0;last_delivered=last_applied=0;
-   primary_sent=active_media_connected=false;
+   primary_sent=active_media_connected=false;first_relay_at=0;
  }
  void reconnect(){
    if(draining_ack()){if(after_ack!=AfterAck::close)after_ack=AfterAck::reconnect;return;}
@@ -817,6 +824,7 @@ s.insert(at+2,"a=x-rdpplus-quality:"+quality+"\r\na=x-rdpplus-client:windows\r\n
  if(state==RPV_FAILED){if(ack_channel)finish_failure();return;}
  if(!started)return;const auto t=now();
  poll_render(t);
+ if(!primary_sent&&first_relay_at>0&&t-first_relay_at>=kRelayGatherSettleMs)gathered(primary);
  if(poll_answer){poll_answer=false;request("answer");}
  if(pending_release_all&&epoch&&!view_only&&!closed)send(rp::Type::release_all,{});
  if(clipboard&&has_pending_clipboard&&open(clip))flush_clipboard_channel();

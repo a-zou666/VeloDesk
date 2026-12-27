@@ -32,6 +32,31 @@ int main() {
   CHECK(is_virtual_audio_device(L"vb-audio point"));
   CHECK(!is_virtual_audio_device(L"Speakers (Realtek(R) Audio)"));
   CHECK(!is_virtual_audio_device(L"Headphones (USB-C Audio)"));
+  CHECK(is_deprioritized_virtual_render_device(L"扬声器 (2- ToDesk Virtual Audio)"));
+  CHECK(!is_deprioritized_virtual_render_device(L"扬声器 (Realtek(R) Audio)"));
+
+  // Multi-endpoint render fallback selection & round-robin probing.
+  {
+    std::vector<RenderCandidate> devs = {
+      {L"cable-16ch", L"CABLE In 16ch (VB-Audio Virtual Cable)", false, true},
+      {L"cable-in",   L"CABLE Input (VB-Audio Virtual Cable)", true, true},
+      {L"todesk",     L"扬声器 (2- ToDesk Virtual Audio)", false, true},
+      {L"realtek",    L"扬声器 (Realtek(R) Audio)", false, true},
+      {L"usb",        L"Headphones (USB-C Audio)", false, true},
+    };
+    // Strictly skips both VB-Cable endpoints and deprioritizes ToDesk behind real hardware.
+    std::vector<std::wstring> avoided;
+    int first = select_render_candidate(devs, avoided, L"cable-in");
+    CHECK(first == 3); // Realtek
+    avoided.push_back(devs[size_t(first)].id);
+    int second = select_render_candidate(devs, avoided, L"cable-in");
+    CHECK(second == 4); // USB-C
+    avoided.push_back(devs[size_t(second)].id);
+    int third = select_render_candidate(devs, avoided, L"cable-in");
+    CHECK(third == 2); // ToDesk virtual fallback only after all real hardware
+    avoided.push_back(devs[size_t(third)].id);
+    CHECK(select_render_candidate(devs, avoided, L"cable-in") == -1); // VB-Cable never selected
+  }
 
   // 2) Virtual camera shared-memory ring buffer + OBS layout + I420 -> NV12 conversion.
   const std::wstring map_name = L"RDPPlusTestVirtualCam_Unit";

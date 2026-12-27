@@ -125,7 +125,16 @@ fn diagnostic_report(
     reconnect_attempts: usize,
 ) -> String {
     let snapshot = shared.lifecycle.lock().expect("lifecycle mutex").clone();
-    let stats = shared.stats.lock().expect("stats mutex").clone();
+    let current_gen = snapshot
+        .as_ref()
+        .map(|s| s.generation)
+        .unwrap_or_else(|| shared.generation());
+    let stats = shared
+        .stats
+        .lock()
+        .expect("stats mutex")
+        .clone()
+        .filter(|s| s.generation == current_gen);
     let fallback_state = if ui.get_failed() { 3 } else if ui.get_connected() { 1 } else { 0 };
     let state_code = snapshot.as_ref().map(|s| s.state_code).unwrap_or(fallback_state);
     let phase = snapshot
@@ -185,7 +194,7 @@ fn diagnostic_report(
         "status": status,
         "last_error": last_error,
         "reconnect_attempts": snapshot.as_ref().map(|s| s.reconnect_attempts).unwrap_or(reconnect_attempts),
-        "generation": snapshot.as_ref().map(|s| s.generation).unwrap_or_else(|| shared.generation()),
+        "generation": current_gen,
         "metadata": metadata,
         "timeline": timeline,
         "stats_available": native_stats.is_some(),

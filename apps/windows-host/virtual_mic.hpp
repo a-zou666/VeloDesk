@@ -40,6 +40,70 @@ inline bool is_virtual_audio_device(std::wstring_view name) {
          lower.find(L"cable out") != std::wstring::npos;
 }
 
+// True for third-party remote-desktop virtual audio devices that should be
+// deprioritized behind real hardware speakers when choosing a loopback fallback.
+inline bool is_deprioritized_virtual_render_device(std::wstring_view name) {
+  const std::wstring lower = fold_lower(name);
+  return lower.find(L"todesk") != std::wstring::npos ||
+         lower.find(L"sunlogin") != std::wstring::npos ||
+         lower.find(L"teamviewer") != std::wstring::npos ||
+         lower.find(L"parsec") != std::wstring::npos ||
+         lower.find(L"anydesk") != std::wstring::npos;
+}
+
+struct RenderCandidate {
+  std::wstring id;
+  std::wstring name;
+  bool is_default = false;
+  bool audible = true;
+};
+
+// Pure selection policy for loopback render fallback:
+// 1) audible default real hardware device
+// 2) audible non-default real hardware device
+// 3) non-audible default/real hardware device
+// 4) deprioritized third-party virtual render device (audible preferred) as last resort
+// Strictly excludes VB-Cable/virtual-mic devices and any id in avoid_ids.
+inline int select_render_candidate(const std::vector<RenderCandidate>& candidates,
+                                   const std::vector<std::wstring>& avoid_ids,
+                                   const std::wstring& injection_id = L"") {
+  auto is_avoided = [&](const std::wstring& id) {
+    if (id.empty()) return true;
+    if (!injection_id.empty() && id == injection_id) return true;
+    return std::find(avoid_ids.begin(), avoid_ids.end(), id) != avoid_ids.end();
+  };
+  int def_audible_real = -1;
+  int audible_real = -1;
+  int def_real = -1;
+  int any_real = -1;
+  int def_audible_virt = -1;
+  int audible_virt = -1;
+  int any_virt = -1;
+  for (size_t i = 0; i < candidates.size(); ++i) {
+    const auto& c = candidates[i];
+    if (is_avoided(c.id)) continue;
+    if (is_virtual_audio_device(c.name)) continue;
+    const int idx = static_cast<int>(i);
+    if (is_deprioritized_virtual_render_device(c.name)) {
+      if (c.is_default && c.audible && def_audible_virt < 0) def_audible_virt = idx;
+      if (c.audible && audible_virt < 0) audible_virt = idx;
+      if (any_virt < 0) any_virt = idx;
+    } else {
+      if (c.is_default && c.audible && def_audible_real < 0) def_audible_real = idx;
+      if (c.audible && audible_real < 0) audible_real = idx;
+      if (c.is_default && def_real < 0) def_real = idx;
+      if (any_real < 0) any_real = idx;
+    }
+  }
+  if (def_audible_real >= 0) return def_audible_real;
+  if (audible_real >= 0) return audible_real;
+  if (def_real >= 0) return def_real;
+  if (any_real >= 0) return any_real;
+  if (def_audible_virt >= 0) return def_audible_virt;
+  if (audible_virt >= 0) return audible_virt;
+  return any_virt;
+}
+
 inline bool is_voicemeeter_device(std::wstring_view name) {
   return fold_lower(name).find(L"voicemeeter") != std::wstring::npos;
 }

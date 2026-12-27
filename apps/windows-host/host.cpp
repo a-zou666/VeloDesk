@@ -998,6 +998,22 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
       if(media_test_host)std::cout<<"TEST_PHASE sender parameters\n";
       if(!apply_quality(pc_,sender_))fail("session_processing_failed");
     }
+    if(first_relay_at_>0&&now_ms()-first_relay_at_>=kRelayGatherSettleMs){
+      std::lock_guard lock(answer_mutex_);
+      if(answer_.empty()&&pc_){
+        auto local=pc_->local_description();
+        if(local){
+          std::string s;local->ToString(&s);
+          if(s.find(" typ relay")!=std::string::npos){
+            answer_=std::move(s);
+            first_relay_at_=0;
+            desktop_->events->notify();
+          }
+        }
+      }else{
+        first_relay_at_=0;
+      }
+    }
     if(desktop_->take_keyframe_request()&&!pause_webrtc_video()){
       if(!apply_quality(pc_,sender_,0,true))fail("keyframe_request_failed");
     }
@@ -1346,20 +1362,18 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
       std::string s;pc_->local_description()->ToString(&s);
       auto count=[&](const std::string& kind){size_t pos=0;unsigned n=0;const auto token=" typ "+kind;while((pos=s.find(token,pos))!=std::string::npos){++n;pos+=token.size();}return n;};
       std::cout<<"ICE local host="<<count("host")<<" srflx="<<count("srflx")<<" relay="<<count("relay")<<'\n';
-      if(ice_.urls.empty()||s.find(" typ relay")!=std::string::npos){std::lock_guard lock(answer_mutex_);if(answer_.empty())answer_=std::move(s);desktop_->events->notify();}
+      if(ice_.urls.empty()||s.find(" typ relay")!=std::string::npos){std::lock_guard lock(answer_mutex_);if(answer_.empty())answer_=std::move(s);first_relay_at_=0;desktop_->events->notify();}
     }
   }
   void OnIceCandidate(const webrtc::IceCandidateInterface* candidate)override{
     if(ice_.urls.empty()||!candidate)return;
     std::string line;candidate->ToString(&line);
     if(line.find(" typ relay")==std::string::npos)return;
-    // With the relay-only configuration this is the first viable candidate.
-    // Publish the current SDP immediately instead of waiting for unrelated
-    // host/srflx gathering to finish. A relay candidate is required so the
-    // deterministic single-relay policy is never weakened.
-    auto local=pc_->local_description();if(!local)return;
-    std::string s;local->ToString(&s);if(s.find(" typ relay")==std::string::npos)return;
-    std::lock_guard lock(answer_mutex_);if(answer_.empty())answer_=std::move(s);desktop_->events->notify();
+    // Wait briefly after the first relay candidate so all TURN UDP/TCP
+    // relay candidates across m-lines are included in the one-shot SDP answer.
+    int64_t expected=0;
+    if(first_relay_at_.compare_exchange_strong(expected,now_ms()))
+      desktop_->events->notify();
   }
   void OnAddTrack(webrtc::scoped_refptr<webrtc::RtpReceiverInterface> receiver,const std::vector<webrtc::scoped_refptr<webrtc::MediaStreamInterface>>& )override{
     auto track=receiver?receiver->track():nullptr;
@@ -1742,6 +1756,8 @@ class HostSession : public webrtc::PeerConnectionObserver, public webrtc::DataCh
   bool require_rdpt_=false,rdpt_video_=false,rdpt_start_wanted_=false,rdpt_strict_=false,rdpt_ever_active_=false,webrtc_selected_=false;
   std::mutex signal_mutex_;
   int64_t rate_logged_=0,welcomed_at_=0;
+  static constexpr int64_t kRelayGatherSettleMs=350;
+  std::atomic<int64_t> first_relay_at_{0};
   std::mutex input_mutex_,answer_mutex_;std::string answer_;
   uint64_t epoch_=0,out_sequence_=0;rp::InputSequence input_sequence_;
   int test_x_=320,test_y_=180;
